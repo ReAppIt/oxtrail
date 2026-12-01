@@ -114,7 +114,7 @@ need a session.
 | `GET`, `POST /api/invites/`, `DELETE /api/invites/:id/` | Invitations (admins) |
 | `GET`, `POST /api/personal_api_keys/`, `DELETE .../:id/` | Your personal API keys |
 | `GET`, `POST /api/projects/` | List and create projects |
-| `GET /api/projects/:id/events/` | Events, newest first; `event`, `distinct_id`, `person_id` filters |
+| `GET /api/projects/:id/events/` | Events, newest first; `event`, `distinct_id`, `person_id`, `after` and `before` filters |
 | `GET /api/projects/:id/persons/`, `.../persons/:id/` | Persons, newest first, with `search` |
 
 ## Examples

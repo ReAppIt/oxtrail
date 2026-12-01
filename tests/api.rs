@@ -206,6 +206,28 @@ async fn events_newest_first_with_filters_and_pages() {
         .await;
     assert_eq!(names(&theirs), ["signed_up", "$identify", "$pageview"]);
 
+    let window = setup
+        .get(&format!(
+            "/api/projects/{id}/events/?after=2026-01-01T00:00:00Z&before=2026-01-01%2000:03:00"
+        ))
+        .await;
+    assert_eq!(
+        names(&window),
+        ["signed_up", "$identify"],
+        "both ends exclusive"
+    );
+    let (status, body) = setup
+        .call(
+            Method::GET,
+            &format!("/api/projects/{id}/events/?after=yesterday"),
+            None,
+        )
+        .await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("invalid_after"))
+    );
+
     let first = setup
         .get(&format!("/api/projects/{id}/events/?limit=3"))
         .await;
