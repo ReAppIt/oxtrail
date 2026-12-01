@@ -2,12 +2,13 @@ export type User = { id: string; email: string; name: string; is_admin: boolean 
 
 export type AuthState = { user: User | null; has_users: boolean; sign_up_open: boolean };
 
-/** An error answer from Oxtrail: `code` for the program, `detail` to show people. */
+/** An error answer from Oxtrail: `code` for the program, `detail` to show people, `attr` the field. */
 export class ApiError extends Error {
   constructor(
     readonly status: number,
     readonly code: string,
     detail: string,
+    readonly attr?: string,
   ) {
     super(detail);
   }
@@ -21,11 +22,16 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (!response.ok) {
-    const problem = (await response.json().catch(() => ({}))) as { code?: string; detail?: string };
+    const problem = (await response.json().catch(() => ({}))) as {
+      code?: string;
+      detail?: string;
+      attr?: string | null;
+    };
     throw new ApiError(
       response.status,
       problem.code ?? "unknown",
       problem.detail ?? "Something went wrong. Try again.",
+      problem.attr ?? undefined,
     );
   }
   return (response.status === 204 ? undefined : await response.json()) as T;
@@ -257,6 +263,12 @@ export const api = {
   checkInvite: (token: string) =>
     request<{ email: string }>("GET", `/api/invites/check${query({ token })}`),
   users: () => request<Page<User>>("GET", "/api/users/"),
+  /** Removes a member; their sessions and personal API keys end with them. */
+  removeMember: (id: string) =>
+    request<void>("DELETE", `/api/organizations/@current/members/${id}/`),
+  /** Changes the signed-in user's password; their other sessions end. */
+  changePassword: (body: { current_password: string; password: string }) =>
+    request<User>("PATCH", "/api/users/@me/", body),
   invites: () => request<Page<Invite>>("GET", "/api/invites/"),
   invite: (email: string) => request<Invite>("POST", "/api/invites/", { email }),
   revokeInvite: (id: string) => request<void>("DELETE", `/api/invites/${id}/`),
@@ -268,6 +280,8 @@ export const api = {
   projects: () => request<Page<Project>>("GET", "/api/projects/"),
   project: (id: string) => request<Project>("GET", `/api/projects/${id}/`),
   createProject: (name: string) => request<Project>("POST", "/api/projects/", { name }),
+  /** A new project token; the old one stops working at once. */
+  resetToken: (id: string) => request<Project>("PATCH", `/api/projects/${id}/reset_token/`),
   updateProject: (
     id: string,
     changes: Partial<

@@ -1,8 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { expect, test } from "@playwright/test";
+import { expect } from "@playwright/test";
 
-import { createProject, signIn, waitForEvent, waitForLog } from "./admin.ts";
+import { createProject, signIn, waitForEvent, waitForLog, test } from "./admin.ts";
 
 test.skip(process.platform !== "darwin", "posthog-ios runs on macOS: this runs in CI's macOS job");
 

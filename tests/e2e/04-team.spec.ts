@@ -1,6 +1,6 @@
-import { expect, test } from "@playwright/test";
+import { expect } from "@playwright/test";
 
-import { admin, signIn } from "./admin.ts";
+import { admin, signIn, test } from "./admin.ts";
 
 test("an admin invites someone, who joins through the link", async ({ page, browser }) => {
   await signIn(page);

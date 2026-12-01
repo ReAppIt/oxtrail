@@ -1,23 +1,32 @@
 //! Dashboard sign-in: the first person to sign up becomes the admin, then sign-up closes
 //! unless `OXTRAIL_ALLOW_REGISTRATION` is set.
 
+pub mod account;
 pub mod invites;
 pub mod keys;
 pub mod password;
 pub mod session;
+pub mod throttle;
 
-use axum::extract::{FromRequestParts, State};
+use std::time::Duration;
+
+use axum::extract::{DefaultBodyLimit, FromRequestParts, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::client::ClientAddress;
 use crate::clock::now_ms;
 use crate::http::AppState;
 use crate::models::User;
+use throttle::{address_key, seconds};
+
+/// Sign-in, sign-up and the other account requests are small; anyone can send them.
+const MAX_BODY_BYTES: usize = 64 * 1024;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -25,11 +34,11 @@ pub fn routes() -> Router<AppState> {
         .route("/api/signup", post(sign_up))
         .route("/api/login", post(log_in))
         .route("/api/logout", post(log_out))
-        .route("/api/users/@me", get(me))
-        .route("/api/users/@me/", get(me))
         .route("/api/users/", get(list_users))
+        .merge(account::routes())
         .merge(invites::routes())
         .merge(keys::routes())
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
 }
 
 /// The user a request signs in as, by personal API key or session cookie; otherwise 401.
@@ -40,8 +49,9 @@ impl FromRequestParts<AppState> for CurrentUser {
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Response> {
         let mut db = state.db.clone();
+        let secure = state.https.secure(&parts.headers);
         let user = match keys::user(&mut db, &parts.headers).await {
-            Ok(None) => session::user(&mut db, &parts.headers).await,
+            Ok(None) => session::user(&mut db, &parts.headers, secure).await,
             found => found,
         };
         match user {
@@ -84,7 +94,7 @@ struct AuthState {
 
 async fn auth_state(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let mut db = state.db.clone();
-    let user = match session::user(&mut db, &headers).await {
+    let user = match session::user(&mut db, &headers, state.https.secure(&headers)).await {
         Ok(user) => user,
         Err(error) => return unavailable(error),
     };
@@ -111,9 +121,15 @@ struct SignUp {
 
 async fn sign_up(
     State(state): State<AppState>,
+    ClientAddress(address): ClientAddress,
     headers: HeaderMap,
     Json(body): Json<SignUp>,
 ) -> Response {
+    if let Some(address) = address
+        && let Err(wait) = state.limits.sign_up.take(&address_key(address))
+    {
+        return throttled(wait);
+    }
     let name = body.name.trim().to_owned();
     if name.is_empty() || name.chars().count() > 100 {
         return problem(
@@ -193,11 +209,10 @@ async fn sign_up(
         }
         Err(error) => return unavailable(error),
     }
-    let password = body.password;
-    let password_hash = match tokio::task::spawn_blocking(move || password::hash(&password)).await {
+    let password_hash = match state.passwords.hash(body.password).await {
         Ok(Ok(hash)) => hash,
         Ok(Err(error)) => return unavailable(error),
-        Err(error) => return unavailable(error),
+        Err(password::Busy) => return busy(),
     };
     let user = match toasty::create!(User {
         email,
@@ -217,7 +232,13 @@ async fn sign_up(
     {
         return unavailable(error);
     }
-    signed_in(&mut db, &headers, &user, StatusCode::CREATED).await
+    signed_in(
+        &mut db,
+        state.https.secure(&headers),
+        &user,
+        StatusCode::CREATED,
+    )
+    .await
 }
 
 /// Everyone who can sign in, oldest first.
@@ -239,13 +260,25 @@ struct LogIn {
     password: String,
 }
 
+/// Refused while the account or the client address is locked out; each failure counts against both.
 async fn log_in(
     State(state): State<AppState>,
+    ClientAddress(address): ClientAddress,
     headers: HeaderMap,
     Json(body): Json<LogIn>,
 ) -> Response {
+    let email = normalize_email(&body.email);
+    let keys: Vec<String> = address
+        .map(address_key)
+        .into_iter()
+        .chain(email.as_ref().map(|email| format!("email:{email}")))
+        .collect();
+    let lockout = &state.limits.sign_in;
+    if let Some(wait) = lockout.locked(&keys) {
+        return locked_out(lockout.cooloff(), wait);
+    }
     let mut db = state.db.clone();
-    let user = match normalize_email(&body.email) {
+    let user = match email {
         Some(email) => match User::filter_by_email(&email).first().exec(&mut db).await {
             Ok(user) => user,
             Err(error) => return unavailable(error),
@@ -256,34 +289,43 @@ async fn log_in(
         || password::DUMMY_HASH.clone(),
         |user| user.password_hash.clone(),
     );
-    let password = body.password;
-    let matches = tokio::task::spawn_blocking(move || password::verify(&password, &hash))
-        .await
-        .unwrap_or(false);
+    let matches = match state.passwords.verify(body.password, hash).await {
+        Ok(matches) => matches,
+        Err(password::Busy) => return busy(),
+    };
     match user {
-        Some(user) if matches => signed_in(&mut db, &headers, &user, StatusCode::OK).await,
-        _ => problem(
-            StatusCode::UNAUTHORIZED,
-            "invalid_credentials",
-            "Wrong email or password.",
-        ),
+        Some(user) if matches => {
+            signed_in(&mut db, state.https.secure(&headers), &user, StatusCode::OK).await
+        }
+        _ => {
+            lockout.fail(&keys);
+            match lockout.locked(&keys) {
+                Some(wait) => locked_out(lockout.cooloff(), wait),
+                None => problem(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid_credentials",
+                    "Wrong email or password.",
+                ),
+            }
+        }
     }
 }
 
 async fn log_out(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let mut db = state.db.clone();
-    if let Err(error) = session::end(&mut db, &headers).await {
+    let secure = state.https.secure(&headers);
+    if let Err(error) = session::end(&mut db, &headers, secure).await {
         return unavailable(error);
     }
     (
         StatusCode::NO_CONTENT,
-        [(header::SET_COOKIE, session::clear_cookie())],
+        [(header::SET_COOKIE, session::clear_cookie(secure))],
     )
         .into_response()
 }
 
 /// The signed-in user, with the organization and current project PostHog's MCP server reads.
-async fn me(CurrentUser(user): CurrentUser, State(state): State<AppState>) -> Response {
+pub(crate) async fn me_json(state: &AppState, user: &User) -> Response {
     let mut db = state.db.clone();
     let projects = match crate::projects::list(&mut db).await {
         Ok(projects) => projects,
@@ -298,7 +340,7 @@ async fn me(CurrentUser(user): CurrentUser, State(state): State<AppState>) -> Re
             "organization": crate::organization::ID,
         })
     });
-    let mut body = serde_json::to_value(UserJson::from(&user)).unwrap_or_default();
+    let mut body = serde_json::to_value(UserJson::from(user)).unwrap_or_default();
     if let Some(object) = body.as_object_mut() {
         object.insert("uuid".into(), json!(user.id));
         object.insert("distinct_id".into(), json!(user.id.to_string()));
@@ -315,21 +357,61 @@ async fn me(CurrentUser(user): CurrentUser, State(state): State<AppState>) -> Re
     Json(body).into_response()
 }
 
-async fn signed_in(
-    db: &mut toasty::Db,
-    headers: &HeaderMap,
-    user: &User,
-    status: StatusCode,
-) -> Response {
+async fn signed_in(db: &mut toasty::Db, secure: bool, user: &User, status: StatusCode) -> Response {
     match session::start(db, user.id).await {
         Ok(token) => (
             status,
-            [(header::SET_COOKIE, session::set_cookie(&token, headers))],
+            [(header::SET_COOKIE, session::set_cookie(&token, secure))],
             Json(UserJson::from(user)),
         )
             .into_response(),
         Err(error) => unavailable(error),
     }
+}
+
+/// django-axes' lockout as PostHog answers it (403, `too_many_failed_attempts`), with `Retry-After`.
+fn locked_out(cooloff: Duration, wait: Duration) -> Response {
+    let minutes = cooloff.as_secs() / 60;
+    let body = json!({
+        "type": "authentication_error",
+        "code": "too_many_failed_attempts",
+        "detail": format!("Too many failed login attempts. Please try again in {minutes} minutes."),
+        "attr": null,
+    });
+    with_retry_after((StatusCode::FORBIDDEN, Json(body)).into_response(), wait)
+}
+
+/// A REST framework throttle as PostHog answers it: 429 `throttled`, with `Retry-After`.
+pub(crate) fn throttled(wait: Duration) -> Response {
+    let seconds = seconds(wait);
+    let unit = if seconds == 1 { "second" } else { "seconds" };
+    let body = json!({
+        "type": "throttled_error",
+        "code": "throttled",
+        "detail": format!("Request was throttled. Expected available in {seconds} {unit}."),
+        "attr": null,
+    });
+    with_retry_after(
+        (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response(),
+        wait,
+    )
+}
+
+/// Argon2 has more waiting than [`password::Gate`] lets in.
+pub(crate) fn busy() -> Response {
+    let response = problem(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "busy",
+        "Too many sign-ins at once. Try again in a moment.",
+    );
+    with_retry_after(response, Duration::from_secs(1))
+}
+
+fn with_retry_after(mut response: Response, wait: Duration) -> Response {
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(seconds(wait)));
+    response
 }
 
 /// Trimmed and lowercased; `None` unless it looks like `name@domain`.

@@ -1,8 +1,8 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { expect, test } from "@playwright/test";
+import { expect } from "@playwright/test";
 
-import { createProject, signIn, waitForEvent } from "./admin.ts";
+import { createProject, signIn, waitForEvent, test } from "./admin.ts";
 
 test.skip(!!spawnSync("flutter", ["--version"]).error, "needs Flutter on the PATH");
 

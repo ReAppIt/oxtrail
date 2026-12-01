@@ -3,6 +3,7 @@ import { Link, Outlet, createFileRoute } from "@tanstack/react-router";
 const TABS = [
   { to: "/settings/team", label: "Team" },
   { to: "/settings/api-keys", label: "API keys" },
+  { to: "/settings/password", label: "Password" },
 ] as const;
 
 export const Route = createFileRoute("/_app/settings")({

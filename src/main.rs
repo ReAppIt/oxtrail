@@ -88,9 +88,16 @@ async fn serve(config: Config, db: toasty::Db) -> anyhow::Result<()> {
     let (events, writer) = EventWriter::start_spooled(db.clone(), QUEUE_CAPACITY, &spool)?;
     let retention = retention::start(db.clone(), events.clone());
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
-    tracing::info!(listen = %config.listen, "oxtrail started");
+    tracing::info!(
+        listen = %config.listen,
+        https = ?config.https,
+        trusted_proxies = ?config.proxies,
+        "oxtrail started"
+    );
     let mut state = http::AppState::new(db, events);
     state.allow_registration = config.allow_registration;
+    state.https = config.https;
+    state.proxies = config.proxies;
     let app = http::router(state);
     axum::serve(
         listener,

@@ -8,6 +8,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 
+use super::budget::Held;
 use super::decode::{self, DecodeError};
 use super::token;
 use crate::clock::now_ms;
@@ -335,7 +336,8 @@ fn decode_request(
                 .get(header::CONTENT_ENCODING)
                 .and_then(|value| value.to_str().ok());
             let encoding = if gzip { Some("gzip") } else { encoding };
-            let text = decode::json_body(body, encoding, MAX_DECODED_BYTES).map_err(describe)?;
+            let text = decode::json_body(body, encoding, MAX_DECODED_BYTES, &mut Held::default())
+                .map_err(describe)?;
             if serde_json::from_str::<Value>(&text).is_ok() {
                 text
             } else {
@@ -357,6 +359,7 @@ fn describe(error: DecodeError) -> String {
         DecodeError::Empty => "empty body".into(),
         DecodeError::Invalid(message) => message,
         DecodeError::TooLarge => "body too large".into(),
+        DecodeError::Busy => "too busy to read the body".into(),
     }
 }
 

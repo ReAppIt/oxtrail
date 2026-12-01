@@ -1,8 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { expect, test } from "@playwright/test";
+import { expect } from "@playwright/test";
 
-import { createProject, signIn, waitForEvent } from "./admin.ts";
+import { createProject, signIn, waitForEvent, test } from "./admin.ts";
 
 test("posthog-node's events and person show in the dashboard", async ({ page, baseURL }) => {
   await signIn(page);

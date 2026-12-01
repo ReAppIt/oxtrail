@@ -1,5 +1,6 @@
 //! What the SDKs call: event capture, flags and remote config (docs/compat/intake.md).
 
+pub mod budget;
 pub mod cpu;
 pub mod decode;
 pub mod flags;
@@ -13,17 +14,15 @@ pub mod v0;
 pub mod v1;
 pub mod writer;
 
-use std::net::SocketAddr;
-
-use axum::Extension;
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, Method, Uri};
 use axum::response::Response;
 use axum::routing::{MethodRouter, any, get, on, post};
 use tower_http::cors::CorsLayer;
 
+use crate::client::ClientAddress;
 use crate::http::AppState;
 
 /// Properties of one event larger than this are refused.
@@ -76,10 +75,9 @@ fn legacy(route: v0::Route) -> MethodRouter<AppState> {
                         method: Method,
                         uri: Uri,
                         headers: HeaderMap,
-                        connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+                        address: ClientAddress,
                         body: Bytes| async move {
-        let peer = connect_info.map(|Extension(ConnectInfo(peer))| peer);
-        v0::handle(route, state, method, uri, headers, peer, body).await
+        v0::handle(route, state, method, uri, headers, address.text(), body).await
     };
     get(handler)
         .post(handler)
@@ -95,18 +93,6 @@ fn flags_route(route: flags::Route) -> MethodRouter<AppState> {
         },
     )
     .layer(DefaultBodyLimit::max(flags::MAX_BODY_BYTES))
-}
-
-/// The first `X-Forwarded-For` address (Oxtrail runs behind a proxy), else the peer address.
-pub fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> Option<String> {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(',').next())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .or_else(|| peer.map(|peer| peer.ip().to_string()))
 }
 
 /// NUL becomes U+FFFD and anything past 200 characters is cut, as PostHog does.

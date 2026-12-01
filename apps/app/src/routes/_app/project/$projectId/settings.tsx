@@ -1,3 +1,4 @@
+import { Button } from "@oxtrail/ui/components/button";
 import { Checkbox } from "@oxtrail/ui/components/checkbox";
 import { Label } from "@oxtrail/ui/components/label";
 import { NativeSelect, NativeSelectOption } from "@oxtrail/ui/components/native-select";
@@ -15,6 +16,7 @@ export const Route = createFileRoute("/_app/project/$projectId/settings")({
 
 function Settings() {
   const { project: current } = project.useLoaderData();
+  const { user } = Route.useRouteContext();
   const host = window.location.origin;
   return (
     <div className="grid max-w-3xl grid-cols-[minmax(0,1fr)] gap-8">
@@ -29,6 +31,7 @@ function Settings() {
         <code className="mt-3 block rounded-md border bg-muted px-3 py-2 text-xs break-all">
           {current.api_token}
         </code>
+        {user.is_admin ? <ResetToken project={current} /> : null}
       </section>
       <section aria-labelledby="setup">
         <h2 id="setup" className="text-lg font-semibold">
@@ -61,6 +64,50 @@ function Settings() {
           </code>
         </section>
       ) : null}
+    </div>
+  );
+}
+
+/** Asks once more, then gives the project a new token; the old one stops working at once. */
+function ResetToken({ project: current }: { project: Project }) {
+  const router = useRouter();
+  const [confirming, setConfirming] = useState(false);
+  const [note, setNote] = useState("");
+
+  async function reset() {
+    setNote("");
+    try {
+      await api.resetToken(current.id);
+      await router.invalidate();
+      setConfirming(false);
+      setNote("The token was reset. The old one no longer works: give the SDKs the new one.");
+    } catch (error) {
+      setNote(error instanceof Error ? error.message : "Not reset. Try again.");
+    }
+  }
+
+  return (
+    <div className="mt-3 grid gap-2 text-sm">
+      {confirming ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <span>SDKs and Sentry DSNs that use this token stop sending at once. Reset it?</span>
+          <Button variant="destructive" onClick={reset}>
+            Yes, reset the token
+          </Button>
+          <Button variant="outline" onClick={() => setConfirming(false)}>
+            Cancel
+          </Button>
+        </div>
+      ) : (
+        <div>
+          <Button variant="outline" onClick={() => setConfirming(true)}>
+            Reset token
+          </Button>
+        </div>
+      )}
+      <p aria-live="polite" className="text-muted-foreground">
+        {note}
+      </p>
     </div>
   );
 }

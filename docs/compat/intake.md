@@ -332,6 +332,9 @@ posthog-js `packages/browser/src/posthog-core.ts`, `packages/browser/src/extensi
 - A `{"api_key", "batch"}` wrapper, a Capture V1 body or batch item with a key repeated is refused (400): it is
   read without building it, and that reader refuses repeated fields. PostHog keeps the last.
 - No feature flags yet: `/flags` and `/decide` always answer "no flags", and remote config says `hasFeatureFlags: false`.
+- The client address stored on an event (`ip`) is the one the nearest trusted proxy appended to
+  `X-Forwarded-For` (`OXTRAIL_TRUSTED_PROXIES`; by default one proxy, when the peer is on this machine or a
+  private network), else the peer's. PostHog's capture takes the leftmost entry, which the sender writes.
 - No 408 for stalled bodies and no quota or rate limits.
 
 ## 8. Limits
@@ -346,6 +349,7 @@ has them; Oxtrail's own otherwise. An SDK sending as PostHog's SDKs do stays far
 | Capture V1 body | 10 MiB on the wire, 50 MiB decoded | 413 `payload_too_large` | PostHog: `V1_MAX_COMPRESSED_BODY_BYTES`, `V1_MAX_DECOMPRESSED_BODY_BYTES` |
 | One Capture V1 event | 1 MiB of properties | stored with `{}` | Oxtrail |
 | Decoding | 2 to 4 requests (the cores) decode and read their events at once, off the threads that answer requests; the others wait | waits | Oxtrail (PostHog: an optional `CONCURRENCY_LIMIT`) |
+| In flight | 256 MiB, shared by every intake request: bodies as they arrive (one of more than 25 MiB is left to its route's 413), then what they decode to and the events made from them | 503, which the SDKs retry (V1: its JSON error) | Oxtrail |
 | Waiting to be written | 100,000 events, and 256 MiB of events, logs and recordings (an event counts twice its properties) | 503 (V1 with `Retry-After: 1`) | Oxtrail |
 | One write transaction | 1,000 events or 16 MiB of them | the rest go in the next | Oxtrail |
 

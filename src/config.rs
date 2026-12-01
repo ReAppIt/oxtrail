@@ -1,6 +1,10 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use anyhow::Context;
+
+use crate::client::{Https, Proxies};
+
 /// Runtime settings, read from `OXTRAIL_*` environment variables.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -10,6 +14,10 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// `OXTRAIL_ALLOW_REGISTRATION=true`: anyone may sign up, not only the first user.
     pub allow_registration: bool,
+    /// `OXTRAIL_HTTPS`: `auto` (default), `true` or `false`.
+    pub https: Https,
+    /// `OXTRAIL_TRUSTED_PROXIES`: `auto` (default) or how many proxies append to `X-Forwarded-For`.
+    pub proxies: Proxies,
 }
 
 impl Config {
@@ -22,10 +30,19 @@ impl Config {
             .unwrap_or_else(|| PathBuf::from("data"));
         let allow_registration = std::env::var("OXTRAIL_ALLOW_REGISTRATION")
             .is_ok_and(|value| matches!(value.trim(), "true" | "1"));
+        let https = std::env::var("OXTRAIL_HTTPS").unwrap_or_default();
+        let https = Https::parse(&https)
+            .with_context(|| format!("OXTRAIL_HTTPS is {https:?}; use auto, true or false"))?;
+        let proxies = std::env::var("OXTRAIL_TRUSTED_PROXIES").unwrap_or_default();
+        let proxies = Proxies::parse(&proxies).with_context(|| {
+            format!("OXTRAIL_TRUSTED_PROXIES is {proxies:?}; use auto or a number")
+        })?;
         Ok(Self {
             listen,
             data_dir,
             allow_registration,
+            https,
+            proxies,
         })
     }
 

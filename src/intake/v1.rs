@@ -15,8 +15,9 @@ use super::decode::{self, DecodeError};
 use super::time::{correct_skew, parse_strict};
 use super::token;
 use super::writer::NewEvent;
-use super::{MAX_EVENT_BYTES, client_ip, is_placeholder_distinct_id, normalize_distinct_id};
+use super::{MAX_EVENT_BYTES, is_placeholder_distinct_id, normalize_distinct_id};
 use super::{cpu, raw};
+use crate::client::ClientAddress;
 use crate::clock::now_ms;
 use crate::http::AppState;
 use crate::persons;
@@ -57,7 +58,7 @@ fn error(status: StatusCode, tag: &str, description: impl Into<String>) -> Respo
 pub async fn handle(
     State(state): State<AppState>,
     headers: HeaderMap,
-    connect_info: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    address: ClientAddress,
     body: Bytes,
 ) -> Response {
     let received_at_ms = now_ms();
@@ -156,15 +157,29 @@ pub async fn handle(
     }
 
     let content_encoding = content_encoding.map(str::to_owned);
+    let mut held = state.in_flight.share();
     let batch = cpu::run(move || {
-        let text = decode::json_body(&body, content_encoding.as_deref(), MAX_DECODED_BYTES)?;
+        let text = decode::json_body(
+            &body,
+            content_encoding.as_deref(),
+            MAX_DECODED_BYTES,
+            &mut held,
+        )?;
         drop(body);
-        Ok(parse_batch(&text))
+        Ok((parse_batch(&text), held))
     })
     .await;
-    let batch = match batch {
-        Ok(Ok(batch)) => batch,
-        Ok(Err(message)) => return error(StatusCode::BAD_REQUEST, "invalid_body", message),
+    // `held` stays with the parsed events, which take about what their text took.
+    let (batch, held) = match batch {
+        Ok((Ok(batch), held)) => (batch, held),
+        Ok((Err(message), _)) => return error(StatusCode::BAD_REQUEST, "invalid_body", message),
+        Err(DecodeError::Busy) => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                "transient error, please retry",
+            );
+        }
         Err(DecodeError::TooLarge) => {
             return error(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -192,11 +207,12 @@ pub async fn handle(
             );
         }
     };
-    let ip = client_ip(&headers, connect_info.map(|axum::Extension(info)| info.0));
+    let ip = address.text();
     let writer = state.events.clone();
     let (results, queued) = cpu::run(move || {
         let (results, new_events) =
             process(batch, project_id, request_timestamp_ms, received_at_ms, ip);
+        drop(held);
         (results, writer.try_send_all(new_events))
     })
     .await;

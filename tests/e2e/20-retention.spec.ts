@@ -1,6 +1,6 @@
-import { type Page, expect, test } from "@playwright/test";
+import { type Page, expect } from "@playwright/test";
 
-import { createProject, signIn } from "./admin.ts";
+import { createProject, signIn, test } from "./admin.ts";
 
 /** Waits for the settings page to save the project, as each control saves on change. */
 async function saved(page: Page, projectId: string, change: () => Promise<unknown>) {

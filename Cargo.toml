@@ -38,7 +38,7 @@ opentelemetry-proto = { version = "0.33.1", default-features = false, features =
 prost = "0.14.6"
 
 [dev-dependencies]
-http-body-util = "0.1.5"
+http-body-util = { version = "0.1.5", features = ["channel"] }
 lz-str = "0.2.1"
-tokio = { version = "1.54.1", features = ["process"] }
+tokio = { version = "1.54.1", features = ["process", "test-util"] }
 tower = { version = "0.5.3", features = ["util"] }

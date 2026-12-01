@@ -1,6 +1,6 @@
-import { expect, test } from "@playwright/test";
+import { expect } from "@playwright/test";
 
-import { createProject, signIn, waitForEvent } from "./admin.ts";
+import { createProject, signIn, waitForEvent, test } from "./admin.ts";
 
 test("posthog-js in a React app: pageview, a click, a custom event and identify", async ({
   page,

@@ -1,12 +1,17 @@
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::State;
-use axum::http::StatusCode;
+use axum::extract::{Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use tower_http::catch_panic::CatchPanicLayer;
 
+use crate::auth::password::Gate;
+use crate::auth::throttle::Limits;
+use crate::client::{Https, Proxies};
+use crate::intake::budget::Budget;
 use crate::intake::token::ProjectTokens;
 use crate::intake::writer::EventWriter;
 use crate::ui;
@@ -20,6 +25,16 @@ pub struct AppState {
     /// `OXTRAIL_ALLOW_REGISTRATION`: anyone may sign up, not only the first user.
     pub allow_registration: bool,
     pub sign_up_lock: Arc<tokio::sync::Mutex<()>>,
+    /// `OXTRAIL_HTTPS`.
+    pub https: Https,
+    /// `OXTRAIL_TRUSTED_PROXIES`.
+    pub proxies: Proxies,
+    /// How fast sign-in, sign-up and password changes may be tried.
+    pub limits: Arc<Limits>,
+    /// Argon2's turns.
+    pub passwords: Gate,
+    /// The bytes intake holds for requests it is reading.
+    pub in_flight: Budget,
 }
 
 impl AppState {
@@ -30,25 +45,75 @@ impl AppState {
             events,
             allow_registration: false,
             sign_up_lock: Arc::default(),
+            https: Https::default(),
+            proxies: Proxies::default(),
+            limits: Arc::default(),
+            passwords: Gate::default(),
+            in_flight: Budget::default(),
         }
     }
 }
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
-        .route("/_health", get(health))
+    // What the SDKs call, from any origin: no dashboard headers, and bodies held in one budget.
+    let intake = Router::new()
         .merge(intake::routes())
+        .merge(errors::sentry::routes())
+        .merge(logs::routes())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            intake::budget::hold_body,
+        ));
+    let dashboard = Router::new()
         .merge(auth::routes())
         .merge(api::routes())
         .merge(query::routes())
-        .merge(errors::sentry::routes())
         .merge(errors::api::routes())
-        .merge(logs::routes())
         .merge(logs::api::routes())
         .merge(replay::api::routes())
         .fallback(ui::serve)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_headers,
+        ));
+    Router::new()
+        .route("/_health", get(health))
+        .merge(intake)
+        .merge(dashboard)
         .layer(catch_panics())
         .with_state(state)
+}
+
+/// What the dashboard may load. Recordings replay in an `about:blank` frame that inherits it, so it
+/// also keeps their scripts, frames and plain-HTTP fetches out.
+pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; \
+    style-src 'self' 'unsafe-inline' https: data:; img-src 'self' data: blob: https:; \
+    font-src 'self' data: https:; media-src 'self' data: blob: https:; connect-src 'self'; \
+    frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+
+/// HSTS for a year, sent only when the request is for HTTPS.
+const HSTS: &str = "max-age=31536000";
+
+/// Adds the dashboard's security headers to every dashboard and API answer.
+async fn security_headers(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let secure = state.https.secure(request.headers());
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    for (name, value) in [
+        (header::CONTENT_SECURITY_POLICY, CONTENT_SECURITY_POLICY),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::REFERRER_POLICY, "same-origin"),
+        (header::X_FRAME_OPTIONS, "DENY"),
+    ] {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    if secure {
+        headers.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static(HSTS),
+        );
+    }
+    response
 }
 
 type PanicHandler = fn(Box<dyn std::any::Any + Send + 'static>) -> Response;
