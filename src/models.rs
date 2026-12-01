@@ -164,3 +164,101 @@ pub struct PersonalApiKey {
     /// Unix time in milliseconds, updated at most every few minutes.
     pub last_used_at_ms: Option<i64>,
 }
+
+/// A saved insight: a query with a name, as PostHog's `insights` API keeps it.
+#[derive(Debug, toasty::Model)]
+#[index(project_id, last_modified_at_ms)]
+pub struct Insight {
+    #[key]
+    #[auto]
+    pub id: i64,
+
+    /// 8 letters and digits, used in links.
+    #[unique]
+    pub short_id: String,
+
+    pub project_id: uuid::Uuid,
+
+    pub name: Option<String>,
+
+    /// The name the dashboard made up from the query, kept as sent.
+    pub derived_name: Option<String>,
+
+    pub description: Option<String>,
+
+    /// The query as JSON, usually an `InsightVizNode`.
+    pub query: String,
+
+    /// Tag names as a JSON array.
+    pub tags: String,
+
+    pub favorited: bool,
+
+    pub saved: bool,
+
+    pub deleted: bool,
+
+    /// Unix time in milliseconds.
+    pub created_at_ms: i64,
+
+    pub created_by: Option<uuid::Uuid>,
+
+    /// Unix time in milliseconds: the last change to the name, description or query.
+    pub last_modified_at_ms: i64,
+
+    pub last_modified_by: Option<uuid::Uuid>,
+}
+
+/// A dashboard of insight and text tiles.
+#[derive(Debug, toasty::Model)]
+#[index(project_id)]
+pub struct Dashboard {
+    #[key]
+    #[auto]
+    pub id: i64,
+
+    pub project_id: uuid::Uuid,
+
+    pub name: Option<String>,
+
+    pub description: String,
+
+    pub pinned: bool,
+
+    /// Tag names as a JSON array.
+    pub tags: String,
+
+    /// Filters applied to every tile, as a JSON object (`date_from`, `date_to`, `properties`).
+    pub filters: String,
+
+    pub deleted: bool,
+
+    /// Unix time in milliseconds.
+    pub created_at_ms: i64,
+
+    pub created_by: Option<uuid::Uuid>,
+}
+
+/// One tile of a dashboard: an insight, or a text.
+#[derive(Debug, toasty::Model)]
+#[index(dashboard_id)]
+#[index(insight_id)]
+pub struct DashboardTile {
+    #[key]
+    #[auto]
+    pub id: i64,
+
+    pub dashboard_id: i64,
+
+    pub insight_id: Option<i64>,
+
+    /// The text of a text tile.
+    pub text: Option<String>,
+
+    /// Grid positions as a JSON object (`{"sm": {"x", "y", "w", "h"}}`).
+    pub layouts: String,
+
+    pub color: Option<String>,
+
+    pub deleted: bool,
+}

@@ -365,11 +365,7 @@ async fn the_mcp_paths_and_errors() {
             json!({ "kind": "HogQLQuery", "query": "select 1" }),
             "HogQL",
         ),
-        (
-            "query/",
-            json!({ "kind": "PathsQuery" }),
-            "PathsQuery",
-        ),
+        ("query/", json!({ "kind": "PathsQuery" }), "PathsQuery"),
         (
             "query/",
             json!({ "kind": "TrendsQuery", "series": [{ "kind": "ActionsNode", "id": 1 }] }),

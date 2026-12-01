@@ -41,13 +41,21 @@ impl Setup {
     }
 
     async fn post(&self, path: &str, body: Value) -> (StatusCode, Value) {
+        self.call(Method::POST, path, Some(body)).await
+    }
+
+    async fn call(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
         let request = Request::builder()
-            .method(Method::POST)
+            .method(method)
             .uri(path)
-            .header(header::COOKIE, &self.cookie)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap();
+            .header(header::COOKIE, &self.cookie);
+        let request = match body {
+            Some(body) => request
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string())),
+            None => request.body(Body::empty()),
+        }
+        .unwrap();
         let response = self.app.clone().oneshot(request).await.unwrap();
         let status = response.status();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
@@ -369,4 +377,147 @@ async fn retention_cohorts_like_posthog() {
     cumulative["retentionFilter"]["cumulative"] = json!(true);
     let body = setup.query(&project, cumulative).await;
     assert_eq!(grid(&body)[0], [2.0, 2.0, 2.0]);
+}
+
+#[tokio::test]
+async fn saved_insights_on_dashboards() {
+    let setup = Setup::new().await;
+    let project = setup.project(&signups()).await;
+    let base = format!("/api/projects/{project}");
+
+    // A bare query is kept inside an InsightVizNode; results come only with `refresh`.
+    let (status, insight) = setup
+        .post(
+            &format!("{base}/insights/"),
+            json!({ "name": "Sign-ups", "query": signup_funnel(json!({})), "tags": ["growth"] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{insight}");
+    let id = insight["id"].as_i64().unwrap();
+    let short_id = insight["short_id"].as_str().unwrap().to_owned();
+    assert_eq!(short_id.len(), 8);
+    assert_eq!(insight["query"]["kind"], "InsightVizNode");
+    assert_eq!(insight["query"]["source"]["kind"], "FunnelsQuery");
+    assert_eq!(insight["result"], Value::Null);
+    assert_eq!(insight["created_by"]["email"], "ann@example.com");
+
+    let (_, listed) = setup
+        .call(
+            Method::GET,
+            &format!("{base}/insights/?short_id={short_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(listed["count"], 1);
+    let (_, by_short_id) = setup
+        .call(
+            Method::GET,
+            &format!("{base}/insights/{short_id}/?refresh=blocking"),
+            None,
+        )
+        .await;
+    assert_eq!(by_short_id["id"], id);
+    assert_eq!(counts(&by_short_id["result"]), [4, 3, 2]);
+
+    // A dashboard, the insight on it through the insight's `dashboards`, and a text tile.
+    let (status, dashboard) = setup
+        .post(&format!("{base}/dashboards/"), json!({ "name": "Growth" }))
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let dashboard_id = dashboard["id"].as_i64().unwrap();
+    let (status, updated) = setup
+        .call(
+            Method::PATCH,
+            &format!("{base}/insights/{id}/"),
+            Some(json!({ "dashboards": [dashboard_id], "description": "Who signs up" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["dashboards"], json!([dashboard_id]));
+    let (status, _) = setup
+        .post(
+            &format!("{base}/dashboards/{dashboard_id}/create_text_tile/"),
+            json!({ "body": "Funnel of the week", "layouts": { "sm": { "x": 0, "y": 0, "w": 12, "h": 1 } } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // The dashboard's date range applies to its tiles: only D converts after the 28th.
+    setup
+        .call(
+            Method::PATCH,
+            &format!("{base}/dashboards/{dashboard_id}/"),
+            Some(json!({ "filters": { "date_from": "2026-11-28", "date_to": "2026-11-30" } })),
+        )
+        .await;
+    let (_, full) = setup
+        .call(
+            Method::GET,
+            &format!("{base}/dashboards/{dashboard_id}/?refresh=true"),
+            None,
+        )
+        .await;
+    let tiles = full["tiles"].as_array().unwrap();
+    assert_eq!(tiles.len(), 2);
+    assert_eq!(
+        tiles[0]["text"]["body"], "Funnel of the week",
+        "laid out first"
+    );
+    assert_eq!(counts(&tiles[1]["insight"]["result"]), [1, 1, 1]);
+    let (_, run) = setup
+        .call(
+            Method::GET,
+            &format!("{base}/dashboards/{dashboard_id}/run_insights/?output_format=json"),
+            None,
+        )
+        .await;
+    assert_eq!(run["results"].as_array().unwrap().len(), 1);
+    assert_eq!(run["results"][0]["insight"]["short_id"], short_id.as_str());
+
+    // Removing the tile leaves the insight; deleting is a PATCH, and DELETE is refused.
+    let tile = tiles[1]["id"].as_i64().unwrap();
+    let (status, _) = setup
+        .post(
+            &format!("{base}/dashboards/{dashboard_id}/delete_tile/"),
+            json!({ "tile_id": tile }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, insight) = setup
+        .call(Method::GET, &format!("{base}/insights/{id}/"), None)
+        .await;
+    assert_eq!(insight["dashboards"], json!([]));
+    assert_eq!(
+        setup
+            .call(Method::DELETE, &format!("{base}/insights/{id}/"), None)
+            .await
+            .0,
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    setup
+        .call(
+            Method::PATCH,
+            &format!("{base}/insights/{id}/"),
+            Some(json!({ "deleted": true })),
+        )
+        .await;
+    assert_eq!(
+        setup
+            .call(Method::GET, &format!("{base}/insights/{id}/"), None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    let (_, listed) = setup
+        .call(Method::GET, &format!("{base}/insights/"), None)
+        .await;
+    assert_eq!(listed["count"], 0);
+
+    let (status, body) = setup
+        .post(&format!("{base}/insights/"), json!({ "name": "Nothing" }))
+        .await;
+    assert_eq!(
+        (status, body["attr"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("query"))
+    );
 }

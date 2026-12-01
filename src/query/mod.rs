@@ -34,7 +34,7 @@ pub fn routes() -> Router<AppState> {
 
 /// A query PostHog would also refuse, or one Oxtrail can't run yet: 400 in PostHog's shape.
 #[derive(Debug)]
-pub struct QueryError(String);
+pub struct QueryError(pub String);
 
 impl QueryError {
     pub fn new(detail: impl Into<String>) -> Self {

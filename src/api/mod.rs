@@ -2,6 +2,7 @@
 //! Every route needs a signed-in user; every project is visible to every user.
 
 mod definitions;
+mod insights;
 pub(crate) mod rows;
 
 use axum::extract::{Path, Query, State};
@@ -23,6 +24,7 @@ const MAX_LIMIT: usize = 500;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .merge(insights::routes())
         .route("/api/organizations/", get(list_organizations))
         .route("/api/organizations/{organization}/", get(get_organization))
         .route(
