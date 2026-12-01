@@ -1,0 +1,349 @@
+//! The dashboard's REST API, in PostHog's shapes: `{ "results": [...], "next": <url or null> }` lists.
+//! Every route needs a signed-in user; every project is visible to every user.
+
+mod rows;
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+use crate::auth::{CurrentUser, problem};
+use crate::http::AppState;
+use crate::models::{PersonDistinctId, Project};
+use crate::projects;
+use rows::{Row, cursor_after, iso};
+
+const DEFAULT_LIMIT: usize = 100;
+const MAX_LIMIT: usize = 500;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/projects/", get(list_projects).post(create_project))
+        .route("/api/projects/{project}/", get(get_project))
+        .route("/api/projects/{project}/events/", get(list_events))
+        .route("/api/projects/{project}/persons/", get(list_persons))
+        .route("/api/projects/{project}/persons/{person}/", get(get_person))
+}
+
+fn project_json(project: &Project) -> Value {
+    json!({
+        "id": project.id,
+        "name": project.name,
+        "api_token": project.api_token,
+        "created_at": iso(project.created_at_ms),
+    })
+}
+
+async fn list_projects(_: CurrentUser, State(state): State<AppState>) -> Response {
+    let mut db = state.db.clone();
+    match projects::list(&mut db).await {
+        Ok(projects) => {
+            let results: Vec<Value> = projects.iter().map(project_json).collect();
+            Json(json!({ "results": results, "next": null })).into_response()
+        }
+        Err(error) => unavailable(error),
+    }
+}
+
+#[derive(Deserialize)]
+struct NewProject {
+    name: String,
+}
+
+async fn create_project(
+    _: CurrentUser,
+    State(state): State<AppState>,
+    Json(body): Json<NewProject>,
+) -> Response {
+    let name = body.name.trim();
+    if name.is_empty() || name.chars().count() > 100 {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "invalid_name",
+            "Enter a name of up to 100 characters.",
+        );
+    }
+    let mut db = state.db.clone();
+    match projects::create(&mut db, name).await {
+        Ok(project) => (StatusCode::CREATED, Json(project_json(&project))).into_response(),
+        Err(error) => unavailable(error),
+    }
+}
+
+async fn get_project(
+    _: CurrentUser,
+    State(state): State<AppState>,
+    Path(project): Path<String>,
+) -> Response {
+    match find_project(&state, &project).await {
+        Ok(project) => Json(project_json(&project)).into_response(),
+        Err(response) => response,
+    }
+}
+
+async fn find_project(state: &AppState, id: &str) -> Result<Project, Response> {
+    let not_found = || {
+        problem(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "There is no such project.",
+        )
+    };
+    let id = uuid::Uuid::parse_str(id).map_err(|_| not_found())?;
+    let mut db = state.db.clone();
+    Project::filter_by_id(id)
+        .first()
+        .exec(&mut db)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(not_found)
+}
+
+#[derive(Deserialize)]
+struct EventFilters {
+    event: Option<String>,
+    distinct_id: Option<String>,
+    person_id: Option<uuid::Uuid>,
+    cursor: Option<String>,
+    limit: Option<usize>,
+}
+
+/// Newest first. A person filter covers every distinct ID merged into that person.
+async fn list_events(
+    _: CurrentUser,
+    State(state): State<AppState>,
+    Path(project): Path<String>,
+    Query(filters): Query<EventFilters>,
+) -> Response {
+    let project = match find_project(&state, &project).await {
+        Ok(project) => project,
+        Err(response) => return response,
+    };
+    let limit = filters.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let mut sql = String::from(
+        "SELECT e.uuid, e.event, e.distinct_id, e.timestamp_ms, e.properties, \
+         p.id, p.properties, p.is_identified \
+         FROM events e \
+         LEFT JOIN person_distinct_ids d ON d.project_id = e.project_id AND d.distinct_id = e.distinct_id \
+         LEFT JOIN people p ON p.id = d.person_id \
+         WHERE e.project_id = ?1",
+    );
+    let mut binds = rows::Binds::new(project.id);
+    if let Some(event) = &filters.event {
+        sql += &format!(" AND e.event = {}", binds.text(event));
+    }
+    if let Some(distinct_id) = &filters.distinct_id {
+        sql += &format!(" AND e.distinct_id = {}", binds.text(distinct_id));
+    }
+    if let Some(person) = filters.person_id {
+        sql += &format!(" AND d.person_id = {}", binds.uuid(person));
+    }
+    if let Some((ms, id)) = filters.cursor.as_deref().and_then(cursor_after) {
+        let (ms, id) = (binds.int(ms), binds.uuid(id));
+        sql +=
+            &format!(" AND (e.timestamp_ms < {ms} OR (e.timestamp_ms = {ms} AND e.uuid < {id}))");
+    }
+    sql += &format!(
+        " ORDER BY e.timestamp_ms DESC, e.uuid DESC LIMIT {}",
+        limit + 1
+    );
+
+    let rows = match binds.query(&state.db, &sql, rows::EVENT_COLUMNS).await {
+        Ok(rows) => rows,
+        Err(error) => return unavailable(error),
+    };
+    let has_more = rows.len() > limit;
+    let results: Vec<Value> = rows.iter().take(limit).map(event_json).collect();
+    let next = has_more.then(|| {
+        let last = &rows[limit - 1];
+        let mut query = form_urlencoded::Serializer::new(String::new());
+        query.append_pair("cursor", &format!("{}_{}", last.int(3), last.uuid(0)));
+        for (key, value) in [
+            ("event", &filters.event),
+            ("distinct_id", &filters.distinct_id),
+        ] {
+            if let Some(value) = value {
+                query.append_pair(key, value);
+            }
+        }
+        if let Some(person) = filters.person_id {
+            query.append_pair("person_id", &person.to_string());
+        }
+        format!("/api/projects/{}/events/?{}", project.id, query.finish())
+    });
+    Json(json!({ "results": results, "next": next })).into_response()
+}
+
+fn event_json(row: &Row) -> Value {
+    let properties = row.object(4);
+    let person = row.optional_uuid(5).map(|id| {
+        let person_properties = row.object(6);
+        json!({
+            "id": id,
+            "name": display_name(&person_properties, &row.text(2)),
+            "is_identified": row.flag(7),
+        })
+    });
+    json!({
+        "id": row.uuid(0),
+        "event": row.text(1),
+        "distinct_id": row.text(2),
+        "timestamp": iso(row.int(3)),
+        "properties": properties,
+        "person": person,
+    })
+}
+
+/// PostHog's default: the `email`, `name` or `username` property, else the distinct ID.
+fn display_name(properties: &Map<String, Value>, fallback: &str) -> String {
+    ["email", "name", "username"]
+        .iter()
+        .find_map(|key| {
+            properties
+                .get(*key)
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+        })
+        .unwrap_or(fallback)
+        .to_owned()
+}
+
+#[derive(Deserialize)]
+struct PersonFilters {
+    search: Option<String>,
+    cursor: Option<String>,
+    limit: Option<usize>,
+}
+
+/// Newest first; `search` matches a property value or a distinct ID.
+async fn list_persons(
+    _: CurrentUser,
+    State(state): State<AppState>,
+    Path(project): Path<String>,
+    Query(filters): Query<PersonFilters>,
+) -> Response {
+    let project = match find_project(&state, &project).await {
+        Ok(project) => project,
+        Err(response) => return response,
+    };
+    let limit = filters.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let mut sql = String::from(
+        "SELECT p.id, p.properties, p.is_identified, p.created_at_ms FROM people p WHERE p.project_id = ?1",
+    );
+    let mut binds = rows::Binds::new(project.id);
+    if let Some(search) = filters
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|search| !search.is_empty())
+    {
+        let pattern = binds.text(&format!("%{}%", rows::escape_like(search)));
+        sql += &format!(
+            " AND (p.properties LIKE {pattern} ESCAPE '\\' OR EXISTS (SELECT 1 FROM person_distinct_ids d \
+             WHERE d.person_id = p.id AND d.distinct_id LIKE {pattern} ESCAPE '\\'))"
+        );
+    }
+    if let Some((ms, id)) = filters.cursor.as_deref().and_then(cursor_after) {
+        let (ms, id) = (binds.int(ms), binds.uuid(id));
+        sql +=
+            &format!(" AND (p.created_at_ms < {ms} OR (p.created_at_ms = {ms} AND p.id < {id}))");
+    }
+    sql += &format!(
+        " ORDER BY p.created_at_ms DESC, p.id DESC LIMIT {}",
+        limit + 1
+    );
+
+    let rows = match binds.query(&state.db, &sql, rows::PERSON_COLUMNS).await {
+        Ok(rows) => rows,
+        Err(error) => return unavailable(error),
+    };
+    let mut results = Vec::with_capacity(rows.len().min(limit));
+    for row in rows.iter().take(limit) {
+        match person_json(&state, row).await {
+            Ok(person) => results.push(person),
+            Err(error) => return unavailable(error),
+        }
+    }
+    let next = (rows.len() > limit).then(|| {
+        let last = &rows[limit - 1];
+        let mut query = form_urlencoded::Serializer::new(String::new());
+        query.append_pair("cursor", &format!("{}_{}", last.int(3), last.uuid(0)));
+        if let Some(search) = &filters.search {
+            query.append_pair("search", search);
+        }
+        format!("/api/projects/{}/persons/?{}", project.id, query.finish())
+    });
+    Json(json!({ "results": results, "next": next })).into_response()
+}
+
+async fn get_person(
+    _: CurrentUser,
+    State(state): State<AppState>,
+    Path((project, person)): Path<(String, String)>,
+) -> Response {
+    let project = match find_project(&state, &project).await {
+        Ok(project) => project,
+        Err(response) => return response,
+    };
+    let Ok(person) = uuid::Uuid::parse_str(&person) else {
+        return problem(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "There is no such person.",
+        );
+    };
+    let mut binds = rows::Binds::new(project.id);
+    let sql = format!(
+        "SELECT p.id, p.properties, p.is_identified, p.created_at_ms FROM people p \
+         WHERE p.project_id = ?1 AND p.id = {}",
+        binds.uuid(person)
+    );
+    match binds.query(&state.db, &sql, rows::PERSON_COLUMNS).await {
+        Ok(rows) => match rows.first() {
+            Some(row) => match person_json(&state, row).await {
+                Ok(person) => Json(person).into_response(),
+                Err(error) => unavailable(error),
+            },
+            None => problem(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "There is no such person.",
+            ),
+        },
+        Err(error) => unavailable(error),
+    }
+}
+
+async fn person_json(state: &AppState, row: &Row) -> toasty::Result<Value> {
+    let id = row.uuid(0);
+    let mut db = state.db.clone();
+    let mut distinct_ids: Vec<String> = PersonDistinctId::filter_by_person_id(id)
+        .exec(&mut db)
+        .await?
+        .into_iter()
+        .map(|link| link.distinct_id)
+        .collect();
+    distinct_ids.sort();
+    let properties = row.object(1);
+    Ok(json!({
+        "id": id,
+        "name": display_name(&properties, distinct_ids.first().map_or("", String::as_str)),
+        "distinct_ids": distinct_ids,
+        "properties": properties,
+        "is_identified": row.flag(2),
+        "created_at": iso(row.int(3)),
+    }))
+}
+
+fn unavailable(error: impl std::fmt::Display) -> Response {
+    tracing::error!(%error, "api request failed");
+    problem(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "Oxtrail could not reach its database. Try again.",
+    )
+}

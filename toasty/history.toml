@@ -9,3 +9,8 @@ snapshot_name = "0000_snapshot.toml"
 id = 4984875585151927320
 name = "0001_persons.sql"
 snapshot_name = "0001_snapshot.toml"
+
+[[migrations]]
+id = 2740188360306596387
+name = "0002_users.sql"
+snapshot_name = "0002_snapshot.toml"

@@ -1,0 +1,82 @@
+export type User = { id: string; email: string; name: string; is_admin: boolean };
+
+export type AuthState = { user: User | null; has_users: boolean; sign_up_open: boolean };
+
+/** An error answer from Oxtrail: `code` for the program, `detail` to show people. */
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    detail: string,
+  ) {
+    super(detail);
+  }
+}
+
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const response = await fetch(path, {
+    method,
+    credentials: "same-origin",
+    headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!response.ok) {
+    const problem = (await response.json().catch(() => ({}))) as { code?: string; detail?: string };
+    throw new ApiError(
+      response.status,
+      problem.code ?? "unknown",
+      problem.detail ?? "Something went wrong. Try again.",
+    );
+  }
+  return (response.status === 204 ? undefined : await response.json()) as T;
+}
+
+export type Project = { id: string; name: string; api_token: string; created_at: string };
+
+export type Page<T> = { results: T[]; next: string | null };
+
+export type EventRow = {
+  id: string;
+  event: string;
+  distinct_id: string;
+  timestamp: string;
+  properties: Record<string, unknown>;
+  person: { id: string; name: string; is_identified: boolean } | null;
+};
+
+export type Person = {
+  id: string;
+  name: string;
+  distinct_ids: string[];
+  properties: Record<string, unknown>;
+  is_identified: boolean;
+  created_at: string;
+};
+
+function query(params: Record<string, string | undefined>) {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value) search.set(key, value);
+  }
+  const text = search.toString();
+  return text ? `?${text}` : "";
+}
+
+export const api = {
+  authState: () => request<AuthState>("GET", "/api/auth/state"),
+  signUp: (body: { name: string; email: string; password: string }) =>
+    request<User>("POST", "/api/signup", body),
+  logIn: (body: { email: string; password: string }) => request<User>("POST", "/api/login", body),
+  logOut: () => request<void>("POST", "/api/logout"),
+  projects: () => request<Page<Project>>("GET", "/api/projects/"),
+  project: (id: string) => request<Project>("GET", `/api/projects/${id}/`),
+  createProject: (name: string) => request<Project>("POST", "/api/projects/", { name }),
+  events: (project: string, filters: { event?: string; person_id?: string }) =>
+    request<Page<EventRow>>("GET", `/api/projects/${project}/events/${query(filters)}`),
+  persons: (project: string, filters: { search?: string }) =>
+    request<Page<Person>>("GET", `/api/projects/${project}/persons/${query(filters)}`),
+  person: (project: string, id: string) =>
+    request<Person>("GET", `/api/projects/${project}/persons/${id}/`),
+  /** The page after this one: `next` from a list answer. */
+  next: <T>(next: string) => request<Page<T>>("GET", next),
+};

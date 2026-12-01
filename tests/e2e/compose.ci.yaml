@@ -1,0 +1,7 @@
+# Over ../../compose.yaml in CI: the image just built, on a local port.
+services:
+  oxtrail:
+    image: oxtrail:ci
+    pull_policy: never
+    ports:
+      - "127.0.0.1:8199:8000"
