@@ -6,7 +6,8 @@ import type { SentEvent } from "./vite.config.ts";
 declare module "vite-plus/test/browser" {
   interface BrowserCommands {
     watchOxtrail: () => Promise<{ host: string; token: string }>;
-    oxtrailTraffic: () => Promise<{ sent: SentEvent[]; problems: string[] }>;
+    /** `fromNpm`: the scripts posthog-js loaded through Oxtrail's redirect to npm. */
+    oxtrailTraffic: () => Promise<{ sent: SentEvent[]; problems: string[]; fromNpm: string[] }>;
     /** Writes the events Oxtrail accepted to OXTRAIL_SENT, for tests/sdk_browser.rs to compare. */
     saveSentEvents: () => Promise<void>;
   }
@@ -34,6 +35,8 @@ test("posthog-js events reach Oxtrail", async () => {
   // Vitest unloads the page after the test; that beacon would reach Oxtrail unseen.
   posthog.opt_out_capturing();
 
-  expect((await commands.oxtrailTraffic()).problems).toEqual([]);
+  const traffic = await commands.oxtrailTraffic();
+  expect(traffic.fromNpm).toContain("surveys.js");
+  expect(traffic.problems).toEqual([]);
   await commands.saveSentEvents();
 });

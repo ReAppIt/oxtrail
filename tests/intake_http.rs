@@ -4,7 +4,7 @@ use std::io::Write;
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
+use axum::http::{Method, Request, StatusCode, header};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use flate2::Compression;
@@ -245,20 +245,68 @@ async fn browser_preflight_and_replay_route() {
         "true"
     );
 
-    // Not served yet, but browsers must see a plain 404, not a CORS failure.
-    for request in [
-        Request::post("/s/").body(Body::from("[]")),
-        Request::get("/static/1.456.2/surveys.js").body(Body::empty()),
+    // Browsers must see a plain answer, never a CORS failure: replay isn't served yet, and
+    // posthog-js's lazy-loaded scripts are redirected to npm.
+    let npm = "https://cdn.jsdelivr.net/npm/posthog-js@";
+    for (method, path, status, location) in [
+        (Method::POST, "/s/", StatusCode::NOT_FOUND, None),
+        (
+            Method::GET,
+            "/static/1.456.2/surveys.js",
+            StatusCode::FOUND,
+            Some("1.456.2/dist/surveys.js"),
+        ),
+        (
+            Method::GET,
+            "/static/recorder.js?v=1.457.0-beta.1",
+            StatusCode::FOUND,
+            Some("1.457.0-beta.1/dist/recorder.js"),
+        ),
+        (
+            Method::GET,
+            "/static/array.js",
+            StatusCode::FOUND,
+            Some("1.456.2/dist/array.js"),
+        ),
+        (
+            Method::GET,
+            "/static/latest/surveys.js",
+            StatusCode::NOT_FOUND,
+            None,
+        ),
+        (
+            Method::GET,
+            "/static/1.456.2/a/b.js",
+            StatusCode::NOT_FOUND,
+            None,
+        ),
+        (
+            Method::GET,
+            "/static/surveys.css?v=1.456.2",
+            StatusCode::NOT_FOUND,
+            None,
+        ),
     ] {
-        let mut request = request.unwrap();
-        request
-            .headers_mut()
-            .insert(header::ORIGIN, "https://app.example.com".parse().unwrap());
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::ORIGIN, "https://app.example.com")
+            .body(Body::from("[]"))
+            .unwrap();
         let response = setup.app.clone().oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.status(), status, "{path}");
         assert_eq!(
             response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
-            "https://app.example.com"
+            "https://app.example.com",
+            "{path}"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::LOCATION)
+                .map(|value| value.to_str().unwrap().to_owned()),
+            location.map(|location| format!("{npm}{location}")),
+            "{path}"
         );
     }
 }

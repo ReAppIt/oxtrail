@@ -1,4 +1,6 @@
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import type { Request } from "playwright";
 import { defineConfig } from "vite-plus";
@@ -29,28 +31,47 @@ function eventsIn(request: Request): SentEvent[] {
   }));
 }
 
-// Known gap: posthog-js lazy-loads its surveys bundle from /static/, which Oxtrail does not serve yet.
-const knownGap = (url: string) => url.startsWith(`${host}/static/`);
+// Where Oxtrail redirects posthog-js's lazy-loaded scripts: the same files on npm.
+const npmFile = /^https:\/\/cdn\.jsdelivr\.net\/npm\/posthog-js@([^/]+)\/dist\/([^/]+)$/;
+const posthogJs = dirname(createRequire(import.meta.url).resolve("posthog-js/package.json"));
+const { version: posthogVersion } = createRequire(import.meta.url)("posthog-js/package.json");
+const fromNpm: string[] = [];
 
 /** Records every exchange between the test page and Oxtrail; returns where Oxtrail is. */
 const watchOxtrail: BrowserCommand<[]> = async ({ page }) => {
   // Passing the requests through a route, unchanged, is what lets Playwright read beacon bodies.
   await page.route(
-    (url) => url.href.startsWith(host),
+    (url) => url.href.startsWith(host) && !url.pathname.startsWith("/static/"),
     (route) => route.continue(),
   );
+  // Playwright can't route the request a redirect leads to, so this checks Oxtrail's redirect
+  // and serves the file it names from the installed package in the CDN's place.
+  await page.route(
+    (url) => url.href.startsWith(`${host}/static/`),
+    async (route) => {
+      const response = await route.fetch({ maxRedirects: 0 });
+      const location = response.headers().location ?? "";
+      const [, version, file = ""] = npmFile.exec(location) ?? [];
+      const path = join(posthogJs, "dist", file);
+      if (response.status() !== 302 || version !== posthogVersion || !existsSync(path)) {
+        problems.push(`${route.request().url()}: ${response.status()} ${location}`);
+        return route.fulfill({ response });
+      }
+      fromNpm.push(file);
+      return route.fulfill({ path, headers: { "access-control-allow-origin": "*" } });
+    },
+  );
   page.on("console", (message) => {
-    if (message.type() === "error" && !knownGap(message.location().url))
-      problems.push(message.text());
+    if (message.type() === "error") problems.push(message.text());
   });
   page.on("requestfailed", (request) => {
-    if (request.url().startsWith(host) && !knownGap(request.url())) {
+    if (request.url().startsWith(host)) {
       problems.push(`${request.url()}: ${request.failure()?.errorText}`);
     }
   });
   page.on("response", (response) => {
-    if (!response.url().startsWith(host) || knownGap(response.url())) return;
-    if (!response.ok()) problems.push(`${response.status()} ${response.url()}`);
+    if (!response.url().startsWith(host)) return;
+    if (response.status() >= 400) problems.push(`${response.status()} ${response.url()}`);
     else if (["/e/", "/i/v0/e/"].includes(new URL(response.url()).pathname)) {
       sent.push(...eventsIn(response.request()));
     }
@@ -75,7 +96,7 @@ export default defineConfig({
             screenshotFailures: false,
             commands: {
               watchOxtrail,
-              oxtrailTraffic: () => ({ sent, problems }),
+              oxtrailTraffic: () => ({ sent, problems, fromNpm }),
               saveSentEvents: () => writeFileSync(sentFile, JSON.stringify(sent)),
             },
           },
