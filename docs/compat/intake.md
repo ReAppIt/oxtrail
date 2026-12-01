@@ -308,8 +308,9 @@ posthog-js `packages/browser/src/posthog-core.ts`, `packages/browser/src/extensi
 ## 6. Out of scope, but called under default settings
 - `POST`/`DELETE /api/push_subscriptions/` (Android, iOS) once the app has a push token. Android skips it when
   config `push.appIds` lacks its app id and sends it when `push` is absent.
-- `/static/*.js` (browser lazy scripts) and `GET /api/surveys/` load only when config enables a feature; with the
-  minimal config above, none do.
+- `GET /api/surveys/` and most `/static/*.js` (browser lazy scripts) load only when config enables a feature. The
+  exception: posthog-js from npm always loads `<api_host>/static/<version>/surveys.js`, then
+  `/static/surveys.js?v=<version>` if that fails, even when remote config says `surveys: false`.
 - Not default: `/i/v1/logs` (`captureLog` or console capture), `/i/v1/ai/events` (`captureAi`), `/flags/definitions`
   and `.../feature_flags/<key>/remote_config` (posthog-node with a secret key).
 
@@ -321,6 +322,7 @@ posthog-js `packages/browser/src/posthog-core.ts`, `packages/browser/src/extensi
 - Properties over 1 MiB: legacy capture answers 413 for the request; Capture V1 stores the event with `{}`.
 - No feature flags yet: `/flags` and `/decide` always answer "no flags", and remote config says `hasFeatureFlags: false`.
 - No 408 for stalled bodies and no quota or rate limits.
-- No `/static/` yet: posthog-js from npm always lazy-loads its surveys bundle from `<api_host>/static/<version>/surveys.js`,
-  then `/static/surveys.js?v=<version>`, even when remote config says `surveys: false`. Both get 404, so each page load logs
-  one console error; events are not affected.
+- `/static/` is not hosted: `GET /static/<version>/<file>.js` and `/static/<file>.js?v=<version>` answer 302 to
+  `https://cdn.jsdelivr.net/npm/posthog-js@<version>/dist/<file>.js`, the same file from npm (its hashes match the
+  SDK's `integrity.json`). Without a version (the snippet's `array.js`) the target is the posthog-js release the tests
+  pin. Anything else under `/static/` gets 404. `toolbar.js` isn't on npm, so the toolbar can't load.

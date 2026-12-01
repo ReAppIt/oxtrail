@@ -38,7 +38,7 @@ async fn pages_get_the_app_and_unknown_files_do_not() {
 
     for path in [
         "/favicon.ico",
-        "/static/surveys.js",
+        "/static/notes.txt",
         "/assets/missing.js",
         "/api/projects/",
     ] {

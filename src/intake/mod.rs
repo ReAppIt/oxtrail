@@ -2,6 +2,7 @@
 
 pub mod decode;
 pub mod flags;
+pub mod scripts;
 pub mod time;
 pub mod token;
 pub mod v0;
@@ -57,10 +58,10 @@ pub fn routes() -> Router<AppState> {
             ),
         )
         // Not served yet. A browser needs CORS headers on the 404, or posthog-js sees a
-        // network error and retries instead of dropping (replay) or skipping (lazy bundles).
+        // network error and retries instead of dropping the replay.
         .route("/s", any(not_served))
         .route("/s/", any(not_served))
-        .route("/static/{*file}", any(not_served))
+        .route("/static/{*file}", get(scripts::redirect))
         .layer(CorsLayer::very_permissive())
 }
 

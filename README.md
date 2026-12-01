@@ -55,6 +55,7 @@ Set the SDK's host to Oxtrail's address and its API key to the project token.
 | `/i/v1/analytics/events` | Events from posthog-node 6, posthog-android 4 and posthog-ios 4 |
 | `/flags/`, `/decide/` | Feature flags: always none for now |
 | `/array/<token>/config`, `/config.js` | Remote config: no flags, surveys or session recording |
+| `/static/…` | posthog-js's lazy-loaded scripts: redirected to the same files on npm (jsDelivr), not hosted |
 | `/_health` | `ok` while the database is reachable |
 | Any other `GET` page | The UI |
 
