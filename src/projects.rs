@@ -25,14 +25,19 @@ pub async fn list(db: &mut toasty::Db) -> anyhow::Result<Vec<Project>> {
 
 /// `phc_` and 43 base62 characters: the shape of PostHog's project tokens.
 pub fn new_api_token() -> anyhow::Result<String> {
-    let mut token = String::with_capacity(4 + TOKEN_LENGTH);
-    token.push_str("phc_");
+    new_key("phc_")
+}
+
+/// `prefix` and 43 random base62 characters.
+pub fn new_key(prefix: &str) -> anyhow::Result<String> {
+    let mut token = String::with_capacity(prefix.len() + TOKEN_LENGTH);
+    token.push_str(prefix);
     let mut bytes = [0_u8; 64];
-    while token.len() < 4 + TOKEN_LENGTH {
+    while token.len() < prefix.len() + TOKEN_LENGTH {
         getrandom::fill(&mut bytes).map_err(|error| anyhow::anyhow!("no randomness: {error}"))?;
         // 248 = 4 * 62: dropping larger bytes keeps every character equally likely.
         for byte in bytes.iter().filter(|byte| **byte < 248) {
-            if token.len() == 4 + TOKEN_LENGTH {
+            if token.len() == prefix.len() + TOKEN_LENGTH {
                 break;
             }
             token.push(TOKEN_ALPHABET[usize::from(*byte % 62)] as char);

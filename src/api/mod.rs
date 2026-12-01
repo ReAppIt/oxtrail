@@ -1,7 +1,7 @@
 //! The dashboard's REST API, in PostHog's shapes: `{ "results": [...], "next": <url or null> }` lists.
 //! Every route needs a signed-in user; every project is visible to every user.
 
-mod rows;
+pub(crate) mod rows;
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;

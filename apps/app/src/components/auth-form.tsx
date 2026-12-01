@@ -77,6 +77,8 @@ const FIELD_OF_CODE: Record<string, string> = {
   invalid_name: "name",
   invalid_email: "email",
   email_taken: "email",
+  invite_email: "email",
+  invalid_label: "label",
   password_length: "password",
   password_common: "password",
 };

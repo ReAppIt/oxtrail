@@ -115,3 +115,52 @@ pub struct Session {
     /// Unix time in milliseconds, updated at most every few minutes.
     pub last_seen_ms: i64,
 }
+
+/// A one-time link that lets `email` sign up while sign-up is closed.
+#[derive(Debug, toasty::Model)]
+pub struct Invitation {
+    #[key]
+    #[auto]
+    pub id: uuid::Uuid,
+
+    /// SHA-256 of the link's token, hex.
+    #[unique]
+    pub token_hash: String,
+
+    /// Trimmed and lowercased.
+    pub email: String,
+
+    pub invited_by: uuid::Uuid,
+
+    /// Unix time in milliseconds.
+    pub created_at_ms: i64,
+
+    /// Unix time in milliseconds.
+    pub expires_at_ms: i64,
+}
+
+/// A `phx_` key that signs API requests in as its user, as PostHog's personal API keys do.
+#[derive(Debug, toasty::Model)]
+#[index(user_id)]
+pub struct PersonalApiKey {
+    #[key]
+    #[auto]
+    pub id: uuid::Uuid,
+
+    pub user_id: uuid::Uuid,
+
+    pub label: String,
+
+    /// SHA-256 of the key, hex.
+    #[unique]
+    pub key_hash: String,
+
+    /// The key's last four characters, to tell keys apart.
+    pub last_four: String,
+
+    /// Unix time in milliseconds.
+    pub created_at_ms: i64,
+
+    /// Unix time in milliseconds, updated at most every few minutes.
+    pub last_used_at_ms: Option<i64>,
+}

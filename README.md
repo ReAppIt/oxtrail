@@ -74,7 +74,10 @@ Set the SDK's host to Oxtrail's address and its API key to the project token.
 
 The first person to sign up in the dashboard becomes its admin, so sign up as
 soon as a new Oxtrail is reachable. After that, sign-up is closed unless
-`OXTRAIL_ALLOW_REGISTRATION=true`. Passwords need 12 to 128 characters and are
+`OXTRAIL_ALLOW_REGISTRATION=true`: an admin invites people under Account →
+Team, which gives a link that works once, for 7 days, for that email only.
+Personal API keys (`phx_…`, under Account → API keys) sign API requests in as
+their user with `Authorization: Bearer`, as PostHog's do. Passwords need 12 to 128 characters and are
 stored as Argon2id hashes. A session lasts 30 days without use, and 90 days at
 most. Behind an HTTPS proxy, send `X-Forwarded-Proto: https` so the session
 cookie is marked `Secure`.
@@ -107,7 +110,9 @@ need a session.
 | --- | --- |
 | `GET /api/auth/state` | Who is signed in, whether anyone has signed up yet |
 | `POST /api/signup`, `POST /api/login`, `POST /api/logout` | Sign-up, sign-in, sign-out |
-| `GET /api/users/@me/` | The signed-in user |
+| `GET /api/users/@me/`, `GET /api/users/` | The signed-in user; everyone who can sign in |
+| `GET`, `POST /api/invites/`, `DELETE /api/invites/:id/` | Invitations (admins) |
+| `GET`, `POST /api/personal_api_keys/`, `DELETE .../:id/` | Your personal API keys |
 | `GET`, `POST /api/projects/` | List and create projects |
 | `GET /api/projects/:id/events/` | Events, newest first; `event`, `distinct_id`, `person_id` filters |
 | `GET /api/projects/:id/persons/`, `.../persons/:id/` | Persons, newest first, with `search` |
@@ -115,10 +120,13 @@ need a session.
 ## Examples
 
 `examples/` holds small apps that use PostHog's official SDKs unchanged, as our
-apps would. `examples/node` sends with posthog-node:
+apps would:
 
 ```bash
+# posthog-node
 OXTRAIL_HOST=http://localhost:8000 OXTRAIL_TOKEN=phc_... vp -C examples/node run start
+# posthog-js in a React page, on port 5174
+VITE_OXTRAIL_HOST=http://localhost:8000 VITE_OXTRAIL_TOKEN=phc_... vp -C examples/react dev
 ```
 
 The portal checks run each example and then find what it sent in the
