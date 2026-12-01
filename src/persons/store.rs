@@ -7,6 +7,10 @@ use toasty::Executor;
 use super::{PersonOps, is_filtered_update, is_unmergeable};
 use crate::models::{Person, PersonDistinctId};
 
+/// Person properties past this many bytes of JSON aren't written: PostHog's
+/// `DEFAULT_PERSON_PROPERTIES_DB_CONSTRAINT_LIMIT_BYTES`.
+pub const MAX_PROPERTIES_BYTES: usize = 655_360;
+
 /// PostHog's namespace for person UUIDv5s.
 const PERSON_UUID_NAMESPACE: uuid::Uuid = uuid::uuid!("932979b4-65c3-4424-8467-0b66ec27bc22");
 
@@ -110,9 +114,14 @@ async fn merge_people(
 ) -> toasty::Result<Person> {
     let mut properties = parse(&source.properties);
     properties.extend(parse(&target.properties));
+    let mut properties = Value::Object(properties).to_string();
+    if properties.len() > MAX_PROPERTIES_BYTES {
+        tracing::warn!(person = %target.id, "merged person properties over the size limit; kept the survivor's");
+        properties = target.properties.clone();
+    }
     let created_at_ms = target.created_at_ms.min(source.created_at_ms);
     toasty::update!(target {
-        properties: Value::Object(properties).to_string(),
+        properties: properties,
         is_identified: true,
         created_at_ms: created_at_ms,
     })
@@ -134,11 +143,20 @@ async fn create(
 ) -> toasty::Result<Person> {
     let mut properties = ops.set_once.clone();
     properties.extend(ops.set.clone());
-    properties.insert("$creator_event_uuid".into(), event.uuid.to_string().into());
+    let creator = (
+        "$creator_event_uuid".to_owned(),
+        Value::from(event.uuid.to_string()),
+    );
+    properties.insert(creator.0.clone(), creator.1.clone());
+    let mut properties = Value::Object(properties).to_string();
+    if properties.len() > MAX_PROPERTIES_BYTES {
+        tracing::warn!(uuid = %event.uuid, "new person's properties over the size limit; not set");
+        properties = Value::Object(Map::from_iter([creator])).to_string();
+    }
     let person = toasty::create!(Person {
         id: person_id(event.project_id, distinct_ids[0]),
         project_id: event.project_id,
-        properties: Value::Object(properties).to_string(),
+        properties: properties,
         is_identified,
         created_at_ms: event.timestamp_ms,
     })
@@ -213,8 +231,16 @@ async fn update(
         return Ok(());
     }
     let is_identified = person.is_identified || identify;
+    let mut properties = Value::Object(properties).to_string();
+    if properties.len() > MAX_PROPERTIES_BYTES {
+        tracing::warn!(person = %person.id, "person properties update over the size limit; not applied");
+        if !newly_identified {
+            return Ok(());
+        }
+        properties = person.properties.clone();
+    }
     toasty::update!(person {
-        properties: Value::Object(properties).to_string(),
+        properties: properties,
         is_identified: is_identified,
     })
     .exec(db)

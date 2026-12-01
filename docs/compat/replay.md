@@ -28,7 +28,10 @@ player in `apps/app/src/lib/replay.ts` and `apps/app/src/components/replay-playe
 
 - Body decoding as legacy capture's, without the second base64 pass: gzip by magic bytes (posthog-js sends gzip as
   `text/plain` with no hint), `Content-Encoding: gzip` (mobile), `?compression=`, form `data=`. At most 25 MiB on
-  the wire, 100 MiB decoded (413 beyond).
+  the wire (PostHog's `RECORDING_BODY_SIZE`), 100 MiB decoded (413 beyond; PostHog's decoded cap is its Kafka
+  producer's message size).
+- The first event's token and the project it names are checked before the snapshots are read, then each
+  snapshot is read on its own and written into the block as it comes.
 - A JSON array of `$snapshot` events, or one event. The first event gives the token (top-level `token`, `$token`
   or `api_key`, else `properties.token`), `distinct_id` (top-level, else `properties.distinct_id`), `$session_id`,
   `$window_id` (default: the session id), `$snapshot_source` (default `web`) and `$lib` (default: the User-Agent's
@@ -38,7 +41,7 @@ player in `apps/app/src/lib/replay.ts` and `apps/app/src/components/replay-playe
 
 | Status | Body | When |
 |---|---|---|
-| 200 | `{"status":"Ok"}` | stored, or the token belongs to no project (dropped) |
+| 200 | `{"status":"Ok"}` | stored, or dropped: the token belongs to no project, or to one with recording off (PostHog's replay ingestion knows only teams with `session_recording_opt_in`) |
 | 204 | empty | the same with `?beacon=1` |
 | 400 | `request holds no event` | `[]` |
 | 400 | `event submitted without a distinct_id` | none, or empty |
@@ -76,7 +79,7 @@ Each block adds to its recording, as PostHog's `session_replay_events` sums bloc
 
 - `GET …/` lists the recordings kept at this time (§6): `{"results": [...], "has_next", "version": 4,
   "next_cursor"?}`. Query parameters are JSON-decoded when they parse, as PostHog reads them; an unknown one is a
-  400. Supported: `date_from` (`-3d` by default) and `date_to` on the start, `limit` (50), `offset`, or `after`
+  400. Supported: `date_from` (`-3d` by default) and `date_to` on the start, `limit` (50, at most 500), `offset`, or `after`
   with the previous `next_cursor` (base64 of `{"order_value", "secondary_value"}`), `order` (`start_time`,
   `duration`, `recording_duration`, `active_seconds`, `inactive_seconds`, `console_error_count`, `click_count`,
   `keypress_count`, `mouse_activity_count`, `activity_score`, `recording_ttl`) and `order_direction` (`DESC`),
@@ -119,7 +122,8 @@ Each block adds to its recording, as PostHog's `session_replay_events` sums bloc
   or each mutation of frames, becomes a page holding the images where the SDK drew them, and touches point at it.
   This is Oxtrail's own transform, not PostHog's wireframe transformer.
 - Not yet: replay filters by events or console logs, playlists, comments, network requests in the player, and the
-  device checks of mobile recordings (plan step 9).
+  device checks of iOS and React Native recordings (Android and Flutter are checked on an emulator, in the
+  Devices workflow).
 
 ## 6. Retention
 

@@ -14,10 +14,20 @@ SDKs' `captureLog`, and Convex's PostHog log stream. Read on 2026-12-01. Oxtrail
   as PostHog does.
 - Body: OTLP protobuf (`ExportLogsServiceRequest`), else OTLP/JSON, else JSON lines of requests, whatever the
   `Content-Type`. Gzip by `Content-Encoding`, by posthog-js's `?compression=gzip-js`, or by gzip's magic bytes;
-  `deflate` too; other encodings → 415. Over 2 MiB, before or after decompression → 413. Undecodable → 400.
+  `deflate` too; other encodings → 415. Over 2 MiB, before or after decompression → 413 (PostHog's
+  `MAX_REQUEST_BODY_SIZE_BYTES`). Undecodable → 400. The token is looked up first: an unknown token's body is
+  not read at all, so it answers 200 even when undecodable (PostHog: 400).
+- Rows: one request's rows may expand to at most **32 MiB**, counted as PostHog's capture-logs counts them (256
+  bytes a row, plus its body, attributes, service name, scope and event name, plus 64 bytes an attribute; a
+  resource's attributes once per request) → 413 `{"error": "Request expands to more than 33554432 bytes of rows.
+  Send fewer records per request."}`. PostHog's limit is 256 MiB (`MAX_EXPANDED_REQUEST_BYTES`); Oxtrail's is
+  lower, as one process holds them, and an exporter's batch (512 records in the OpenTelemetry SDKs, 8,192 in the
+  Collector) stays far below it.
 - Answer, once the rows are stored: 200 with an empty `application/x-protobuf` body for protobuf requests, `{}`
   otherwise. When they can't be stored now, 503, which the SDKs retry. The rows go through the writer that
-  stores events, between event batches. CORS mirrors the origin, for browsers.
+  stores events, 1,000 to a transaction with event batches in between. CORS mirrors the origin, for browsers.
+- A resource's attributes are stored once per project and fingerprint (`log_resources`), not on every row as
+  PostHog's columnar table holds them; the API answers `resource_attributes` on every row all the same.
 - One row per log record: `timestamp` (from `timeUnixNano`; 0 means now; more than 24 hours off means now, the
   original kept in the attribute `posthog.original_timestamp`), `observed_timestamp` (when received), `body` (a
   string as is, anything else as JSON text), `severity_text`/`severity_number` (a number above 0 decides: 1–4 trace,
@@ -68,7 +78,8 @@ Not yet: `facet_values`, `impact`, `group-by`, `services`, `patterns`, `context`
   available (self-hosted, no plans); the dashboard's Settings offer the four presets. `null`, or an object without
   `retention_days`, goes back to 14; other keys aren't kept. `GET` answers `null` until it's set, then
   `{"retention_days": N}`. Every hour (the first time a minute after start), Oxtrail deletes the logs whose
-  `timestamp` is `retention_days` or more days old, 2000 rows at a time through the writer.
+  `timestamp` is `retention_days` or more days old, 2000 rows at a time through the writer, and the resources
+  no record has named for a day longer.
 - Deviations: the project's current period applies to every stored log, so shortening it deletes older logs at the
   next round, and lengthening it keeps logs PostHog would drop at their stamped period; no 24-hour limit on
   changes; no retention rules.

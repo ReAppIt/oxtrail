@@ -7,6 +7,8 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
 use super::decode::{self, DecodeError};
@@ -14,6 +16,7 @@ use super::time::{correct_skew, parse_strict};
 use super::token;
 use super::writer::NewEvent;
 use super::{MAX_EVENT_BYTES, client_ip, is_placeholder_distinct_id, normalize_distinct_id};
+use super::{cpu, raw};
 use crate::clock::now_ms;
 use crate::http::AppState;
 use crate::persons;
@@ -152,8 +155,16 @@ pub async fn handle(
         );
     }
 
-    let text = match decode::json_body(&body, content_encoding, MAX_DECODED_BYTES) {
-        Ok(text) => text,
+    let content_encoding = content_encoding.map(str::to_owned);
+    let batch = cpu::run(move || {
+        let text = decode::json_body(&body, content_encoding.as_deref(), MAX_DECODED_BYTES)?;
+        drop(body);
+        Ok(parse_batch(&text))
+    })
+    .await;
+    let batch = match batch {
+        Ok(Ok(batch)) => batch,
+        Ok(Err(message)) => return error(StatusCode::BAD_REQUEST, "invalid_body", message),
         Err(DecodeError::TooLarge) => {
             return error(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -169,10 +180,6 @@ pub async fn handle(
             );
         }
     };
-    let batch = match parse_batch(&text) {
-        Ok(batch) => batch,
-        Err(message) => return error(StatusCode::BAD_REQUEST, "invalid_body", message),
-    };
 
     let project_id = match state.tokens.project_id(token).await {
         Ok(project_id) => project_id,
@@ -186,9 +193,14 @@ pub async fn handle(
         }
     };
     let ip = client_ip(&headers, connect_info.map(|axum::Extension(info)| info.0));
-    let (results, new_events) =
-        process(batch, project_id, request_timestamp_ms, received_at_ms, ip);
-    if state.events.try_send_all(new_events).is_err() {
+    let writer = state.events.clone();
+    let (results, queued) = cpu::run(move || {
+        let (results, new_events) =
+            process(batch, project_id, request_timestamp_ms, received_at_ms, ip);
+        (results, writer.try_send_all(new_events))
+    })
+    .await;
+    if queued.is_err() {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "service_unavailable",
@@ -211,55 +223,77 @@ struct V1Event {
     timestamp: String,
     session_id: Option<String>,
     window_id: Option<String>,
-    options: Option<Value>,
-    properties: Option<Value>,
+    /// Kept as sent until the event is checked: `options` is small, `properties` up to 1 MiB.
+    options: Option<Box<RawValue>>,
+    properties: Option<Box<RawValue>>,
+}
+
+#[derive(Deserialize)]
+struct Body<'a> {
+    #[serde(borrow, default)]
+    created_at: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    batch: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct Item<'a> {
+    #[serde(borrow, default)]
+    uuid: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    event: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    distinct_id: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    timestamp: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    session_id: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    window_id: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    options: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    properties: Option<&'a RawValue>,
 }
 
 /// Checks the request-level rules; any failure rejects the whole request.
 fn parse_batch(text: &str) -> Result<Vec<V1Event>, String> {
-    let body: Value =
+    let body: Body =
         serde_json::from_str(text).map_err(|error| format!("invalid JSON: {error}"))?;
-    let created_at = body
-        .get("created_at")
-        .and_then(Value::as_str)
-        .ok_or("created_at is missing or not a string")?;
-    parse_strict(created_at).ok_or("created_at is not RFC 3339")?;
-    let items = body
-        .get("batch")
-        .and_then(Value::as_array)
-        .filter(|items| !items.is_empty())
+    let created_at =
+        raw::any_string(body.created_at).ok_or("created_at is missing or not a string")?;
+    parse_strict(&created_at).ok_or("created_at is not RFC 3339")?;
+    let items: Vec<&RawValue> = body
+        .batch
+        .filter(|batch| batch.get().starts_with('['))
+        .and_then(|batch| serde_json::from_str(batch.get()).ok())
+        .filter(|items: &Vec<&RawValue>| !items.is_empty())
         .ok_or("batch is missing, not an array, or empty")?;
 
     let mut events = Vec::with_capacity(items.len());
-    for (index, item) in items.iter().enumerate() {
-        let object = item
-            .as_object()
+    for (index, item) in items.into_iter().enumerate() {
+        let item: Item = item
+            .get()
+            .starts_with('{')
+            .then(|| serde_json::from_str(item.get()).ok())
+            .flatten()
             .ok_or_else(|| format!("batch[{index}] is not an object"))?;
-        let field = |name: &str| -> Result<String, String> {
-            object
-                .get(name)
-                .and_then(Value::as_str)
-                .map(str::to_owned)
+        let field = |name: &str, raw: Option<&RawValue>| -> Result<String, String> {
+            raw::any_string(raw)
                 .ok_or_else(|| format!("batch[{index}].{name} is missing or not a string"))
         };
-        let uuid_text = field("uuid")?;
+        let uuid_text = field("uuid", item.uuid)?;
         let uuid = uuid::Uuid::parse_str(uuid_text.trim())
             .map_err(|_| format!("batch[{index}].uuid is not a UUID"))?;
         events.push(V1Event {
             uuid,
-            event: field("event")?,
-            distinct_id: field("distinct_id")?.trim().to_owned(),
-            timestamp: field("timestamp")?,
-            session_id: object
-                .get("session_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            window_id: object
-                .get("window_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            options: object.get("options").cloned(),
-            properties: object.get("properties").cloned(),
+            event: field("event", item.event)?,
+            distinct_id: field("distinct_id", item.distinct_id)?.trim().to_owned(),
+            timestamp: field("timestamp", item.timestamp)?,
+            session_id: raw::any_string(item.session_id),
+            window_id: raw::any_string(item.window_id),
+            options: item.options.map(RawValue::to_owned),
+            properties: item.properties.map(RawValue::to_owned),
         });
     }
     Ok(events)
@@ -283,7 +317,8 @@ fn process(
             *duplicates.entry(event.uuid).or_default() += 1;
             continue;
         }
-        let result = match check(&event) {
+        let mut event = event;
+        let result = match check(&mut event) {
             Err(details) => json!({"result": "drop", "details": details}),
             Ok(checked) => {
                 let person_processing_disabled = is_placeholder_distinct_id(&event.distinct_id);
@@ -317,12 +352,13 @@ fn process(
 
 struct Checked {
     timestamp_ms: i64,
-    properties: Map<String, Value>,
+    /// `properties` as sent, or `None` when absent or `null`.
+    properties: Option<Box<RawValue>>,
     options: Map<String, Value>,
 }
 
 /// The per-event rules: a failure drops only this event, named by its `details`.
-fn check(event: &V1Event) -> Result<Checked, &'static str> {
+fn check(event: &mut V1Event) -> Result<Checked, &'static str> {
     if event.event == "$performance_event" {
         return Err("dropped_performance_event");
     }
@@ -339,15 +375,15 @@ fn check(event: &V1Event) -> Result<Checked, &'static str> {
         return Err("distinct_id_too_large");
     }
     let timestamp_ms = parse_strict(&event.timestamp).ok_or("invalid_event_timestamp")?;
-    let properties = match &event.properties {
-        None | Some(Value::Null) => Map::new(),
-        Some(Value::Object(properties)) => properties.clone(),
+    let properties = match event.properties.take() {
+        None => None,
+        Some(raw) if raw.get() == "null" => None,
+        Some(raw) if raw.get().starts_with('{') => Some(raw),
         Some(_) => return Err("malformed_event_properties"),
     };
-    let options = match &event.options {
-        None | Some(Value::Null) => Map::new(),
-        Some(Value::Object(options)) => options.clone(),
-        Some(_) => return Err("invalid_options"),
+    let options = match event.options.as_deref().map(RawValue::get) {
+        None | Some("null") => Map::new(),
+        Some(text) => serde_json::from_str(text).map_err(|_| "invalid_options")?,
     };
     for key in [
         "process_person_profile",
@@ -384,9 +420,17 @@ fn to_new_event(
 ) -> NewEvent {
     let Checked {
         timestamp_ms,
-        mut properties,
+        properties,
         options,
     } = checked;
+    // Over 1 MiB, the event is kept without its properties.
+    let oversized = properties
+        .as_ref()
+        .is_some_and(|raw| raw.get().len() > MAX_EVENT_BYTES);
+    let mut properties: Map<String, Value> = properties
+        .filter(|_| !oversized)
+        .and_then(|raw| serde_json::from_str(raw.get()).ok())
+        .unwrap_or_default();
     let skip_skew = options
         .get("disable_skew_correction")
         .and_then(lenient_bool)
@@ -423,7 +467,7 @@ fn to_new_event(
     let person = persons::prepare(&event.event, &mut properties);
     let exception = crate::errors::prepare(&event.event, &mut properties);
     let mut properties = Value::Object(properties).to_string();
-    if properties.len() > MAX_EVENT_BYTES {
+    if oversized || properties.len() > MAX_EVENT_BYTES {
         tracing::warn!(uuid = %event.uuid, "event properties over 1 MiB were replaced by {{}}");
         properties = "{}".to_owned();
     }
@@ -471,8 +515,9 @@ mod tests {
             timestamp: "2025-12-01T09:59:58Z".to_owned(),
             session_id: Some("s1".to_owned()),
             window_id: None,
-            options: Some(json!({"process_person_profile": "false"})),
-            properties: Some(json!({"plan": "pro"})),
+            options: RawValue::from_string(json!({"process_person_profile": "false"}).to_string())
+                .ok(),
+            properties: RawValue::from_string(json!({"plan": "pro"}).to_string()).ok(),
         }
     }
 

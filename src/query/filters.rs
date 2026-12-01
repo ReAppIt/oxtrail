@@ -29,7 +29,7 @@ impl Sql {
             }
             // Logs (`log_records l`): attributes, resource attributes, and the row's own fields.
             "log_attribute" => "l.attributes",
-            "log_resource_attribute" => "l.resource_attributes",
+            "log_resource_attribute" => crate::logs::api::RESOURCE_ATTRIBUTES,
             "log" => {
                 let column = match key {
                     "message" => "l.body",

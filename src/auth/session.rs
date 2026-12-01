@@ -45,14 +45,19 @@ pub async fn user(db: &mut toasty::Db, headers: &HeaderMap) -> toasty::Result<Op
         return Ok(None);
     };
     let now = now_ms();
+    // Deleting an ended session and noting a use are housekeeping: the request goes on without them.
     if now - session.last_seen_ms > IDLE_MS || now - session.created_at_ms > ABSOLUTE_MS {
-        session.delete().exec(db).await?;
+        if let Err(error) = session.delete().exec(db).await {
+            tracing::warn!(%error, "couldn't delete an ended session");
+        }
         return Ok(None);
     }
-    if now - session.last_seen_ms > TOUCH_MS {
-        toasty::update!(session { last_seen_ms: now })
+    if now - session.last_seen_ms > TOUCH_MS
+        && let Err(error) = toasty::update!(session { last_seen_ms: now })
             .exec(db)
-            .await?;
+            .await
+    {
+        tracing::warn!(%error, "couldn't note a session's use");
     }
     User::filter_by_id(session.user_id).first().exec(db).await
 }

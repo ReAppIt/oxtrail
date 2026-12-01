@@ -15,6 +15,7 @@ use tower::ServiceExt;
 
 struct Setup {
     app: Router,
+    db: toasty::Db,
     cookie: String,
     project: String,
     token: String,
@@ -24,7 +25,7 @@ impl Setup {
     async fn new() -> Self {
         let db = oxtrail::db::open("turso::memory:").await.unwrap();
         let (events, _writer) = EventWriter::start(db.clone(), 10);
-        let app = router(AppState::new(db, events));
+        let app = router(AppState::new(db.clone(), events));
         let request = Request::post("/api/signup")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
@@ -36,6 +37,7 @@ impl Setup {
         let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
         let mut setup = Self {
             app,
+            db,
             cookie: cookie.split(';').next().unwrap().to_owned(),
             project: String::new(),
             token: String::new(),
@@ -95,6 +97,22 @@ impl Setup {
                 .to_bytes()
                 .to_vec(),
         )
+    }
+
+    /// One integer from SQL over the stored tables.
+    async fn number(&self, sql: &str) -> i64 {
+        let rows = toasty::sql::query(sql)
+            .column_types([toasty::stmt::Type::I64])
+            .exec(&mut self.db.clone())
+            .await
+            .unwrap();
+        match &rows[0] {
+            toasty::stmt::Value::Record(record) => match record.fields[0] {
+                toasty::stmt::Value::I64(number) => number,
+                _ => 0,
+            },
+            _ => panic!("no row"),
+        }
     }
 
     async fn logs(&self, action: &str, query: Value) -> Value {
@@ -321,4 +339,88 @@ async fn otlp_in_and_queries_out() {
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "dateRange is required");
+}
+
+/// One resource with `attributes` (key, value) and `records` empty log records.
+fn resource(attributes: &[(&str, &str)], records: usize) -> Vec<u8> {
+    let attributes: Vec<Value> = attributes
+        .iter()
+        .map(|(key, value)| json!({ "key": key, "value": { "stringValue": value } }))
+        .collect();
+    let records: Vec<Value> = (0..records).map(|_| json!({})).collect();
+    json!({ "resourceLogs": [{ "resource": { "attributes": attributes }, "scopeLogs": [{ "logRecords": records }] }] })
+        .to_string()
+        .into_bytes()
+}
+
+#[tokio::test]
+async fn a_resource_is_stored_once() {
+    let setup = Setup::new().await;
+    // The review's request: a 100 KB attribute and 1,000 empty records (290 MB on disk before).
+    let blob = "x".repeat(100_000);
+    let (status, _) = setup
+        .raw(
+            Request::post(format!("/i/v1/logs?token={}", setup.token)),
+            resource(&[("service.name", "api"), ("blob", &blob)], 1_000),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let stored = setup
+        .number(
+            "SELECT CAST(coalesce(sum(length(resource_attributes)), 0) + \
+             (SELECT coalesce(sum(length(attributes)), 0) FROM log_resources) AS INTEGER) FROM log_records",
+        )
+        .await;
+    assert!(stored < 200_000, "{stored} bytes of resource attributes");
+
+    // Every row still shows them, and they filter and list as before.
+    let range = json!({ "date_from": "-1h" });
+    let rows = setup
+        .logs(
+            "query",
+            json!({ "dateRange": range, "limit": 2000, "filterGroup": [
+                { "key": "service.name", "type": "log_resource_attribute", "operator": "exact", "value": "api" }
+            ] }),
+        )
+        .await;
+    let rows = rows["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 1_000);
+    assert_eq!(rows[999]["resource_attributes"]["blob"], blob.as_str());
+    assert_eq!(rows[0]["resource_attributes"]["service.name"], "api");
+    let path = format!(
+        "/api/projects/{}/logs/attributes/?attribute_type=resource",
+        setup.project
+    );
+    let (_, attributes) = setup.send(Request::get(path), None).await;
+    let names: Vec<&str> = attributes["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|attribute| attribute["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["blob", "service.name"]);
+}
+
+#[tokio::test]
+async fn requests_that_expand_past_the_budget_are_refused() {
+    let setup = Setup::new().await;
+    // A 1 MiB service name is copied onto each row: 40 rows are 40 MiB from a 1 MiB body.
+    let name = "s".repeat(1 << 20);
+    let (status, body) = setup
+        .raw(
+            Request::post(format!("/i/v1/logs?token={}", setup.token)),
+            resource(&[("service.name", &name)], 40),
+        )
+        .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({ "error": "Request expands to more than 33554432 bytes of rows. Send fewer records per request." })
+    );
+    assert_eq!(
+        setup
+            .number("SELECT CAST(count(*) AS INTEGER) FROM log_records")
+            .await,
+        0
+    );
 }

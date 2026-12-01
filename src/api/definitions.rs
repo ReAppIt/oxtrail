@@ -15,7 +15,9 @@ use crate::http::AppState;
 
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 1_000;
-/// Property names come from this many of the newest events.
+/// The largest offset SQL takes; any beyond it is past every row anyway.
+const MAX_OFFSET: usize = i64::MAX as usize;
+/// Property names come from this many of the newest events, or people.
 const SAMPLE: i64 = 10_000;
 const DAY_MS: i64 = 86_400_000;
 /// Ids are stable per project and name, as PostHog's are per definition.
@@ -113,7 +115,9 @@ pub(super) async fn properties(
                 "(SELECT properties FROM events WHERE project_id = ?1 ORDER BY timestamp_ms DESC LIMIT {SAMPLE})"
             )
         }
-        "person" => "(SELECT properties FROM people WHERE project_id = ?1)".to_owned(),
+        "person" => format!(
+            "(SELECT properties FROM people WHERE project_id = ?1 ORDER BY created_at_ms DESC LIMIT {SAMPLE})"
+        ),
         _ => {
             return Json(json!({ "count": 0, "next": null, "previous": null, "results": [] }))
                 .into_response();
@@ -185,7 +189,7 @@ pub(super) async fn properties(
 fn page(filters: &Filters) -> (usize, usize) {
     (
         filters.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT),
-        filters.offset.unwrap_or(0),
+        filters.offset.unwrap_or(0).min(MAX_OFFSET),
     )
 }
 

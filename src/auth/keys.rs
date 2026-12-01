@@ -139,12 +139,15 @@ async fn bearer_key(
         return Ok(None);
     };
     let now = now_ms();
-    if key.last_used_at_ms.is_none_or(|last| now - last > TOUCH_MS) {
-        toasty::update!(key {
+    // Noting the use is a convenience: the request goes on without it.
+    if key.last_used_at_ms.is_none_or(|last| now - last > TOUCH_MS)
+        && let Err(error) = toasty::update!(key {
             last_used_at_ms: Some(now)
         })
         .exec(db)
-        .await?;
+        .await
+    {
+        tracing::warn!(%error, "couldn't note a personal API key's use");
     }
     Ok(Some(key))
 }

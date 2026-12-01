@@ -44,3 +44,8 @@ snapshot_name = "0007_snapshot.toml"
 id = 4934011775780272329
 name = "0008_retention.sql"
 snapshot_name = "0008_snapshot.toml"
+
+[[migrations]]
+id = 1137797497981589985
+name = "0009_log_resources.sql"
+snapshot_name = "0009_snapshot.toml"

@@ -26,6 +26,7 @@ use crate::query::{Failure, QueryError};
 use crate::retention;
 
 const DEFAULT_LIMIT: i64 = 50;
+const MAX_LIMIT: i64 = 500;
 /// A recording is ongoing while blocks arrived this recently.
 const ONGOING_MS: i64 = 5 * 60 * 1000;
 /// Most blocks one snapshots request may span, as PostHog allows for browsers.
@@ -256,7 +257,7 @@ pub async fn run(
             .into());
         }
     };
-    let limit = query.limit.unwrap_or(DEFAULT_LIMIT).max(1);
+    let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
 
     let now = now_ms();
     let mut sql = Sql::new(project.id);
@@ -939,7 +940,7 @@ async fn console_logs(
         start = end + 1;
     }
     entries.sort_by_key(|(timestamp, _)| *timestamp);
-    let has_more = entries.len() > offset + limit;
+    let has_more = entries.len() > offset.saturating_add(limit);
     let results: Vec<Value> = entries
         .into_iter()
         .skip(offset)

@@ -37,7 +37,7 @@ struct Progress {
 }
 
 impl Spool {
-    /// A spool in `dir`, which must hold no segments: replay leftovers with [`leftovers`] first.
+    /// A spool in `dir`, which must hold no segments: store what's left with `writer::recover` first.
     pub fn open(dir: &Path) -> std::io::Result<Self> {
         std::fs::create_dir_all(dir)?;
         let next_id = segment_ids(dir)?.into_iter().max().map_or(1, |id| id + 1);
@@ -150,25 +150,33 @@ fn segment_ids(dir: &Path) -> std::io::Result<Vec<u64>> {
     Ok(ids)
 }
 
-/// Events a previous run accepted but may not have stored, oldest first, and the files they came from.
-/// A line cut short by the crash is skipped.
-pub fn leftovers(dir: &Path) -> std::io::Result<(Vec<NewEvent>, Vec<PathBuf>)> {
+/// A previous run's segments, oldest first; their events may not all be stored.
+pub fn segments(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     if !dir.exists() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(Vec::new());
     }
-    let mut events = Vec::new();
-    let mut files = Vec::new();
-    for id in segment_ids(dir)? {
-        let path = segment_path(dir, id);
-        for line in BufReader::new(File::open(&path)?).lines() {
-            match serde_json::from_str(&line?) {
-                Ok(event) => events.push(event),
-                Err(error) => {
-                    tracing::warn!(%error, path = %path.display(), "skipped an unreadable spool line")
-                }
+    Ok(segment_ids(dir)?
+        .into_iter()
+        .map(|id| segment_path(dir, id))
+        .collect())
+}
+
+/// A segment's events, read a line at a time; a line cut short by the crash is skipped.
+pub fn read(path: &Path) -> std::io::Result<impl Iterator<Item = NewEvent>> {
+    let shown = path.display().to_string();
+    let lines = BufReader::new(File::open(path)?).lines();
+    Ok(lines
+        .map_while(move |line| {
+            line.inspect_err(
+                |error| tracing::warn!(%error, path = %shown, "stopped reading a spool segment"),
+            )
+            .ok()
+        })
+        .filter_map(|line| match serde_json::from_str(&line) {
+            Ok(event) => Some(event),
+            Err(error) => {
+                tracing::warn!(%error, "skipped an unreadable spool line");
+                None
             }
-        }
-        files.push(path);
-    }
-    Ok((events, files))
+        }))
 }

@@ -345,7 +345,7 @@ pub struct LogRecord {
     /// The record's attributes as a JSON object of strings.
     pub attributes: String,
 
-    /// The resource's attributes as a JSON object of strings.
+    /// The resource's attributes as a JSON object of strings; `""` once they're in `log_resources`.
     pub resource_attributes: String,
 
     /// Tells resources apart: a hash of their attributes, in decimal.
@@ -360,6 +360,22 @@ pub struct LogRecord {
     pub trace_id: String,
 
     pub span_id: String,
+}
+
+/// A resource's attributes, stored once for all of its log records.
+#[derive(Debug, toasty::Model)]
+#[key(project_id, fingerprint)]
+pub struct LogResource {
+    pub project_id: uuid::Uuid,
+
+    /// Its records' `resource_fingerprint`.
+    pub fingerprint: String,
+
+    /// A JSON object of strings.
+    pub attributes: String,
+
+    /// When a record of it last arrived; Unix time in microseconds.
+    pub last_seen_us: i64,
 }
 
 /// A session's recording, summed over its blocks as PostHog's `session_replay_events` does.

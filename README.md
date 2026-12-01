@@ -11,7 +11,8 @@ and they work unchanged.
 > **Status:** early development. Events, persons, trends, funnels, retention,
 > dashboards, web analytics, error issues, logs and web session replay work, in
 > the dashboard and through PostHog's API. Feature flags and surveys are not yet
-> there, and mobile replays are taken in but not yet checked on devices.
+> there. Mobile replays are checked on an emulator for Android and Flutter, not
+> yet for iOS and React Native.
 
 Oxtrail is not affiliated with PostHog. It implements the API that PostHog's
 open-source SDKs speak; "PostHog" is a trademark of PostHog Inc.
@@ -54,6 +55,19 @@ docker compose start oxtrail
   back to the disk takes a compacted copy (`VACUUM INTO`), which Oxtrail
   doesn't make yet; Turso's in-place `VACUUM` and `auto_vacuum` are still
   experimental and off.
+- **Limits.** Intake takes what PostHog's capture takes: 20 MiB per request on
+  the wire and 100 MiB decoded for `/e/` and `/batch/`, 10 and 50 MiB for
+  Capture V1, 25 and 100 MiB for recordings, 2 MiB for logs (and at most 32 MiB
+  of rows built from them, where PostHog allows 256), 1 MiB per event, 640 KiB
+  of properties per person; past them it answers 413, as PostHog does. The token
+  and its project are checked before any event is read. 2 to 4 requests (the
+  cores) decode at once; up to 256 MiB of events, logs and recordings wait to
+  be written, and past that intake answers 503, which the SDKs retry. The
+  spool on disk holds the same, so it stays about that size. Every limit, and
+  where it comes from, is in [docs/compat](docs/compat/intake.md#8-limits).
+- **Database writes.** One task writes events, logs and recordings, in
+  transactions of at most 1,000 rows; sign-in, dashboard edits and the other
+  writes wait their turn between those transactions instead of failing.
 
 ## Run from source
 
@@ -143,7 +157,7 @@ need a session.
 | `GET`, `POST /api/projects/`, `GET`, `PATCH .../:id/` | List, create and change projects (name, session replay, retention) |
 | `GET /api/projects/:id/events/` | Events, newest first; `event`, `distinct_id`, `person_id`, `after` and `before` filters |
 | `GET /api/projects/:id/persons/`, `.../persons/:id/` | Persons, newest first, with `search` |
-| `GET /api/projects/:id/event_definitions/`, `.../property_definitions/` | Event and property names seen |
+| `GET /api/projects/:id/event_definitions/`, `.../property_definitions/` | Event and property names seen (property names in the newest 10,000 events, or people) |
 | `.../insights/`, `.../dashboards/` and their items | Saved insights and dashboards ([docs/compat/insights.md](docs/compat/insights.md)) |
 | `.../error_tracking/query/issues/`, `.../issue/`, `.../issue_events/`, `.../error_tracking/issues/:id/` | Error issues ([docs/compat/errors.md](docs/compat/errors.md)) |
 | `.../logs/query/`, `count/`, `count-ranges/`, `sparkline/`, `attributes/`, `values/`, `has_logs/` | Logs ([docs/compat/logs.md](docs/compat/logs.md)) |
@@ -183,7 +197,10 @@ iOS, `Shop` for Android, `src/shop.ts` for React Native), so a headless runner
 drives it today and the app itself on a simulator or emulator later, for
 session replay. On macOS, iOS and Android posthog_flutter wraps posthog-ios and
 posthog-android, which their own examples cover; the Flutter runner checks the
-Dart client, which has no logs, so Flutter's `captureLog` waits for the device tests. The React Native app starts with `vp -C examples/react-native
+Dart client, which has no logs or replay. The Flutter app itself (`flutter run
+--dart-define=OXTRAIL_HOST=… --dart-define=OXTRAIL_TOKEN=phc_…`, Android in
+`examples/flutter/android`) sends its `captureLog` and records its screen, and
+the device check covers both. The React Native app starts with `vp -C examples/react-native
 run start`, reading `EXPO_PUBLIC_OXTRAIL_HOST` and `EXPO_PUBLIC_OXTRAIL_TOKEN`. The Android
 example needs JDK 21 and the Android SDK (`ANDROID_HOME`, or `sdk.dir` in
 `examples/android/local.properties`); on an emulator it reaches Oxtrail at
@@ -227,11 +244,13 @@ docker compose -f compose.yaml -f tests/e2e/compose.ci.yaml down --volumes
 vp run build && cargo build && vp -C tests/e2e exec playwright test
 ```
 
-The device check (`15-android-replay.spec.ts`) runs only in the Devices
-workflow, nightly, on request, and on pull requests that touch replay or the
-Android example: an emulator runs `examples/android` with posthog-android's
-session replay on, Maestro taps through it (`examples/android/maestro/shop.yaml`),
-and the portal plays the screenshots back. Elsewhere it is skipped.
+The device checks (`15-android-replay.spec.ts`, `16-flutter-replay.spec.ts`) run
+only in the Devices workflow, nightly, on request, and on pull requests that
+touch replay or the Android or Flutter example. An emulator runs
+`examples/android` with posthog-android's session replay on, and
+`examples/flutter` with posthog_flutter's. Maestro taps through each
+(`maestro/shop.yaml` in each example), and the portal finds the Flutter app's
+log and plays both recordings back. Elsewhere they are skipped.
 
 `tests/mcp` runs PostHog's MCP server, unchanged, against Oxtrail. Build it
 from a sparse checkout of `PostHog/posthog` as `.github/workflows/ci.yml`

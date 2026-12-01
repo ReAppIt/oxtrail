@@ -56,6 +56,8 @@ impl Setup {
             )
             .await;
         let id = project["id"].as_str().unwrap().to_owned();
+        let mut settings = settings;
+        settings["session_recording_opt_in"] = json!(true);
         let (status, _) = self
             .send(
                 Request::patch(format!("/api/projects/{id}/")),

@@ -1,7 +1,10 @@
 //! What the SDKs call: event capture, flags and remote config (docs/compat/intake.md).
 
+pub mod cpu;
 pub mod decode;
 pub mod flags;
+pub mod lz64;
+pub mod raw;
 pub mod scripts;
 pub mod spool;
 pub mod time;

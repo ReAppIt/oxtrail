@@ -70,6 +70,9 @@ Then the event's property changes apply to the survivor (not to a person the mer
   `$device_type`, `$raw_user_agent`, `$os`, `$os_name`, `$os_version`, and the fine-grained `$geoip_*` ones. When
   anything else changes, they're written too.
 - `$exception` and `$$heatmap` never change person properties.
+- Person properties are at most **655,360 bytes** of JSON, PostHog's `check_properties_size` limit
+  (`DEFAULT_PERSON_PROPERTIES_DB_CONSTRAINT_LIMIT_BYTES`): a change that would pass it isn't applied and the event
+  is still stored, as PostHog's `person_properties_size_violation` drops the `$set`.
 
 ## 5. Where Oxtrail differs
 
@@ -77,5 +80,8 @@ Then the event's property changes apply to the survivor (not to a person the mer
   rolled back on its own (a savepoint) and the event is still stored.
 - A repeated event uuid is stored once but its person changes apply again (they are idempotent except `$unset`
   around a `$set`).
-- Not yet: person property size limits, `last_seen_at`, groups (`$groupidentify`), person-merge ingestion
-  warnings, and the per-team `$feature_flag_called` personless default (off by default in PostHog too).
+- The size limit measures the JSON text; PostHog measures Postgres's stored, possibly compressed, `jsonb`, so
+  Oxtrail's is the stricter. Past it, an `$identify` still marks the person identified, a new person is created
+  without the event's `$set` and `$set_once`, and a merge keeps the survivor's own properties; PostHog rejects
+  that whole write. PostHog also trims a person already past the limit to 512 KiB, which can't happen here.
+- Not yet: `last_seen_at`, groups (`$groupidentify`), person-merge and size ingestion warnings, and the per-team `$feature_flag_called` personless default (off by default in PostHog too).

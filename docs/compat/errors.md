@@ -12,6 +12,8 @@ PostHog's SDKs send `$exception` events with `$exception_list`: items `{type, va
 
 - An `$exception` without a non-empty `$exception_list`, or with an item without `type`, is stored as is and
   belongs to no issue. Types are cut to 255 bytes, values to 10,000.
+- Every frame counts, as in cymbal, which caps neither frames nor exceptions; the event's 1 MiB limit, checked
+  before its frames are read, bounds them, and the written-back lists are deduplicated in one pass.
 - Frames are resolved as cymbal does without symbol files or source maps (Oxtrail fetches no scripts):
   `web:javascript` keeps the URL's path as the source and the function as its name, except past column 300,
   which reads as minified (name unresolved); `node:javascript` keeps the file name and `node_modules` frames are not
@@ -43,9 +45,11 @@ PostHog's SDKs send `$exception` events with `$exception_list`: items `{type, va
 - DSN: `http(s)://<project token>@<oxtrail host>/<project's Sentry number>`, shown in the project's settings. The
   number is an integer, as Sentry's SDKs need; the token is the project's API token.
 - `POST /api/<number>/envelope/` and `/api/<number>/store/`, signed by `?sentry_key=`, `X-Sentry-Auth: Sentry
-  sentry_key=…` or the envelope's `dsn`; a wrong key answers 401, none 403. Bodies may be gzip or deflate, by
-  `Content-Encoding` or gzip's magic; other encodings answer 400. CORS answers browsers and exposes `Retry-After`,
-  `X-Sentry-Rate-Limits` and `X-Sentry-Error`.
+  sentry_key=…` or the envelope's `dsn`; a wrong key answers 401, none 403. A key outside the body is checked
+  before the body is read. Bodies may be gzip or deflate, by `Content-Encoding` or gzip's magic; other encodings
+  answer 400. CORS answers browsers and exposes `Retry-After`, `X-Sentry-Rate-Limits` and `X-Sentry-Error`.
+- Limits (Oxtrail's): 2 MiB on the wire, 20 MiB decompressed, and 1 MiB an event, before and after it becomes an
+  `$exception` (as other intake refuses one event) → 413.
 - Envelopes: a header line, then items of a header line and a payload, `length` bytes long or up to the next line.
   Only `event` items are kept; every other type is accepted and dropped, so SDKs don't retry. Answer: `200
   {"id": "<event_id>"}`; 429 with `Retry-After: 10` when Oxtrail is busy.
@@ -53,7 +57,8 @@ PostHog's SDKs send `$exception` events with `$exception_list`: items `{type, va
   outermost first, frames mapped to PostHog's platforms (`javascript` → `web:javascript`, or `node:javascript` for
   Node SDKs, without the module; `python`, `java`, `ruby`, `php`, `dart` as they are; others `custom`), a message
   without exceptions as one `Message` item. `level` → `$exception_level`, `sdk` → `$lib`/`$lib_version`, the user's
-  id, email or username → the distinct ID (else `sentry:<event_id>`, without a person), `request.url` →
+  id, email or username → the distinct ID (NUL as U+FFFD, cut to 200 characters, as any distinct ID; else
+  `sentry:<event_id>`, without a person), `request.url` →
   `$current_url`/`$host`/`$pathname`, contexts → `$browser`, `$os`, `$device_*`, `$app_*`, `$trace_id`, `$span_id`;
   `release`, `environment`, `tags` → `$sentry_*`. A `fingerprint` other than `{{ default }}` becomes the
   `$exception_fingerprint` (parts joined by U+001F, `{{ default }}` as `type: value`).

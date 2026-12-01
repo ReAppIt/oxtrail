@@ -2,6 +2,7 @@
 //! events PostHog's SDKs send (docs/compat/errors.md §3). Other item types are accepted and dropped.
 
 use std::io::Read;
+use std::ops::Range;
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -13,7 +14,8 @@ use serde_json::{Map, Value, json};
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 
 use crate::http::AppState;
-use crate::intake::writer::NewEvent;
+use crate::intake::writer::{EventWriter, NewEvent};
+use crate::intake::{MAX_EVENT_BYTES, cpu, normalize_distinct_id};
 use crate::models::Project;
 use crate::{clock, persons};
 
@@ -102,16 +104,16 @@ async fn project(state: &AppState, number: &str, key: Option<String>) -> Result<
     Ok(project)
 }
 
-/// The body, decompressed by `Content-Encoding` (or by its gzip magic).
-/// Errors are a 400's detail.
-fn decompress(headers: &HeaderMap, body: &[u8]) -> Result<Vec<u8>, String> {
+/// The body, decompressed by `Content-Encoding` (or by its gzip magic), refused past
+/// [`MAX_BODY_BYTES`].
+fn decompress(headers: &HeaderMap, body: &[u8]) -> Result<Vec<u8>, Refused> {
     let encoding = headers
         .get(header::CONTENT_ENCODING)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_ascii_lowercase();
     let mut out = Vec::new();
-    let limit = MAX_BODY_BYTES as u64;
+    let limit = MAX_BODY_BYTES as u64 + 1;
     let result = match encoding.as_str() {
         "gzip" | "x-gzip" => flate2::read::GzDecoder::new(body)
             .take(limit)
@@ -133,17 +135,44 @@ fn decompress(headers: &HeaderMap, body: &[u8]) -> Result<Vec<u8>, String> {
             .read_to_end(&mut out),
         "" | "identity" => return Ok(body.to_vec()),
         other => {
-            return Err(format!("unsupported Content-Encoding {other}"));
+            return Err(Refused(
+                StatusCode::BAD_REQUEST,
+                format!("unsupported Content-Encoding {other}"),
+            ));
         }
     };
-    result.map_err(|_| "the body can't be decompressed".to_owned())?;
+    result.map_err(|_| {
+        Refused(
+            StatusCode::BAD_REQUEST,
+            "the body can't be decompressed".into(),
+        )
+    })?;
+    if out.len() > MAX_BODY_BYTES {
+        return Err(Refused(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "the envelope is too large".into(),
+        ));
+    }
     Ok(out)
 }
 
-/// One envelope item: its header and payload.
+/// A refusal decided off the async workers, answered by [`refuse`].
+struct Refused(StatusCode, String);
+
+impl From<Refused> for Response {
+    fn from(Refused(status, detail): Refused) -> Self {
+        refuse(status, &detail)
+    }
+}
+
+fn too_large(detail: &str) -> Response {
+    refuse(StatusCode::PAYLOAD_TOO_LARGE, detail)
+}
+
+/// One envelope item: its type, and its payload as a range of the body.
 struct Item {
     kind: String,
-    payload: Vec<u8>,
+    payload: Range<usize>,
 }
 
 /// Parses `header\n(item-header\npayload\n)*`; a payload without `length` runs to the next newline.
@@ -170,17 +199,18 @@ fn parse_envelope(body: &[u8]) -> Result<(Value, Vec<Item>), &'static str> {
         at = next;
         let payload = match item.get("length").and_then(Value::as_u64) {
             Some(length) => {
-                let end = at + length as usize;
-                if end > body.len() {
-                    return Err("an item's length runs past the envelope");
-                }
-                let payload = body[at..end].to_vec();
+                let end = usize::try_from(length)
+                    .ok()
+                    .and_then(|length| at.checked_add(length))
+                    .filter(|end| *end <= body.len())
+                    .ok_or("an item's length runs past the envelope")?;
+                let payload = at..end;
                 at = (end + 1).min(body.len());
                 payload
             }
             None => {
                 let (end, next) = line(at);
-                let payload = body[at..end].to_vec();
+                let payload = at..end;
                 at = next;
                 payload
             }
@@ -197,6 +227,19 @@ fn parse_envelope(body: &[u8]) -> Result<(Value, Vec<Item>), &'static str> {
     Ok((header, items))
 }
 
+/// The project of a key sent outside the body, checked before the body is read.
+async fn project_of_header_key(
+    state: &AppState,
+    number: &str,
+    query: &Map<String, Value>,
+    headers: &HeaderMap,
+) -> Result<Option<Project>, Response> {
+    match sentry_key(query, headers, None) {
+        Some(key) => project(state, number, Some(key)).await.map(Some),
+        None => Ok(None),
+    }
+}
+
 async fn envelope(
     State(state): State<AppState>,
     Path(number): Path<String>,
@@ -205,34 +248,55 @@ async fn envelope(
     body: Bytes,
 ) -> Response {
     if body.len() > MAX_BODY_BYTES {
-        return refuse(StatusCode::PAYLOAD_TOO_LARGE, "the envelope is too large");
+        return too_large("the envelope is too large");
     }
-    let body = match decompress(&headers, &body) {
-        Ok(body) => body,
-        Err(detail) => return refuse(StatusCode::BAD_REQUEST, &detail),
-    };
-    let (header, items) = match parse_envelope(&body) {
-        Ok(parsed) => parsed,
-        Err(detail) => return refuse(StatusCode::BAD_REQUEST, detail),
-    };
-    let key = sentry_key(&query, &headers, header.get("dsn").and_then(Value::as_str));
-    let project = match project(&state, &number, key).await {
-        Ok(project) => project,
+    let known = match project_of_header_key(&state, &number, &query, &headers).await {
+        Ok(known) => known,
         Err(response) => return response,
     };
-    let ip = crate::intake::client_ip(&headers, None);
-    let mut events = Vec::new();
-    for item in items.iter().filter(|item| item.kind == "event") {
-        let Ok(event) = serde_json::from_slice::<Value>(&item.payload) else {
-            return refuse(StatusCode::BAD_REQUEST, "an event item isn't JSON");
-        };
-        events.extend(to_event(project.id, &event, &header, &headers, ip.clone()));
-    }
-    accept(
-        &state,
-        events,
-        header.get("event_id").and_then(Value::as_str),
-    )
+    let read_headers = headers.clone();
+    let read = cpu::run(move || {
+        let body = decompress(&read_headers, &body)?;
+        let (header, items) = parse_envelope(&body)
+            .map_err(|detail| Refused(StatusCode::BAD_REQUEST, detail.into()))?;
+        Ok::<_, Refused>((body, header, items))
+    })
+    .await;
+    let (body, header, items) = match read {
+        Ok(read) => read,
+        Err(refused) => return refused.into(),
+    };
+    let project = match known {
+        Some(project) => project,
+        None => {
+            let key = sentry_key(&query, &headers, header.get("dsn").and_then(Value::as_str));
+            match project(&state, &number, key).await {
+                Ok(project) => project,
+                Err(response) => return response,
+            }
+        }
+    };
+    let writer = state.events.clone();
+    cpu::run(move || {
+        let ip = crate::intake::client_ip(&headers, None);
+        let mut events = Vec::new();
+        for item in items.iter().filter(|item| item.kind == "event") {
+            let payload = &body[item.payload.clone()];
+            if payload.len() > MAX_EVENT_BYTES {
+                return too_large("the event is larger than 1 MiB");
+            }
+            let Ok(event) = serde_json::from_slice::<Value>(payload) else {
+                return refuse(StatusCode::BAD_REQUEST, "an event item isn't JSON");
+            };
+            events.extend(to_event(project.id, &event, &header, &headers, ip.clone()));
+        }
+        accept(
+            &writer,
+            events,
+            header.get("event_id").and_then(Value::as_str),
+        )
+    })
+    .await
 }
 
 async fn store(
@@ -242,31 +306,43 @@ async fn store(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let body = match decompress(&headers, &body) {
-        Ok(body) => body,
-        Err(detail) => return refuse(StatusCode::BAD_REQUEST, &detail),
-    };
-    let Ok(event) = serde_json::from_slice::<Value>(&body) else {
-        return refuse(StatusCode::BAD_REQUEST, "the event isn't JSON");
-    };
-    let key = sentry_key(&query, &headers, None);
-    let project = match project(&state, &number, key).await {
+    let project = match project(&state, &number, sentry_key(&query, &headers, None)).await {
         Ok(project) => project,
         Err(response) => return response,
     };
-    let ip = crate::intake::client_ip(&headers, None);
-    let events = to_event(project.id, &event, &Value::Null, &headers, ip)
-        .into_iter()
-        .collect();
-    accept(
-        &state,
-        events,
-        event.get("event_id").and_then(Value::as_str),
-    )
+    let writer = state.events.clone();
+    cpu::run(move || {
+        let body = match decompress(&headers, &body) {
+            Ok(body) => body,
+            Err(refused) => return refused.into(),
+        };
+        if body.len() > MAX_EVENT_BYTES {
+            return too_large("the event is larger than 1 MiB");
+        }
+        let Ok(event) = serde_json::from_slice::<Value>(&body) else {
+            return refuse(StatusCode::BAD_REQUEST, "the event isn't JSON");
+        };
+        let ip = crate::intake::client_ip(&headers, None);
+        let events = to_event(project.id, &event, &Value::Null, &headers, ip)
+            .into_iter()
+            .collect();
+        accept(
+            &writer,
+            events,
+            event.get("event_id").and_then(Value::as_str),
+        )
+    })
+    .await
 }
 
-fn accept(state: &AppState, events: Vec<NewEvent>, event_id: Option<&str>) -> Response {
-    if state.events.try_send_all(events).is_err() {
+fn accept(writer: &EventWriter, events: Vec<NewEvent>, event_id: Option<&str>) -> Response {
+    if events
+        .iter()
+        .any(|event| event.properties.len() > MAX_EVENT_BYTES)
+    {
+        return too_large("the event is larger than 1 MiB");
+    }
+    if writer.try_send_all(events).is_err() {
         let mut response = refuse(StatusCode::TOO_MANY_REQUESTS, "Oxtrail is busy");
         response
             .headers_mut()
@@ -336,9 +412,11 @@ fn to_event(
     let known = user("id")
         .or_else(|| user("email"))
         .or_else(|| user("username"));
-    let distinct_id = known
-        .clone()
-        .unwrap_or_else(|| format!("sentry:{}", event_id.clone().unwrap_or_default()));
+    let distinct_id = normalize_distinct_id(
+        &known
+            .clone()
+            .unwrap_or_else(|| format!("sentry:{}", event_id.clone().unwrap_or_default())),
+    );
     let mut properties = Map::new();
     properties.insert("$exception_list".into(), Value::Array(list));
     properties.insert(
@@ -590,8 +668,8 @@ mod tests {
         assert_eq!(header["event_id"], "6b3a1f0c9d2e4a7b8c1d2e3f4a5b6c7d");
         let kinds: Vec<&str> = items.iter().map(|item| item.kind.as_str()).collect();
         assert_eq!(kinds, ["event", "attachment", "session"]);
-        assert_eq!(items[0].payload, b"{\"a\":1}");
-        assert_eq!(items[1].payload, b"abc");
+        assert_eq!(&body[items[0].payload.clone()], b"{\"a\":1}");
+        assert_eq!(&body[items[1].payload.clone()], b"abc");
         assert!(parse_envelope(b"{}\n{\"type\":\"event\",\"length\":99}\n{}").is_err());
     }
 

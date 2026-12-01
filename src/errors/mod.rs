@@ -77,13 +77,12 @@ pub fn prepare(event: &str, properties: &mut Map<String, Value>) -> Option<Excep
         Some(value) => (manual(value), None),
     };
     let unique = |values: Vec<String>| {
-        let mut seen = Vec::new();
-        for value in values {
-            if !seen.contains(&value) {
-                seen.push(value);
-            }
-        }
-        json!(seen)
+        let mut seen = std::collections::HashSet::with_capacity(values.len());
+        let kept: Vec<String> = values
+            .into_iter()
+            .filter(|value| seen.insert(value.clone()))
+            .collect();
+        json!(kept)
     };
     let in_app = || {
         exceptions
@@ -455,6 +454,25 @@ mod tests {
         let fingerprint =
             |props: &mut Map<String, Value>| prepare("$exception", props).unwrap().fingerprint;
         assert_eq!(fingerprint(&mut plain), fingerprint(&mut wrapped));
+    }
+
+    /// The review's quadratic case: 100k distinct in-app frames took 37 s.
+    #[test]
+    fn many_frames_take_linear_time() {
+        let frames: Vec<Value> = (0..100_000)
+            .map(|i| json!({ "filename": format!("f{i}"), "function": format!("g{i}") }))
+            .collect();
+        let mut props = properties(
+            json!({ "$exception_list": [{ "type": "Error", "stacktrace": { "frames": frames } }] }),
+        );
+        let started = std::time::Instant::now();
+        prepare("$exception", &mut props).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(
+            props["$exception_sources"].as_array().unwrap().len(),
+            100_000
+        );
+        assert_eq!(props["$exception_sources"][99_999], "f99999");
     }
 
     #[test]

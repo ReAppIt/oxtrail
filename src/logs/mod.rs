@@ -20,10 +20,17 @@ use sha2::{Digest, Sha256};
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 
 use crate::http::AppState;
-use crate::models::LogRecord;
+use crate::intake::cpu;
+use crate::models::{LogRecord, LogResource};
 
 /// Most bytes one request may carry, before or after decompression.
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// Most bytes of rows one request may build, counted as PostHog's capture-logs counts them.
+const MAX_EXPANDED_BYTES: usize = 32 * 1024 * 1024;
+const ROW_OVERHEAD_BYTES: usize = 256;
+const ATTRIBUTE_OVERHEAD_BYTES: usize = 64;
+/// Rows written per transaction, so other writes get their turn in between.
+const ROWS_PER_TRANSACTION: usize = 1_000;
 /// Timestamps further than this from now are replaced by the time received.
 const MAX_SKEW_US: i64 = 24 * 3_600 * 1_000_000;
 
@@ -324,9 +331,37 @@ fn hex(bytes: &[u8], size: usize) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// The rows of one request, as PostHog builds them.
-fn rows(project_id: uuid::Uuid, request: ExportLogsServiceRequest, now_us: i64) -> Vec<LogRecord> {
-    let mut rows = Vec::new();
+/// One request's log rows and their resources, each resource once.
+#[derive(Debug, Default)]
+pub struct Rows {
+    pub records: Vec<LogRecord>,
+    pub resources: Vec<LogResource>,
+    /// What they expand to, as [`MAX_EXPANDED_BYTES`] counts it.
+    pub bytes: usize,
+}
+
+impl Rows {
+    fn charge(&mut self, bytes: usize) -> Result<(), Refusal> {
+        self.bytes += bytes;
+        if self.bytes > MAX_EXPANDED_BYTES {
+            return Err(refusal(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &format!(
+                    "Request expands to more than {MAX_EXPANDED_BYTES} bytes of rows. Send fewer records per request."
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The rows of one request, as PostHog builds them; refused past [`MAX_EXPANDED_BYTES`].
+fn rows(
+    project_id: uuid::Uuid,
+    request: ExportLogsServiceRequest,
+    now_us: i64,
+) -> Result<Rows, Refusal> {
+    let mut rows = Rows::default();
     for resource_logs in request.resource_logs {
         let resource = attributes(
             resource_logs
@@ -338,6 +373,19 @@ fn rows(project_id: uuid::Uuid, request: ExportLogsServiceRequest, now_us: i64) 
         let resource_json = json!(resource).to_string();
         let digest = Sha256::digest(resource_json.as_bytes());
         let fingerprint = u64::from_be_bytes(digest[..8].try_into().expect("8 bytes")).to_string();
+        if !rows
+            .resources
+            .iter()
+            .any(|known| known.fingerprint == fingerprint)
+        {
+            rows.charge(resource_json.len() + resource.len() * ATTRIBUTE_OVERHEAD_BYTES)?;
+            rows.resources.push(LogResource {
+                project_id,
+                fingerprint: fingerprint.clone(),
+                attributes: resource_json,
+                last_seen_us: now_us,
+            });
+        }
         for scope_logs in resource_logs.scope_logs {
             let scope = scope_logs
                 .scope
@@ -365,7 +413,18 @@ fn rows(project_id: uuid::Uuid, request: ExportLogsServiceRequest, now_us: i64) 
                 };
                 let (severity_text, severity_number) =
                     severity(record.severity_number, &record.severity_text, &body);
-                rows.push(LogRecord {
+                let attribute_count = attributes.len();
+                let attributes = json!(attributes).to_string();
+                rows.charge(
+                    ROW_OVERHEAD_BYTES
+                        + body.len()
+                        + attributes.len()
+                        + service_name.len()
+                        + scope.len()
+                        + record.event_name.len()
+                        + attribute_count * ATTRIBUTE_OVERHEAD_BYTES,
+                )?;
+                rows.records.push(LogRecord {
                     uuid: uuid::Uuid::now_v7(),
                     project_id,
                     timestamp_us,
@@ -374,8 +433,8 @@ fn rows(project_id: uuid::Uuid, request: ExportLogsServiceRequest, now_us: i64) 
                     severity_text,
                     severity_number,
                     service_name: service_name.clone(),
-                    attributes: json!(attributes).to_string(),
-                    resource_attributes: resource_json.clone(),
+                    attributes,
+                    resource_attributes: String::new(),
                     resource_fingerprint: fingerprint.clone(),
                     instrumentation_scope: scope.clone(),
                     event_name: record.event_name.clone(),
@@ -385,7 +444,7 @@ fn rows(project_id: uuid::Uuid, request: ExportLogsServiceRequest, now_us: i64) 
             }
         }
     }
-    rows
+    Ok(rows)
 }
 
 async fn export(
@@ -404,15 +463,7 @@ async fn export(
             "The request is larger than 2 MiB.",
         );
     }
-    let body = match decompress(&headers, &query, &body) {
-        Ok(body) => body,
-        Err(refusal) => return refusal.into_response(),
-    };
-    let request = match decode(&body) {
-        Ok(request) => request,
-        Err(refusal) => return refusal.into_response(),
-    };
-    // An unknown token answers as a known one does, as PostHog does: its logs are dropped.
+    // An unknown token answers as a known one does, as PostHog does: its logs are dropped unread.
     let project = match state.tokens.project_id(&token).await {
         Ok(project) => project,
         Err(problem) => {
@@ -420,9 +471,23 @@ async fn export(
             return error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error");
         }
     };
+    let protobuf = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value.split(';').next().unwrap_or_default().trim() == "application/x-protobuf"
+        });
     if let Some(project) = project {
         let now_us = jiff::Timestamp::now().as_microsecond();
-        let rows = rows(project, request, now_us);
+        let rows = cpu::run(move || {
+            let body = decompress(&headers, &query, &body)?;
+            rows(project, decode(&body)?, now_us)
+        })
+        .await;
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(refusal) => return refusal.into_response(),
+        };
         if state.events.store_logs(rows).await.is_err() {
             return error(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -430,12 +495,6 @@ async fn export(
             );
         }
     }
-    let protobuf = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            value.split(';').next().unwrap_or_default().trim() == "application/x-protobuf"
-        });
     if protobuf {
         let mut response = StatusCode::OK.into_response();
         response.headers_mut().insert(
@@ -447,10 +506,31 @@ async fn export(
     Json(json!({})).into_response()
 }
 
-/// Writes `rows` in one transaction; only the event writer calls it, so logs never race events.
-pub(crate) async fn store(db: &mut toasty::Db, rows: &[LogRecord]) -> toasty::Result<()> {
+/// Writes the next [`ROWS_PER_TRANSACTION`] records after the first `*stored`, the resources with
+/// the first, in one transaction; only the writer calls it. Returns whether all are stored.
+pub(crate) async fn store(
+    db: &mut toasty::Db,
+    rows: &Rows,
+    stored: &mut usize,
+) -> toasty::Result<bool> {
     let mut tx = db.transaction().await?;
-    for row in rows {
+    if *stored == 0 {
+        for resource in &rows.resources {
+            toasty::sql::statement(
+                "INSERT INTO log_resources (project_id, fingerprint, attributes, last_seen_us) \
+                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT (project_id, fingerprint) \
+                 DO UPDATE SET last_seen_us = max(last_seen_us, excluded.last_seen_us)",
+            )
+            .bind(resource.project_id.as_bytes().to_vec())
+            .bind(resource.fingerprint.clone())
+            .bind(resource.attributes.clone())
+            .bind(resource.last_seen_us)
+            .exec(&mut tx)
+            .await?;
+        }
+    }
+    let end = (*stored + ROWS_PER_TRANSACTION).min(rows.records.len());
+    for row in &rows.records[*stored..end] {
         toasty::create!(LogRecord {
             uuid: row.uuid,
             project_id: row.project_id,
@@ -471,25 +551,36 @@ pub(crate) async fn store(db: &mut toasty::Db, rows: &[LogRecord]) -> toasty::Re
         .exec(&mut tx)
         .await?;
     }
-    tx.commit().await
+    tx.commit().await?;
+    *stored = end;
+    Ok(end == rows.records.len())
 }
 
-/// Deletes up to `limit` of the project's logs from before `before_us`, oldest first; only the
-/// writer calls it. Returns how many it deleted.
+/// Deletes up to `limit` of the project's logs from before `before_us`, oldest first, then the
+/// resources no record can still name; only the writer calls it. Returns how many logs it deleted.
 pub(crate) async fn expire(
     db: &mut toasty::Db,
     project: uuid::Uuid,
     before_us: i64,
     limit: u64,
 ) -> toasty::Result<u64> {
-    toasty::sql::statement(format!(
+    let deleted = toasty::sql::statement(format!(
         "DELETE FROM log_records WHERE rowid IN (SELECT rowid FROM log_records \
          WHERE project_id = ?1 AND timestamp_us <= ?2 ORDER BY timestamp_us LIMIT {limit})"
     ))
     .bind(project.as_bytes().to_vec())
     .bind(before_us)
     .exec(db)
-    .await
+    .await?;
+    // Records are timed within a day of arrival, so a resource unseen a day past the cut has none.
+    toasty::sql::statement(
+        "DELETE FROM log_resources WHERE project_id = ?1 AND last_seen_us <= ?2",
+    )
+    .bind(project.as_bytes().to_vec())
+    .bind(before_us.saturating_sub(MAX_SKEW_US))
+    .exec(db)
+    .await?;
+    Ok(deleted)
 }
 
 #[cfg(test)]
@@ -523,7 +614,7 @@ mod tests {
            "traceId":"5b8efff798038103d269b633813fc60c","spanId":"eee19b7ec3c1b174"}]}]}]}"#;
         let request = decode(body).unwrap();
         let now = 1_796_119_205_000_000;
-        let rows = rows(uuid::Uuid::nil(), request, now);
+        let rows = rows(uuid::Uuid::nil(), request, now).unwrap().records;
         assert_eq!(rows.len(), 1);
         let row = &rows[0];
         assert_eq!(row.timestamp_us, 1_796_119_200_123_000);
@@ -552,7 +643,9 @@ mod tests {
             uuid::Uuid::nil(),
             decode(body).unwrap(),
             1_796_119_205_000_000,
-        );
+        )
+        .unwrap()
+        .records;
         assert_eq!(rows[0].timestamp_us, 1_796_119_205_000_000);
         assert!(rows[0].attributes.contains("posthog.original_timestamp"));
         assert_eq!(rows[0].service_name, "");
