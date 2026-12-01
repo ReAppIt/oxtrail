@@ -2,11 +2,11 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "@playwright/test";
 
-import { createProject, signIn, waitForEvent } from "./admin.ts";
+import { createProject, signIn, waitForEvent, waitForLog } from "./admin.ts";
 
 test.skip(process.platform !== "darwin", "posthog-ios runs on macOS: this runs in CI's macOS job");
 
-test("posthog-ios: events and the identified person show in the dashboard", async ({
+test("posthog-ios: events, the identified person and a log show in the dashboard", async ({
   page,
   baseURL,
 }) => {
@@ -35,4 +35,6 @@ test("posthog-ios: events and the identified person show in the dashboard", asyn
   await page.getByRole("link", { name: email }).first().click();
   await expect(page.getByRole("heading", { name: email })).toBeVisible();
   await expect(page.getByText("Identified")).toBeVisible();
+
+  await waitForLog(page, "Added to cart", "ios-shop");
 });

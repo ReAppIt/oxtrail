@@ -7,11 +7,14 @@ public enum Shop {
         config.flushAt = 1
         config.flushIntervalSeconds = 1
         config.debug = debug
+        config.logs.serviceName = "ios-shop"
+        config.logs.flushAt = 1
         PostHogSDK.shared.setup(config)
     }
 
     public static func addToCart() {
         PostHogSDK.shared.capture("add_to_cart", properties: ["product": "Oxtrail mug", "price": 12])
+        PostHogSDK.shared.captureLog("Added to cart", level: .info, attributes: ["product": "Oxtrail mug"])
     }
 
     public static func signIn(email: String) {

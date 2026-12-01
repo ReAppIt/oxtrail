@@ -21,6 +21,7 @@ const token = process.env.OXTRAIL_TOKEN;
     await screen.findByText(`Signed in as react-native-${run}@example.com.`);
 
     await client.flush();
+    await client.flushLogs();
     await client.shutdown();
   },
   30_000,

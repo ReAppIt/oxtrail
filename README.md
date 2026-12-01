@@ -156,7 +156,7 @@ iOS, `Shop` for Android, `src/shop.ts` for React Native), so a headless runner
 drives it today and the app itself on a simulator or emulator later, for
 session replay. On macOS, iOS and Android posthog_flutter wraps posthog-ios and
 posthog-android, which their own examples cover; the Flutter runner checks the
-Dart client. The React Native app starts with `vp -C examples/react-native
+Dart client, which has no logs, so Flutter's `captureLog` waits for the device tests. The React Native app starts with `vp -C examples/react-native
 run start`, reading `EXPO_PUBLIC_OXTRAIL_HOST` and `EXPO_PUBLIC_OXTRAIL_TOKEN`. The Android
 example needs JDK 21 and the Android SDK (`ANDROID_HOME`, or `sdk.dir` in
 `examples/android/local.properties`); on an emulator it reaches Oxtrail at
