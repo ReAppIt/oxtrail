@@ -1,6 +1,7 @@
 //! The dashboard's REST API, in PostHog's shapes: `{ "results": [...], "next": <url or null> }` lists.
 //! Every route needs a signed-in user; every project is visible to every user.
 
+mod definitions;
 pub(crate) mod rows;
 
 use axum::extract::{Path, Query, State};
@@ -27,6 +28,14 @@ pub fn routes() -> Router<AppState> {
         .route("/api/projects/{project}/events/", get(list_events))
         .route("/api/projects/{project}/persons/", get(list_persons))
         .route("/api/projects/{project}/persons/{person}/", get(get_person))
+        .route(
+            "/api/projects/{project}/event_definitions/",
+            get(definitions::events),
+        )
+        .route(
+            "/api/projects/{project}/property_definitions/",
+            get(definitions::properties),
+        )
 }
 
 fn project_json(project: &Project) -> Value {
@@ -369,7 +378,7 @@ async fn person_json(state: &AppState, row: &Row) -> toasty::Result<Value> {
     }))
 }
 
-fn unavailable(error: impl std::fmt::Display) -> Response {
+pub(crate) fn unavailable(error: impl std::fmt::Display) -> Response {
     tracing::error!(%error, "api request failed");
     problem(
         StatusCode::SERVICE_UNAVAILABLE,

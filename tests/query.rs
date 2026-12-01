@@ -393,3 +393,66 @@ async fn the_mcp_paths_and_errors() {
         assert!(body["detail"].as_str().unwrap().contains(detail), "{body}");
     }
 }
+
+#[tokio::test]
+async fn event_and_property_names() {
+    let setup = Setup::new().await;
+    let get = |path: String| {
+        let setup = &setup;
+        async move {
+            let request = Request::get(path)
+                .header(header::COOKIE, &setup.cookie)
+                .body(Body::empty())
+                .unwrap();
+            let response = setup.app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        }
+    };
+    let names = |list: &Value| -> Vec<String> {
+        list["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let events = get(format!("/api/projects/{}/event_definitions/", setup.project)).await;
+    let mut seen = names(&events);
+    seen.sort();
+    assert_eq!(seen, ["$identify", "$pageview", "signed_up"]);
+    let page = get(format!(
+        "/api/projects/{}/event_definitions/?search=page&limit=1",
+        setup.project
+    ))
+    .await;
+    assert_eq!(names(&page), ["$pageview"]);
+    assert_eq!(page["next"], Value::Null);
+
+    let properties = get(format!(
+        "/api/projects/{}/property_definitions/?type=event",
+        setup.project
+    ))
+    .await;
+    let seen = names(&properties);
+    for name in ["$browser", "$session_id", "price", "plan"] {
+        assert!(seen.contains(&name.to_owned()), "{seen:?}");
+    }
+    assert!(!seen.contains(&"$set".to_owned()));
+    let price = properties["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "price")
+        .unwrap();
+    assert_eq!(price["is_numerical"], true);
+
+    let people = get(format!(
+        "/api/projects/{}/property_definitions/?type=person",
+        setup.project
+    ))
+    .await;
+    assert!(names(&people).contains(&"email".to_owned()), "{people}");
+}

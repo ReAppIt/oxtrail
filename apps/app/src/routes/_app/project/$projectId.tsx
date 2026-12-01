@@ -4,6 +4,7 @@ import { api } from "@/lib/api";
 
 const TABS = [
   { to: "/project/$projectId/events", label: "Events" },
+  { to: "/project/$projectId/trends", label: "Trends" },
   { to: "/project/$projectId/persons", label: "Persons" },
   { to: "/project/$projectId/settings", label: "Settings" },
 ] as const;

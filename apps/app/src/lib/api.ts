@@ -70,6 +70,36 @@ export type Person = {
   created_at: string;
 };
 
+/** An event or property name seen in the project. */
+export type Definition = {
+  id: string;
+  name: string;
+  volume_30_day?: number;
+  property_type?: string;
+};
+
+/** PostHog's offset-paged lists, such as `event_definitions`. */
+export type OffsetPage<T> = { count: number; next: string | null; results: T[] };
+
+/** One row of a `TrendsQuery` answer: a series, or one breakdown value of it. */
+export type TrendsRow = {
+  data: number[];
+  labels?: string[];
+  days: string[];
+  count: number;
+  label: string;
+  order: number;
+  custom_name: string | null;
+  breakdown_value?: string | string[];
+  aggregated_value?: number;
+};
+
+export type TrendsResponse = {
+  results: TrendsRow[];
+  hasMore: boolean;
+  resolved_date_range: { date_from: string; date_to: string };
+};
+
 function query(params: Record<string, string | undefined>) {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
@@ -103,6 +133,19 @@ export const api = {
     request<Page<Person>>("GET", `/api/projects/${project}/persons/${query(filters)}`),
   person: (project: string, id: string) =>
     request<Person>("GET", `/api/projects/${project}/persons/${id}/`),
+  eventDefinitions: (project: string) =>
+    request<OffsetPage<Definition>>(
+      "GET",
+      `/api/projects/${project}/event_definitions/${query({ limit: "500" })}`,
+    ),
+  propertyDefinitions: (project: string, type: "event" | "person") =>
+    request<OffsetPage<Definition>>(
+      "GET",
+      `/api/projects/${project}/property_definitions/${query({ type, limit: "500" })}`,
+    ),
+  /** Runs one of PostHog's typed queries, such as a `TrendsQuery`. */
+  query: <T>(project: string, body: Record<string, unknown>) =>
+    request<T>("POST", `/api/projects/${project}/query/`, { query: body }),
   /** The page after this one: `next` from a list answer. */
   next: <T>(next: string) => request<Page<T>>("GET", next),
 };

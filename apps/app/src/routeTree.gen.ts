@@ -22,6 +22,7 @@ import { Route as AppSettingsTeamRouteImport } from './routes/_app/settings/team
 import { Route as AppProjectProjectIdIndexRouteImport } from './routes/_app/project/$projectId/index'
 import { Route as AppProjectProjectIdEventsRouteImport } from './routes/_app/project/$projectId/events'
 import { Route as AppProjectProjectIdSettingsRouteImport } from './routes/_app/project/$projectId/settings'
+import { Route as AppProjectProjectIdTrendsRouteImport } from './routes/_app/project/$projectId/trends'
 import { Route as AppProjectProjectIdPersonsIndexRouteImport } from './routes/_app/project/$projectId/persons/index'
 import { Route as AppProjectProjectIdPersonsPersonIdRouteImport } from './routes/_app/project/$projectId/persons/$personId'
 
@@ -92,6 +93,12 @@ const AppProjectProjectIdSettingsRoute =
     path: '/settings',
     getParentRoute: () => AppProjectProjectIdRoute,
   } as any)
+const AppProjectProjectIdTrendsRoute =
+  AppProjectProjectIdTrendsRouteImport.update({
+    id: '/trends',
+    path: '/trends',
+    getParentRoute: () => AppProjectProjectIdRoute,
+  } as any)
 const AppProjectProjectIdPersonsIndexRoute =
   AppProjectProjectIdPersonsIndexRouteImport.update({
     id: '/persons/',
@@ -117,6 +124,7 @@ export interface FileRoutesByFullPath {
   '/settings/': typeof AppSettingsIndexRoute
   '/project/$projectId/events': typeof AppProjectProjectIdEventsRoute
   '/project/$projectId/settings': typeof AppProjectProjectIdSettingsRoute
+  '/project/$projectId/trends': typeof AppProjectProjectIdTrendsRoute
   '/project/$projectId/': typeof AppProjectProjectIdIndexRoute
   '/project/$projectId/persons/$personId': typeof AppProjectProjectIdPersonsPersonIdRoute
   '/project/$projectId/persons/': typeof AppProjectProjectIdPersonsIndexRoute
@@ -131,6 +139,7 @@ export interface FileRoutesByTo {
   '/settings': typeof AppSettingsIndexRoute
   '/project/$projectId/events': typeof AppProjectProjectIdEventsRoute
   '/project/$projectId/settings': typeof AppProjectProjectIdSettingsRoute
+  '/project/$projectId/trends': typeof AppProjectProjectIdTrendsRoute
   '/project/$projectId': typeof AppProjectProjectIdIndexRoute
   '/project/$projectId/persons/$personId': typeof AppProjectProjectIdPersonsPersonIdRoute
   '/project/$projectId/persons': typeof AppProjectProjectIdPersonsIndexRoute
@@ -149,6 +158,7 @@ export interface FileRoutesById {
   '/_app/settings/': typeof AppSettingsIndexRoute
   '/_app/project/$projectId/events': typeof AppProjectProjectIdEventsRoute
   '/_app/project/$projectId/settings': typeof AppProjectProjectIdSettingsRoute
+  '/_app/project/$projectId/trends': typeof AppProjectProjectIdTrendsRoute
   '/_app/project/$projectId/': typeof AppProjectProjectIdIndexRoute
   '/_app/project/$projectId/persons/$personId': typeof AppProjectProjectIdPersonsPersonIdRoute
   '/_app/project/$projectId/persons/': typeof AppProjectProjectIdPersonsIndexRoute
@@ -167,6 +177,7 @@ export interface FileRouteTypes {
     | '/settings/'
     | '/project/$projectId/events'
     | '/project/$projectId/settings'
+    | '/project/$projectId/trends'
     | '/project/$projectId/'
     | '/project/$projectId/persons/$personId'
     | '/project/$projectId/persons/'
@@ -181,6 +192,7 @@ export interface FileRouteTypes {
     | '/settings'
     | '/project/$projectId/events'
     | '/project/$projectId/settings'
+    | '/project/$projectId/trends'
     | '/project/$projectId'
     | '/project/$projectId/persons/$personId'
     | '/project/$projectId/persons'
@@ -198,6 +210,7 @@ export interface FileRouteTypes {
     | '/_app/settings/'
     | '/_app/project/$projectId/events'
     | '/_app/project/$projectId/settings'
+    | '/_app/project/$projectId/trends'
     | '/_app/project/$projectId/'
     | '/_app/project/$projectId/persons/$personId'
     | '/_app/project/$projectId/persons/'
@@ -302,6 +315,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppProjectProjectIdSettingsRouteImport
       parentRoute: typeof AppProjectProjectIdRoute
     }
+    '/_app/project/$projectId/trends': {
+      id: '/_app/project/$projectId/trends'
+      path: '/trends'
+      fullPath: '/project/$projectId/trends'
+      preLoaderRoute: typeof AppProjectProjectIdTrendsRouteImport
+      parentRoute: typeof AppProjectProjectIdRoute
+    }
     '/_app/project/$projectId/persons/': {
       id: '/_app/project/$projectId/persons/'
       path: '/persons'
@@ -338,6 +358,7 @@ const AppSettingsRouteWithChildren = AppSettingsRoute._addFileChildren(
 interface AppProjectProjectIdRouteChildren {
   AppProjectProjectIdEventsRoute: typeof AppProjectProjectIdEventsRoute
   AppProjectProjectIdSettingsRoute: typeof AppProjectProjectIdSettingsRoute
+  AppProjectProjectIdTrendsRoute: typeof AppProjectProjectIdTrendsRoute
   AppProjectProjectIdIndexRoute: typeof AppProjectProjectIdIndexRoute
   AppProjectProjectIdPersonsPersonIdRoute: typeof AppProjectProjectIdPersonsPersonIdRoute
   AppProjectProjectIdPersonsIndexRoute: typeof AppProjectProjectIdPersonsIndexRoute
@@ -346,6 +367,7 @@ interface AppProjectProjectIdRouteChildren {
 const AppProjectProjectIdRouteChildren: AppProjectProjectIdRouteChildren = {
   AppProjectProjectIdEventsRoute: AppProjectProjectIdEventsRoute,
   AppProjectProjectIdSettingsRoute: AppProjectProjectIdSettingsRoute,
+  AppProjectProjectIdTrendsRoute: AppProjectProjectIdTrendsRoute,
   AppProjectProjectIdIndexRoute: AppProjectProjectIdIndexRoute,
   AppProjectProjectIdPersonsPersonIdRoute:
     AppProjectProjectIdPersonsPersonIdRoute,
