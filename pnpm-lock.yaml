@@ -262,6 +262,9 @@ importers:
       next-themes:
         specifier: 'catalog:'
         version: 0.4.6(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      posthog-js:
+        specifier: 1.456.2
+        version: 1.456.2(@types/react@19.3.3)(react@19.3.1)
       react:
         specifier: 'catalog:'
         version: 19.3.1
@@ -7958,7 +7961,7 @@ snapshots:
 
   '@posthog/browser-common@0.14.2':
     dependencies:
-      '@posthog/core': 1.69.4
+      '@posthog/core': 1.69.6
       '@posthog/types': 1.428.0
       dompurify: 3.5.0
       preact: 10.29.8
@@ -11530,7 +11533,7 @@ snapshots:
   posthog-js@1.456.2(@types/react@19.3.3)(react@19.3.1):
     dependencies:
       '@posthog/browser-common': 0.14.2
-      '@posthog/core': 1.69.4
+      '@posthog/core': 1.69.6
       '@posthog/types': 1.428.0
       core-js: 3.51.0
       dompurify: 3.5.0
