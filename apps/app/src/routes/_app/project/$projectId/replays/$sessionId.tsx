@@ -116,7 +116,7 @@ function Replay() {
                     {clock(at)}
                   </Button>
                   <span
-                    className={`border px-1 text-xs uppercase ${LEVEL_STYLES[log.level] ?? "text-muted-foreground"}`}
+                    className={`rounded-sm border px-1 text-xs uppercase ${LEVEL_STYLES[log.level] ?? "text-muted-foreground"}`}
                   >
                     {log.level}
                   </span>

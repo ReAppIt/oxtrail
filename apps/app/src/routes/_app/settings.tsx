@@ -18,7 +18,7 @@ function SettingsLayout() {
           <Link
             key={tab.to}
             to={tab.to}
-            className="-mb-px border-b-2 border-transparent pb-2 text-muted-foreground"
+            className="-mb-px border-b-2 border-transparent pb-2 whitespace-nowrap text-muted-foreground"
             activeProps={{ className: "border-primary text-foreground", "aria-current": "page" }}
           >
             {tab.label}

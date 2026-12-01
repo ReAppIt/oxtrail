@@ -16,7 +16,7 @@ export const Route = createFileRoute("/_app")({
 function AppLayout() {
   const { user } = Route.useRouteContext();
   return (
-    <div className="grid min-h-svh grid-rows-[auto_1fr]">
+    <div className="grid min-h-svh grid-cols-[minmax(0,1fr)] grid-rows-[auto_1fr]">
       <Header user={user} />
       <main>
         <Outlet />

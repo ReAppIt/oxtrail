@@ -188,7 +188,7 @@ function Logs() {
                     {formatTime(row.timestamp)}
                   </time>
                   <span
-                    className={`border px-1 text-xs uppercase ${LEVEL_STYLES[row.severity_text] ?? "text-muted-foreground"}`}
+                    className={`rounded-sm border px-1 text-xs uppercase ${LEVEL_STYLES[row.severity_text] ?? "text-muted-foreground"}`}
                   >
                     {row.severity_text}
                   </span>

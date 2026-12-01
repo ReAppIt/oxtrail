@@ -103,13 +103,13 @@ export function ReplayPlayer({
   }
 
   return (
-    <div className="grid gap-3">
-      <div ref={stage} className="w-full">
+    <div className="grid min-w-0 gap-3">
+      <div ref={stage} className="w-full min-w-0">
         <div
           ref={screen}
           role="img"
           aria-label="Recording"
-          className="replay-screen overflow-hidden border bg-muted"
+          className="replay-screen overflow-hidden rounded-lg border bg-muted"
         />
       </div>
       <div className="flex flex-wrap items-center gap-3">

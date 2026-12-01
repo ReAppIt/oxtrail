@@ -36,7 +36,7 @@ test("errors: one failure reported by posthog-js and Sentry, grouped into one is
   }).toPass({ timeout: 30_000 });
 
   await issue.getByRole("link").click();
-  await expect(page.getByRole("heading", { name: "Error" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Error", exact: true })).toBeVisible();
   await expect(page.getByRole("list", { name: "Error stack trace" })).toContainText("chargeCard");
   await page.getByRole("button", { name: "Resolve" }).click();
   await expect(page.getByText("Resolved: a new occurrence reopens it")).toBeVisible();

@@ -1,0 +1,82 @@
+name: Devices
+
+# The mobile examples on emulators and simulators, for what only a device does: session replay's screenshots.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - src/replay/**
+      - apps/app/src/lib/replay.ts
+      - apps/app/src/components/replay-player.tsx
+      - examples/android/**
+      - tests/e2e/15-android-replay.spec.ts
+      - .github/workflows/devices.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: devices-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      COMPOSE: docker compose -f compose.yaml -f tests/e2e/compose.ci.yaml
+      MAESTRO_VERSION: 2.12.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Let the emulator use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - run: docker build --tag oxtrail:ci .
+      - run: $COMPOSE up --detach --wait
+      - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+      - run: vp -C tests/e2e exec playwright install --with-deps chromium
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - name: Build the Android example
+        run: ./gradlew --quiet :app:assembleDebug
+        working-directory: examples/android
+      - name: Install Maestro
+        run: |
+          curl --fail --location --silent --show-error --output "$RUNNER_TEMP/maestro.zip" \
+            "https://github.com/mobile-dev-inc/maestro/releases/download/cli-$MAESTRO_VERSION/maestro.zip"
+          unzip -q "$RUNNER_TEMP/maestro.zip" -d "$HOME"
+          echo "$HOME/maestro/bin" >> "$GITHUB_PATH"
+      - name: Record the shop on an emulator and play it in the portal
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        env:
+          OXTRAIL_E2E_URL: http://127.0.0.1:8199
+          OXTRAIL_DEVICE: android
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: vp -C tests/e2e exec playwright test 01-sign-in 15-android-replay
+      - if: failure()
+        run: $COMPOSE logs
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-results
+          path: |
+            tests/e2e/test-results
+            ~/.maestro/tests
+          retention-days: 7
+      - if: always()
+        run: $COMPOSE down --volumes
