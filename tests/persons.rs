@@ -45,6 +45,7 @@ impl Setup {
             properties: Value::Object(properties).to_string(),
             ip: None,
             person,
+            exception: None,
         });
         uuid
     }

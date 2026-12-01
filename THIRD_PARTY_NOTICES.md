@@ -10,8 +10,11 @@ license text, and each copied file starts with a line naming its source.
 [PostHog](https://github.com/PostHog/posthog)'s ingestion
 (`nodejs/src/ingestion/common/persons/`, `nodejs/src/common/persons/`,
 `nodejs/src/common/utils/`): property lists, distinct-ID rules, merge and
-property-update logic, and the person UUID namespace. Nothing comes from
-PostHog's `ee/` directory, which is not under this license.
+property-update logic, and the person UUID namespace. `src/errors/mod.rs`
+adapts cymbal (`rust/cymbal`, "Copyright (c) 2023 PostHog"): frame resolution
+without symbol files, the V2 fingerprint and the properties written back on
+exceptions. Nothing comes from PostHog's `ee/` directory, which is not under
+this license.
 
 ```text
 Copyright (c) 2020-2026 PostHog Inc.

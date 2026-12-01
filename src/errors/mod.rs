@@ -1,0 +1,458 @@
+//! Error tracking: `$exception` events grouped into issues by fingerprint (docs/compat/errors.md).
+//! Adapted from PostHog's cymbal (`rust/cymbal`, MIT, Copyright (c) 2023 PostHog): frame resolution
+//! without symbol files, the V2 fingerprint, and the properties written back on the event.
+
+pub mod api;
+pub mod sentry;
+pub mod store;
+
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha512};
+
+/// What an `$exception` event needs from the writer: its issue, made when new.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExceptionStep {
+    pub fingerprint: String,
+    /// The new issue's name, description and severity, if this fingerprint has none yet.
+    pub name: String,
+    pub description: String,
+    pub severity: Option<String>,
+}
+
+/// Properties only the server writes: what clients send under these names is dropped.
+const SERVER_ONLY: &[&str] = &[
+    "$exception_sources",
+    "$exception_types",
+    "$exception_values",
+    "$exception_functions",
+    "$exception_release",
+    "$exception_fingerprint_version",
+    "$exception_proposed_fingerprint",
+    "$exception_fingerprint_record",
+    "$exception_issue_id",
+];
+
+/// A frame after resolution, as the fingerprint reads it.
+struct Frame {
+    source: Option<String>,
+    module: Option<String>,
+    resolved_name: Option<String>,
+    mangled_name: String,
+    lang: String,
+    in_app: bool,
+}
+
+/// One exception of the list: its type, message and resolved frames (`None` without a stack trace).
+struct Exception {
+    kind: String,
+    value: String,
+    frames: Option<Vec<Frame>>,
+}
+
+/// For an `$exception` event, writes back what PostHog does and returns what its issue needs.
+/// `None` for other events, and for an `$exception` without a usable `$exception_list`.
+pub fn prepare(event: &str, properties: &mut Map<String, Value>) -> Option<ExceptionStep> {
+    if event != "$exception" {
+        return None;
+    }
+    for key in SERVER_ONLY {
+        properties.remove(*key);
+    }
+    let items = properties.get("$exception_list")?.as_array()?;
+    if items.is_empty() {
+        return None;
+    }
+    let exceptions: Vec<Exception> = items.iter().map(exception).collect::<Option<_>>()?;
+    let first_handled = items[0]
+        .pointer("/mechanism/handled")
+        .and_then(Value::as_bool);
+    let handled = first_handled.unwrap_or(false);
+
+    let (fingerprint, version) = match properties.get("$exception_fingerprint") {
+        Some(Value::Null) | None => (fingerprint_v2(&exceptions), Some("v2")),
+        Some(value) => (manual(value), None),
+    };
+    let unique = |values: Vec<String>| {
+        let mut seen = Vec::new();
+        for value in values {
+            if !seen.contains(&value) {
+                seen.push(value);
+            }
+        }
+        json!(seen)
+    };
+    let in_app = || {
+        exceptions
+            .iter()
+            .flat_map(|exception| exception.frames.iter().flatten())
+            .filter(|frame| frame.in_app)
+    };
+    properties.insert(
+        "$exception_types".into(),
+        unique(
+            exceptions
+                .iter()
+                .map(|exception| exception.kind.clone())
+                .collect(),
+        ),
+    );
+    properties.insert(
+        "$exception_values".into(),
+        unique(
+            exceptions
+                .iter()
+                .map(|exception| exception.value.clone())
+                .collect(),
+        ),
+    );
+    properties.insert(
+        "$exception_sources".into(),
+        unique(in_app().filter_map(|frame| frame.source.clone()).collect()),
+    );
+    properties.insert(
+        "$exception_functions".into(),
+        unique(
+            in_app()
+                .filter_map(|frame| frame.resolved_name.clone())
+                .collect(),
+        ),
+    );
+    properties.insert("$exception_handled".into(), json!(handled));
+    properties.insert("$exception_fingerprint".into(), json!(fingerprint));
+    if let Some(version) = version {
+        properties.insert("$exception_fingerprint_version".into(), json!(version));
+    }
+
+    let proposed = |key: &str| {
+        properties
+            .get(key)
+            .and_then(Value::as_str)
+            .map(|text| cut_chars(text, 255))
+    };
+    let severity = proposed("$issue_severity")
+        .map(|severity| severity.to_lowercase())
+        .filter(|severity| matches!(severity.as_str(), "low" | "medium" | "high" | "critical"))
+        .or_else(|| {
+            severity(
+                properties.get("$exception_level").and_then(Value::as_str),
+                first_handled,
+            )
+        });
+    Some(ExceptionStep {
+        fingerprint,
+        name: proposed("$issue_name").unwrap_or_else(|| cut_chars(&exceptions[0].kind, 255)),
+        description: proposed("$issue_description")
+            .unwrap_or_else(|| cut_chars(&exceptions[0].value, 255)),
+        severity,
+    })
+}
+
+/// cymbal's guess from the level and whether the first exception was handled.
+fn severity(level: Option<&str>, handled: Option<bool>) -> Option<String> {
+    let severity = match level?.to_lowercase().as_str() {
+        "fatal" | "critical" => "critical",
+        "warning" | "warn" => "medium",
+        "info" | "log" | "debug" | "trace" => "low",
+        "error" => match handled? {
+            true => "medium",
+            false => "high",
+        },
+        _ => return None,
+    };
+    Some(severity.to_owned())
+}
+
+/// A client's own `$exception_fingerprint`: kept as is up to 64 bytes, hashed beyond.
+fn manual(value: &Value) -> String {
+    let text = match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    if text.len() > 64 {
+        hex(&Sha512::digest(text.as_bytes()))
+    } else {
+        text.replace('\0', "\u{fffd}")
+    }
+}
+
+/// One `$exception_list` item, or `None` when it has no `type` (cymbal refuses the event then).
+fn exception(item: &Value) -> Option<Exception> {
+    let kind = item.get("type")?.as_str()?;
+    let value = item
+        .get("value")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let frames = item
+        .get("stacktrace")
+        .filter(|stack| !stack.is_null())
+        .map(|stack| {
+            stack
+                .get("frames")
+                .and_then(Value::as_array)
+                .map(|frames| frames.iter().map(frame).collect())
+                .unwrap_or_default()
+        });
+    Some(Exception {
+        kind: cut_bytes(kind, 255),
+        value: cut_bytes(value, 10_000),
+        frames,
+    })
+}
+
+/// Resolves a raw frame as cymbal does without source maps or symbol files.
+fn frame(raw: &Value) -> Frame {
+    let text = |key: &str| raw.get(key).and_then(Value::as_str).map(str::to_owned);
+    let function = text("function").unwrap_or_else(|| "?".to_owned());
+    let platform = text("platform").unwrap_or_else(|| "custom".to_owned());
+    let in_app = raw.get("in_app").and_then(Value::as_bool).unwrap_or(true);
+    let resolved = |source: Option<String>, lang: &str, module: Option<String>| Frame {
+        source,
+        module,
+        resolved_name: Some(function.clone()),
+        mangled_name: function.clone(),
+        lang: lang.to_owned(),
+        in_app,
+    };
+    match platform.as_str() {
+        "web:javascript" | "javascript" | "hermes" => {
+            let filename = text("filename");
+            let url_path = filename.as_deref().and_then(url_path);
+            let in_app = in_app && filename.as_deref() != Some("<anonymous>");
+            let column = raw.get("colno").and_then(Value::as_i64);
+            // Without a source map a frame reads as minified when its column is past 300.
+            let minified = url_path.is_some() && column.is_some_and(|column| column > 300);
+            Frame {
+                source: url_path,
+                module: None,
+                resolved_name: (!minified).then(|| function.clone()),
+                mangled_name: function.clone(),
+                lang: "javascript".to_owned(),
+                in_app,
+            }
+        }
+        "node:javascript" => {
+            let filename = text("filename");
+            let in_app = in_app
+                && !filename
+                    .as_deref()
+                    .is_some_and(|file| file.contains("node_modules"));
+            Frame {
+                in_app,
+                ..resolved(filename, "javascript", text("module"))
+            }
+        }
+        "java" => Frame {
+            source: None,
+            module: text("module"),
+            resolved_name: None,
+            mangled_name: function.clone(),
+            lang: "java".to_owned(),
+            in_app,
+        },
+        "dart" => resolved(text("abs_path"), "dart", None),
+        "custom" => {
+            let lang = text("lang").unwrap_or_else(|| "custom".to_owned());
+            let mut frame = resolved(text("filename"), &lang, text("module"));
+            if raw.get("resolved").and_then(Value::as_bool) == Some(false) {
+                frame.resolved_name = None;
+            }
+            frame
+        }
+        "apple" | "native" | "rust" => resolved(text("filename"), &platform, text("module")),
+        other => resolved(text("filename").or_else(|| text("abs_path")), other, None),
+    }
+}
+
+/// The path of an `http(s)` URL, which is what cymbal keeps as a JavaScript frame's source.
+fn url_path(filename: &str) -> Option<String> {
+    let rest = filename
+        .strip_prefix("https://")
+        .or_else(|| filename.strip_prefix("http://"))?;
+    let path = rest.find('/').map_or("/", |at| &rest[at..]);
+    let end = path.find(['?', '#']).unwrap_or(path.len());
+    Some(path[..end].to_owned())
+}
+
+static HASHED_CHUNK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[A-Za-z0-9]{8,}").expect("valid regex"));
+static QUOTED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"'[^']*'|"[^"]*""#).expect("valid regex"));
+static HEX_ID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"0x[0-9a-fA-F]+|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{16,}",
+    )
+    .expect("valid regex")
+});
+static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+(\.\d+)?").expect("valid regex"));
+
+/// PostHog's V2 fingerprint: SHA-512 over every exception's type (its message when it has no stack)
+/// and every frame's file name, module and function.
+fn fingerprint_v2(exceptions: &[Exception]) -> String {
+    let mut hasher = Sha512::new();
+    for exception in exceptions {
+        hasher.update(exception.kind.as_bytes());
+        let Some(frames) = &exception.frames else {
+            hasher.update(normalize_message(&exception.value).as_bytes());
+            continue;
+        };
+        for frame in frames {
+            if let Some(source) = &frame.source {
+                hasher.update(normalize_source(source).as_bytes());
+            }
+            if let Some(module) = &frame.module {
+                hasher.update(module.split('?').next().unwrap_or_default().as_bytes());
+            }
+            match &frame.resolved_name {
+                Some(name) => hasher.update(name.as_bytes()),
+                None => {
+                    hasher.update(frame.mangled_name.as_bytes());
+                    hasher.update(frame.lang.as_bytes());
+                }
+            }
+        }
+    }
+    hex(&hasher.finalize())
+}
+
+/// No query string, the file name only, and build hashes (8+ letters and digits with a digit, or all
+/// capitals) as `*`.
+fn normalize_source(source: &str) -> String {
+    let source = source.split('?').next().unwrap_or_default();
+    let name = source.rsplit(['/', '\\']).next().unwrap_or(source);
+    HASHED_CHUNK
+        .replace_all(name, |found: &regex::Captures| {
+            let token = &found[0];
+            let hash = token.chars().any(|c| c.is_ascii_digit())
+                || token.chars().all(|c| c.is_ascii_uppercase());
+            if hash {
+                "*".to_owned()
+            } else {
+                token.to_owned()
+            }
+        })
+        .into_owned()
+}
+
+/// Quoted text as `'*'`, ids and hex as `*`, numbers as `#`, at most 200 characters.
+fn normalize_message(message: &str) -> String {
+    let message = QUOTED.replace_all(message, "'*'");
+    let message = HEX_ID.replace_all(&message, "*");
+    let message = NUMBER.replace_all(&message, "#");
+    message.chars().take(200).collect()
+}
+
+fn cut_bytes(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &text[..end])
+}
+
+fn cut_chars(text: &str, limit: usize) -> String {
+    text.chars().take(limit).collect()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn properties(value: Value) -> Map<String, Value> {
+        value.as_object().unwrap().clone()
+    }
+
+    /// The worked example: an unminified browser TypeError, as posthog-js sends it.
+    fn type_error() -> Map<String, Value> {
+        properties(json!({
+            "$lib": "web",
+            "$exception_level": "error",
+            "$exception_list": [{
+                "type": "TypeError",
+                "value": "Cannot read properties of undefined (reading 'id')",
+                "mechanism": { "type": "generic", "handled": true, "synthetic": false },
+                "stacktrace": { "type": "raw", "frames": [
+                    { "platform": "web:javascript", "filename": "https://shop.example.com/static/checkout.js",
+                      "function": "HTMLButtonElement.onCheckout", "in_app": true, "lineno": 10, "colno": 5 },
+                    { "platform": "web:javascript", "filename": "https://shop.example.com/static/cart.js",
+                      "function": "getCartItem", "in_app": true, "lineno": 42, "colno": 17 }
+                ] }
+            }]
+        }))
+    }
+
+    #[test]
+    fn fingerprints_like_posthog() {
+        let mut props = type_error();
+        let step = prepare("$exception", &mut props).unwrap();
+        assert_eq!(
+            step.fingerprint,
+            "d2fddc6a58e4c5ea1d6f33148bbdc8bff2230aead7907ecbff4fc19ad07361af7e0154f5404166a70c3608710fd4c4d37aea249a74e2892d984b70d6c817c471"
+        );
+        assert_eq!(step.name, "TypeError");
+        assert_eq!(step.severity.as_deref(), Some("medium"));
+        assert_eq!(
+            props["$exception_sources"],
+            json!(["/static/checkout.js", "/static/cart.js"])
+        );
+        assert_eq!(
+            props["$exception_functions"],
+            json!(["HTMLButtonElement.onCheckout", "getCartItem"])
+        );
+        assert_eq!(props["$exception_fingerprint_version"], "v2");
+        assert_eq!(props["$exception_handled"], true);
+    }
+
+    #[test]
+    fn without_a_stack_the_message_counts_masked() {
+        let mut first = properties(
+            json!({ "$exception_list": [{ "type": "Error", "value": "timeout after 30s (attempt 2)" }] }),
+        );
+        let mut second = properties(
+            json!({ "$exception_list": [{ "type": "Error", "value": "timeout after 45.5s (attempt 7)" }] }),
+        );
+        let mut other =
+            properties(json!({ "$exception_list": [{ "type": "Error", "value": "disk full" }] }));
+        let fingerprint =
+            |props: &mut Map<String, Value>| prepare("$exception", props).unwrap().fingerprint;
+        assert_eq!(fingerprint(&mut first), fingerprint(&mut second));
+        assert_ne!(fingerprint(&mut first), fingerprint(&mut other));
+    }
+
+    #[test]
+    fn build_hashes_in_file_names_do_not_split_issues() {
+        assert_eq!(
+            normalize_source("/static/chunk-SURMLCAQ.js"),
+            normalize_source("/static/chunk-DJSITZHL.js")
+        );
+        assert_eq!(normalize_source("http://x.com/app.js?v=abc123"), "app.js");
+        assert_eq!(normalize_source("checkout.js"), "checkout.js");
+    }
+
+    #[test]
+    fn a_client_fingerprint_wins() {
+        let mut props = type_error();
+        props.insert("$exception_fingerprint".into(), json!("checkout-bug"));
+        let step = prepare("$exception", &mut props).unwrap();
+        assert_eq!(step.fingerprint, "checkout-bug");
+        assert!(!props.contains_key("$exception_fingerprint_version"));
+        assert!(prepare("$pageview", &mut type_error()).is_none());
+        assert!(
+            prepare(
+                "$exception",
+                &mut properties(json!({ "$exception_list": [] }))
+            )
+            .is_none()
+        );
+    }
+}

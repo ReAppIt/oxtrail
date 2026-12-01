@@ -248,6 +248,7 @@ struct LegacyEvent {
     /// The `properties` object as JSON text.
     properties: String,
     person: PersonStep,
+    exception: Option<crate::errors::ExceptionStep>,
     ignore_sent_at: bool,
     timestamp: Option<String>,
     offset_ms: Option<i64>,
@@ -286,6 +287,7 @@ impl LegacyEvent {
             properties: self.properties,
             ip,
             person: self.person,
+            exception: self.exception,
         }
     }
 }
@@ -344,6 +346,7 @@ fn parse_event(mut raw: Map<String, Value>) -> Result<LegacyEvent, Rejection> {
     }
     let ignore_sent_at = properties.get("$ignore_sent_at") == Some(&Value::Bool(true));
     let person = persons::prepare(&name, &mut properties);
+    let exception = crate::errors::prepare(&name, &mut properties);
     let properties = Value::Object(properties).to_string();
     if properties.len() > MAX_EVENT_BYTES {
         return Err(Rejection::TooLarge("one event is larger than 1 MiB".into()));
@@ -356,6 +359,7 @@ fn parse_event(mut raw: Map<String, Value>) -> Result<LegacyEvent, Rejection> {
         uuid,
         properties,
         person,
+        exception,
         ignore_sent_at,
         timestamp: string_field(&raw, &["timestamp"]),
         offset_ms: raw.get("offset").and_then(Value::as_i64),

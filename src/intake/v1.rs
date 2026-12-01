@@ -421,6 +421,7 @@ fn to_new_event(
         properties.insert("$process_person_profile".into(), Value::Bool(false));
     }
     let person = persons::prepare(&event.event, &mut properties);
+    let exception = crate::errors::prepare(&event.event, &mut properties);
     let mut properties = Value::Object(properties).to_string();
     if properties.len() > MAX_EVENT_BYTES {
         tracing::warn!(uuid = %event.uuid, "event properties over 1 MiB were replaced by {{}}");
@@ -437,6 +438,7 @@ fn to_new_event(
         properties,
         ip,
         person,
+        exception,
     }
 }
 

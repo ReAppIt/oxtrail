@@ -76,6 +76,7 @@ impl Setup {
             .map(|(event, distinct_id, properties, at)| {
                 let mut properties = properties.as_object().unwrap().clone();
                 let person = persons::prepare(event, &mut properties);
+                let exception = oxtrail::errors::prepare(event, &mut properties);
                 let at = at.parse::<jiff::Timestamp>().unwrap().as_millisecond();
                 NewEvent {
                     uuid: uuid::Uuid::now_v7(),
@@ -87,6 +88,7 @@ impl Setup {
                     properties: Value::Object(properties).to_string(),
                     ip: None,
                     person,
+                    exception,
                 }
             })
             .collect();

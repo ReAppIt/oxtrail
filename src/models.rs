@@ -15,6 +15,9 @@ pub struct Project {
 
     /// Unix time in milliseconds.
     pub created_at_ms: i64,
+
+    /// The project's number in Sentry DSNs (`…/<number>`): Sentry's SDKs keep only digits there.
+    pub sentry_number: Option<i64>,
 }
 
 /// One event as an SDK sent it.
@@ -261,4 +264,43 @@ pub struct DashboardTile {
     pub color: Option<String>,
 
     pub deleted: bool,
+}
+
+/// An error-tracking issue: the errors that share its fingerprints.
+#[derive(Debug, toasty::Model)]
+#[index(project_id)]
+pub struct ErrorIssue {
+    #[key]
+    #[auto]
+    pub id: uuid::Uuid,
+
+    pub project_id: uuid::Uuid,
+
+    pub name: Option<String>,
+
+    pub description: Option<String>,
+
+    /// `active`, `resolved` or `suppressed`.
+    pub status: String,
+
+    /// `low`, `medium`, `high` or `critical`.
+    pub severity: Option<String>,
+
+    /// Unix time in milliseconds.
+    pub created_at_ms: i64,
+}
+
+/// Which issue a fingerprint belongs to; events find their issue through it.
+#[derive(Debug, toasty::Model)]
+#[key(project_id, fingerprint)]
+#[index(issue_id)]
+pub struct ErrorFingerprint {
+    pub project_id: uuid::Uuid,
+
+    pub fingerprint: String,
+
+    pub issue_id: uuid::Uuid,
+
+    /// When the first event with it happened; Unix time in milliseconds.
+    pub first_seen_ms: i64,
 }

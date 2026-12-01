@@ -88,6 +88,7 @@ cookie is marked `Secure`.
 | --- | --- |
 | `/e/`, `/i/v0/e/`, `/batch/`, `/capture/`, `/track/`, `/engage/` | Events from posthog-js and older SDKs |
 | `/i/v1/analytics/events` | Events from posthog-node 6, posthog-android 4 and posthog-ios 4 |
+| `/api/<number>/envelope/`, `/api/<number>/store/` | Errors from Sentry's SDKs, by DSN (other Sentry data is accepted and dropped) |
 | `/flags/`, `/decide/` | Feature flags: always none for now |
 | `/array/<token>/config`, `/config.js` | Remote config: no flags, surveys or session recording |
 | `/static/…` | posthog-js's lazy-loaded scripts: redirected to the same files on npm (jsDelivr), not hosted |
@@ -97,8 +98,10 @@ cookie is marked `Secure`.
 [`docs/compat/intake.md`](docs/compat/intake.md) is the exact contract, taken
 from PostHog's own capture and flags services. Persons (`$identify`, aliases,
 `$set`, merges) follow PostHog's ingestion rules, written down in
-[`docs/compat/persons.md`](docs/compat/persons.md). Not yet: a query API,
-session replay, error grouping and logs.
+[`docs/compat/persons.md`](docs/compat/persons.md). `$exception` events and
+Sentry errors are grouped into issues as PostHog groups them
+([`docs/compat/errors.md`](docs/compat/errors.md)). Not yet: session replay and
+logs.
 
 ## Dashboard API
 
@@ -119,6 +122,7 @@ need a session.
 | `GET /api/projects/:id/persons/`, `.../persons/:id/` | Persons, newest first, with `search` |
 | `GET /api/projects/:id/event_definitions/`, `.../property_definitions/` | Event and property names seen |
 | `.../insights/`, `.../dashboards/` and their items | Saved insights and dashboards ([docs/compat/insights.md](docs/compat/insights.md)) |
+| `.../error_tracking/query/issues/`, `.../issue/`, `.../issue_events/`, `.../error_tracking/issues/:id/` | Error issues ([docs/compat/errors.md](docs/compat/errors.md)) |
 | `POST /api/projects/:id/query/` | PostHog's typed queries: trends, funnels, retention and web analytics ([docs/compat/query.md](docs/compat/query.md)) |
 
 ## Examples

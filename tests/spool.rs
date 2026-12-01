@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 fn event(name: &str, distinct_id: &str, properties: Value) -> NewEvent {
     let mut properties = properties.as_object().unwrap().clone();
     let person = persons::prepare(name, &mut properties);
+    let exception = oxtrail::errors::prepare(name, &mut properties);
     NewEvent {
         uuid: uuid::Uuid::now_v7(),
         project_id: uuid::Uuid::nil(),
@@ -21,6 +22,7 @@ fn event(name: &str, distinct_id: &str, properties: Value) -> NewEvent {
         properties: Value::Object(properties).to_string(),
         ip: None,
         person,
+        exception,
     }
 }
 

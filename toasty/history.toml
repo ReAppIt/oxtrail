@@ -24,3 +24,8 @@ snapshot_name = "0003_snapshot.toml"
 id = 2476242864547431520
 name = "0004_insights_and_dashboards.sql"
 snapshot_name = "0004_snapshot.toml"
+
+[[migrations]]
+id = 8507165225714618813
+name = "0005_error_tracking.sql"
+snapshot_name = "0005_snapshot.toml"

@@ -101,6 +101,7 @@ impl Setup {
             .map(|(event, distinct_id, properties, day, minute)| {
                 let mut properties = properties.as_object().unwrap().clone();
                 let person = persons::prepare(event, &mut properties);
+                let exception = oxtrail::errors::prepare(event, &mut properties);
                 let at = T0 + day * DAY + minute * 60_000;
                 NewEvent {
                     uuid: uuid::Uuid::now_v7(),
@@ -112,6 +113,7 @@ impl Setup {
                     properties: Value::Object(properties).to_string(),
                     ip: None,
                     person,
+                    exception,
                 }
             })
             .collect();

@@ -54,6 +54,7 @@ pub(crate) fn project_json(project: &Project) -> Value {
         "organization": organization::ID,
         "name": project.name,
         "api_token": project.api_token,
+        "sentry_number": project.sentry_number,
         "timezone": "UTC",
         "week_start_day": 0,
         "test_account_filters": [],
