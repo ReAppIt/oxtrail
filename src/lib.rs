@@ -8,6 +8,7 @@ pub mod db;
 pub mod errors;
 pub mod http;
 pub mod intake;
+pub mod logs;
 pub mod models;
 pub mod organization;
 pub mod persons;

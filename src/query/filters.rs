@@ -27,6 +27,29 @@ impl Sql {
                 self.person = true;
                 "p.properties"
             }
+            // Logs (`log_records l`): attributes, resource attributes, and the row's own fields.
+            "log_attribute" => "l.attributes",
+            "log_resource_attribute" => "l.resource_attributes",
+            "log" => {
+                let column = match key {
+                    "message" => "l.body",
+                    "severity_level" => "l.severity_text",
+                    "service_name" => "l.service_name",
+                    "trace_id" => "l.trace_id",
+                    "span_id" => "l.span_id",
+                    "event_name" => "l.event_name",
+                    other => {
+                        return Err(QueryError::new(format!(
+                            "Logs can't be filtered by {other:?}."
+                        )));
+                    }
+                };
+                return Ok(Property {
+                    json: column,
+                    path: String::new(),
+                    column: true,
+                });
+            }
             other => {
                 return Err(QueryError::new(format!(
                     "{other} properties aren't supported yet: use event or person properties."
@@ -39,7 +62,11 @@ impl Sql {
             )));
         }
         let path = self.binds.text(&format!("$.\"{key}\""));
-        Ok(Property { json, path })
+        Ok(Property {
+            json,
+            path,
+            column: false,
+        })
     }
 
     /// `properties`: a list (all must match), or `{"type": "AND"|"OR", "values": [...]}` groups.
@@ -202,15 +229,26 @@ fn scalar_text(value: &Value) -> Option<String> {
 pub struct Property {
     json: &'static str,
     path: String,
+    /// A plain text column (`json`), not a JSON path into one.
+    column: bool,
 }
 
 impl Property {
     pub fn json_type(&self) -> String {
+        if self.column {
+            return format!(
+                "(CASE WHEN NULLIF({}, '') IS NULL THEN NULL ELSE 'text' END)",
+                self.json
+            );
+        }
         format!("json_type({}, {})", self.json, self.path)
     }
 
     /// The value as text, booleans as `true`/`false`; NULL when missing or JSON null.
     pub fn text(&self) -> String {
+        if self.column {
+            return format!("NULLIF({}, '')", self.json);
+        }
         let (json, path) = (self.json, &self.path);
         format!(
             "(CASE json_type({json}, {path}) WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' \
@@ -220,6 +258,12 @@ impl Property {
 
     /// The value as a number: JSON numbers, and text that holds only a number; NULL otherwise.
     pub fn number(&self) -> String {
+        if self.column {
+            let text = format!("trim({})", self.json);
+            return format!(
+                "(CASE WHEN {text} <> '' AND {text} NOT GLOB '*[^0-9.eE+-]*' THEN CAST({text} AS REAL) END)"
+            );
+        }
         let (json, path) = (self.json, &self.path);
         format!(
             "(CASE json_type({json}, {path}) \

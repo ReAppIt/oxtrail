@@ -304,3 +304,48 @@ pub struct ErrorFingerprint {
     /// When the first event with it happened; Unix time in milliseconds.
     pub first_seen_ms: i64,
 }
+
+/// One log line from OTLP, as PostHog's logs table keeps it.
+#[derive(Debug, toasty::Model)]
+#[index(project_id, timestamp_us)]
+pub struct LogRecord {
+    #[key]
+    pub uuid: uuid::Uuid,
+
+    pub project_id: uuid::Uuid,
+
+    /// When it happened; Unix time in microseconds.
+    pub timestamp_us: i64,
+
+    /// When Oxtrail received it; Unix time in microseconds.
+    pub observed_us: i64,
+
+    pub body: String,
+
+    /// `trace`, `debug`, `info`, `warn`, `error` or `fatal`.
+    pub severity_text: String,
+
+    pub severity_number: i64,
+
+    /// The resource's `service.name`, `""` without one.
+    pub service_name: String,
+
+    /// The record's attributes as a JSON object of strings.
+    pub attributes: String,
+
+    /// The resource's attributes as a JSON object of strings.
+    pub resource_attributes: String,
+
+    /// Tells resources apart: a hash of their attributes, in decimal.
+    pub resource_fingerprint: String,
+
+    /// `<scope name>@<scope version>`, `""` without a scope.
+    pub instrumentation_scope: String,
+
+    pub event_name: String,
+
+    /// Lowercase hex, `""` when unset.
+    pub trace_id: String,
+
+    pub span_id: String,
+}
