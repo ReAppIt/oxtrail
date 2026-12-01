@@ -45,11 +45,28 @@ async fn options() -> Json<Value> {
 }
 
 fn error(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({ "error": message }))).into_response()
+    Refusal(status, message.to_owned()).into_response()
+}
+
+fn refusal(status: StatusCode, message: &str) -> Refusal {
+    Refusal(status, message.to_owned())
+}
+
+/// A refused request: its status, and the message of its `{"error": …}` body (none when empty).
+#[derive(Debug)]
+pub(crate) struct Refusal(pub StatusCode, pub String);
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        if self.1.is_empty() {
+            return self.0.into_response();
+        }
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
 }
 
 /// The project token: the `Authorization` header when there is one (with or without `Bearer `), else `?token=`.
-fn token(headers: &HeaderMap, query: &Map<String, Value>) -> Result<String, Response> {
+fn token(headers: &HeaderMap, query: &Map<String, Value>) -> Result<String, Refusal> {
     let token = match headers.get(header::AUTHORIZATION) {
         Some(value) => {
             let value = value.to_str().unwrap_or_default();
@@ -62,7 +79,7 @@ fn token(headers: &HeaderMap, query: &Map<String, Value>) -> Result<String, Resp
         }
         None => match query.get("token").and_then(Value::as_str) {
             Some(token) => token.trim().to_owned(),
-            None => return Err(error(StatusCode::UNAUTHORIZED, "No token provided")),
+            None => return Err(refusal(StatusCode::UNAUTHORIZED, "No token provided")),
         },
     };
     let reason = if token.is_empty() {
@@ -79,7 +96,7 @@ fn token(headers: &HeaderMap, query: &Map<String, Value>) -> Result<String, Resp
         None
     };
     match reason {
-        Some(reason) => Err(error(
+        Some(reason) => Err(refusal(
             StatusCode::UNAUTHORIZED,
             &format!(
                 "Invalid project API key ({reason}). Use your project API key, which you can find in your project settings."
@@ -94,7 +111,7 @@ fn decompress(
     headers: &HeaderMap,
     query: &Map<String, Value>,
     body: &[u8],
-) -> Result<Vec<u8>, Response> {
+) -> Result<Vec<u8>, Refusal> {
     let mut encoding = headers
         .get(header::CONTENT_ENCODING)
         .and_then(|value| value.to_str().ok())
@@ -121,11 +138,16 @@ fn decompress(
             .take(limit)
             .read_to_end(&mut out),
         "" | "identity" => return Ok(body.to_vec()),
-        _ => return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response()),
+        _ => return Err(Refusal(StatusCode::UNSUPPORTED_MEDIA_TYPE, String::new())),
     };
-    read.map_err(|error| error_response_for(&error))?;
+    read.map_err(|problem| {
+        refusal(
+            StatusCode::BAD_REQUEST,
+            &format!("Failed to decompress the body: {problem}"),
+        )
+    })?;
     if out.len() > MAX_BODY_BYTES {
-        return Err(error(
+        return Err(refusal(
             StatusCode::PAYLOAD_TOO_LARGE,
             "The request is larger than 2 MiB once decompressed.",
         ));
@@ -133,15 +155,8 @@ fn decompress(
     Ok(out)
 }
 
-fn error_response_for(problem: &std::io::Error) -> Response {
-    error(
-        StatusCode::BAD_REQUEST,
-        &format!("Failed to decompress the body: {problem}"),
-    )
-}
-
 /// OTLP protobuf, else OTLP/JSON, else JSON lines of requests.
-fn decode(body: &[u8]) -> Result<ExportLogsServiceRequest, Response> {
+fn decode(body: &[u8]) -> Result<ExportLogsServiceRequest, Refusal> {
     let protobuf = match ExportLogsServiceRequest::decode(body) {
         Ok(request) if !request.resource_logs.is_empty() || body.is_empty() => return Ok(request),
         Ok(_) => "no resource logs".to_owned(),
@@ -172,8 +187,8 @@ fn decode(body: &[u8]) -> Result<ExportLogsServiceRequest, Response> {
     Err(decode_error(&json_error, &protobuf))
 }
 
-fn decode_error(json: &str, protobuf: &str) -> Response {
-    error(
+fn decode_error(json: &str, protobuf: &str) -> Refusal {
+    refusal(
         StatusCode::BAD_REQUEST,
         &format!("Failed to decode JSON: {json} or Protobuf: {protobuf}"),
     )
@@ -381,7 +396,7 @@ async fn export(
 ) -> Response {
     let token = match token(&headers, &query) {
         Ok(token) => token,
-        Err(response) => return response,
+        Err(refusal) => return refusal.into_response(),
     };
     if body.len() > MAX_BODY_BYTES {
         return error(
@@ -391,11 +406,11 @@ async fn export(
     }
     let body = match decompress(&headers, &query, &body) {
         Ok(body) => body,
-        Err(response) => return response,
+        Err(refusal) => return refusal.into_response(),
     };
     let request = match decode(&body) {
         Ok(request) => request,
-        Err(response) => return response,
+        Err(refusal) => return refusal.into_response(),
     };
     // An unknown token answers as a known one does, as PostHog does: its logs are dropped.
     let project = match state.tokens.project_id(&token).await {

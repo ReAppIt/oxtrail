@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use toasty::stmt::Type;
 
+use super::Refusal;
 use crate::api::rows::Row;
 use crate::api::{find_project, unavailable};
 use crate::auth::CurrentUser;
@@ -87,10 +88,16 @@ struct Body {
     query: Option<Value>,
 }
 
-fn filters(body: Body) -> Result<Filters, Response> {
-    let query = body.query.ok_or_else(|| bad_request("No query provided"))?;
-    serde_json::from_value(query)
-        .map_err(|problem| bad_request(format!("The query isn't valid: {problem}")))
+fn filters(body: Body) -> Result<Filters, Refusal> {
+    let query = body
+        .query
+        .ok_or_else(|| Refusal(StatusCode::BAD_REQUEST, "No query provided".to_owned()))?;
+    serde_json::from_value(query).map_err(|problem| {
+        Refusal(
+            StatusCode::BAD_REQUEST,
+            format!("The query isn't valid: {problem}"),
+        )
+    })
 }
 
 /// `[from, to]` in microseconds: exact, with `date_from` defaulting to `default_from`.
@@ -114,7 +121,7 @@ fn conditions(
     filters: &Filters,
     (from, to): (i64, i64),
     half_open: bool,
-) -> Result<String, Response> {
+) -> Result<String, Refusal> {
     let mut parts = vec![
         "l.project_id = ?1".to_owned(),
         format!("l.timestamp_us >= {}", sql.binds.int(from)),
@@ -159,7 +166,7 @@ fn conditions(
     if let Some(group) = &filters.filter_group
         && let Some(condition) = sql
             .condition(group)
-            .map_err(|problem| bad_request(problem.0))?
+            .map_err(|problem| Refusal(StatusCode::BAD_REQUEST, problem.0))?
     {
         parts.push(format!("({condition})"));
     }
@@ -241,7 +248,7 @@ async fn query(
     let echo = body.query.clone();
     let filters = match filters(body) {
         Ok(filters) => filters,
-        Err(response) => return response,
+        Err(refusal) => return refusal.into_response(),
     };
     let Some(range) = filters.date_range.as_ref() else {
         return bad_request("dateRange is required");
@@ -255,7 +262,7 @@ async fn query(
     let mut sql = Sql::new(project.id);
     let mut condition = match conditions(&mut sql, &filters, bounds(Some(range), "-1h"), false) {
         Ok(condition) => condition,
-        Err(response) => return response,
+        Err(refusal) => return refusal.into_response(),
     };
     if let Some(cursor) = &filters.after {
         let Some((at, uuid)) = decode_cursor(cursor) else {
@@ -351,7 +358,7 @@ async fn count(
     };
     let filters = match filters(body) {
         Ok(filters) => filters,
-        Err(response) => return response,
+        Err(refusal) => return refusal.into_response(),
     };
     let mut sql = Sql::new(project.id);
     let condition = match conditions(
@@ -361,7 +368,7 @@ async fn count(
         true,
     ) {
         Ok(condition) => condition,
-        Err(response) => return response,
+        Err(refusal) => return refusal.into_response(),
     };
     let statement =
         format!("SELECT CAST(count(*) AS INTEGER) FROM log_records l WHERE {condition}");
@@ -405,14 +412,14 @@ async fn count_ranges(
     };
     let filters = match filters(body) {
         Ok(filters) => filters,
-        Err(response) => return response,
+        Err(refusal) => return refusal.into_response(),
     };
     let span = bounds(filters.date_range.as_ref(), "-1h");
     let (seconds, name) = width(span, filters.target_buckets.unwrap_or(10).clamp(1, 100));
     let mut sql = Sql::new(project.id);
     let condition = match conditions(&mut sql, &filters, span, true) {
         Ok(condition) => condition,
-        Err(response) => return response,
+        Err(refusal) => return refusal.into_response(),
     };
     let width_us = seconds * 1_000_000;
     let statement = format!(
@@ -457,7 +464,7 @@ async fn sparkline(
     };
     let filters = match filters(body) {
         Ok(filters) => filters,
-        Err(response) => return response,
+        Err(refusal) => return refusal.into_response(),
     };
     let (column, key) = match filters.sparkline_breakdown_by.as_deref() {
         Some("service") => ("l.service_name", "service"),
@@ -469,7 +476,7 @@ async fn sparkline(
     let mut sql = Sql::new(project.id);
     let condition = match conditions(&mut sql, &filters, span, true) {
         Ok(condition) => condition,
-        Err(response) => return response,
+        Err(refusal) => return refusal.into_response(),
     };
     let statement = format!(
         "SELECT CAST(l.timestamp_us / {width_us} AS INTEGER), {column}, CAST(count(*) AS INTEGER) \
@@ -595,7 +602,7 @@ async fn attributes(
         true,
     ) {
         Ok(condition) => condition,
-        Err(response) => return response,
+        Err(refusal) => return refusal.into_response(),
     };
     if let Some(search) = params.search.as_deref().filter(|search| !search.is_empty()) {
         condition += &format!(
@@ -655,7 +662,7 @@ async fn values(
         true,
     ) {
         Ok(condition) => condition,
-        Err(response) => return response,
+        Err(refusal) => return refusal.into_response(),
     };
     condition += &format!(" AND {text} IS NOT NULL");
     if let Some(value) = params.value.as_deref().filter(|value| !value.is_empty()) {
