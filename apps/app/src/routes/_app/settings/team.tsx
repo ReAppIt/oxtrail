@@ -4,7 +4,7 @@ import { useState } from "react";
 
 import { Field, text, useAuthSubmit } from "@/components/auth-form";
 import { CopyButton } from "@/components/copy-button";
-import { api } from "@/lib/api";
+import { type User, api } from "@/lib/api";
 import { formatTime } from "@/lib/format";
 
 export const Route = createFileRoute("/_app/settings/team")({
@@ -30,6 +30,8 @@ function Team() {
     () => router.invalidate(),
   );
 
+  const admins = users.filter((person) => person.is_admin).length;
+
   async function revoke(id: string) {
     await api.revokeInvite(id);
     await router.invalidate();
@@ -41,15 +43,25 @@ function Team() {
         <h2 id="people" className="text-lg font-semibold">
           People
         </h2>
-        <ul className="mt-3 grid gap-2 text-sm">
+        <ul className="mt-3 grid gap-3 text-sm">
           {users.map((person) => (
-            <li key={person.id}>
-              <span className="font-medium">{person.name}</span>{" "}
-              <span className="text-muted-foreground">{person.email}</span>
-              {person.is_admin ? <span className="ml-2 text-xs text-primary">Admin</span> : null}
+            <li key={person.id} className="flex flex-wrap items-center gap-x-3 gap-y-2">
+              <span className="min-w-0 break-words">
+                <span className="font-medium">{person.name}</span>{" "}
+                <span className="text-muted-foreground">{person.email}</span>
+                {person.is_admin ? <span className="ml-2 text-xs text-primary">Admin</span> : null}
+              </span>
+              {user.is_admin && !(person.is_admin && admins <= 1) ? (
+                <RemoveMember person={person} onRemoved={() => router.invalidate()} />
+              ) : null}
             </li>
           ))}
         </ul>
+        {user.is_admin ? (
+          <p className="mt-3 text-sm text-muted-foreground">
+            Removing someone signs them out everywhere and deletes their personal API keys.
+          </p>
+        ) : null}
       </section>
 
       {user.is_admin ? (
@@ -98,6 +110,46 @@ function Team() {
             </div>
           ) : null}
         </section>
+      ) : null}
+    </div>
+  );
+}
+
+/** Asks once more, then removes `person`; their sessions and API keys end at once. */
+function RemoveMember({ person, onRemoved }: { person: User; onRemoved: () => Promise<void> }) {
+  const [confirming, setConfirming] = useState(false);
+  const [error, setError] = useState<string>();
+
+  async function remove() {
+    setError(undefined);
+    try {
+      await api.removeMember(person.id);
+      await onRemoved();
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "Not removed. Try again.");
+    }
+  }
+
+  if (!confirming) {
+    return (
+      <Button variant="outline" onClick={() => setConfirming(true)}>
+        Remove<span className="sr-only"> {person.email}</span>
+      </Button>
+    );
+  }
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <span>Remove {person.name}?</span>
+      <Button variant="destructive" onClick={remove}>
+        Yes, remove<span className="sr-only"> {person.email}</span>
+      </Button>
+      <Button variant="outline" onClick={() => setConfirming(false)}>
+        Cancel
+      </Button>
+      {error ? (
+        <span role="alert" className="text-destructive">
+          {error}
+        </span>
       ) : null}
     </div>
   );

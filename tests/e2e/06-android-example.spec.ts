@@ -1,9 +1,9 @@
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { expect, test } from "@playwright/test";
+import { expect } from "@playwright/test";
 
-import { createProject, signIn, waitForEvent, waitForLog } from "./admin.ts";
+import { createProject, signIn, waitForEvent, waitForLog, test } from "./admin.ts";
 
 const project = fileURLToPath(new URL("../../examples/android/", import.meta.url));
 

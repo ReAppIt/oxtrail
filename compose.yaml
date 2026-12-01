@@ -8,6 +8,8 @@ services:
     environment:
       - SERVICE_URL_OXTRAIL_8000
       - OXTRAIL_ALLOW_REGISTRATION=${OXTRAIL_ALLOW_REGISTRATION:-false}
+      - OXTRAIL_HTTPS=${OXTRAIL_HTTPS:-auto}
+      - OXTRAIL_TRUSTED_PROXIES=${OXTRAIL_TRUSTED_PROXIES:-auto}
       - RUST_LOG=${RUST_LOG:-info}
     volumes:
       - oxtrail-data:/var/lib/oxtrail

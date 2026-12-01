@@ -1,4 +1,19 @@
-import { type Page, expect } from "@playwright/test";
+import { type Page, test as base, expect } from "@playwright/test";
+
+/** Playwright's `test`; a page that logs a Content-Security-Policy violation fails it. */
+export const test = base.extend<{ cspViolations: string[] }>({
+  cspViolations: [
+    async ({ context }, use) => {
+      const violations: string[] = [];
+      context.on("console", (message) => {
+        if (message.text().includes("Content Security Policy")) violations.push(message.text());
+      });
+      await use(violations);
+      expect(violations, "Content-Security-Policy violations").toEqual([]);
+    },
+    { auto: true },
+  ],
+});
 
 /** The first user, whom 01-sign-in.spec.ts signs up. */
 export const admin = {

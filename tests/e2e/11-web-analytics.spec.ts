@@ -1,6 +1,6 @@
-import { type Page, expect, test } from "@playwright/test";
+import { type Page, expect } from "@playwright/test";
 
-import { createProject, signIn, waitForEvent } from "./admin.ts";
+import { createProject, signIn, waitForEvent, test } from "./admin.ts";
 
 function tab(page: Page, name: string) {
   return page.getByRole("navigation", { name: "Project" }).getByRole("link", { name });

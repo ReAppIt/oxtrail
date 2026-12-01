@@ -17,8 +17,10 @@ const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 1_000;
 /// The largest offset SQL takes; any beyond it is past every row anyway.
 const MAX_OFFSET: usize = i64::MAX as usize;
-/// Property names come from this many of the newest events, or people.
+/// Property names come from this many of the newest events, or people...
 const SAMPLE: i64 = 10_000;
+/// ... and from no more of their properties than this, in characters.
+const SAMPLE_CHARS: i64 = 32 * 1024 * 1024;
 const DAY_MS: i64 = 86_400_000;
 /// Ids are stable per project and name, as PostHog's are per definition.
 const NAMESPACE: uuid::Uuid = uuid::uuid!("6f1b2c3d-1e9a-4f0b-9a57-0d7c1a4b8e21");
@@ -109,20 +111,19 @@ pub(super) async fn properties(
         Err(response) => return response,
     };
     let kind = filters.kind.as_deref().unwrap_or("event");
-    let source = match kind {
-        "event" => {
-            format!(
-                "(SELECT properties FROM events WHERE project_id = ?1 ORDER BY timestamp_ms DESC LIMIT {SAMPLE})"
-            )
-        }
-        "person" => format!(
-            "(SELECT properties FROM people WHERE project_id = ?1 ORDER BY created_at_ms DESC LIMIT {SAMPLE})"
-        ),
+    let newest = match kind {
+        "event" => "FROM events WHERE project_id = ?1 ORDER BY timestamp_ms DESC",
+        "person" => "FROM people WHERE project_id = ?1 ORDER BY created_at_ms DESC",
         _ => {
             return Json(json!({ "count": 0, "next": null, "previous": null, "results": [] }))
                 .into_response();
         }
     };
+    let sample = match sample_rows(&state, project.id, newest).await {
+        Ok(rows) => rows,
+        Err(error) => return unavailable(error),
+    };
+    let source = format!("(SELECT properties {newest} LIMIT {sample})");
     let (limit, offset) = page(&filters);
     let mut binds = Binds::new(project.id);
     let mut sql = format!(
@@ -184,6 +185,23 @@ pub(super) async fn properties(
         rows.len() > limit,
         results,
     )
+}
+
+/// How many of the newest rows fit in [`SAMPLE`] and [`SAMPLE_CHARS`].
+async fn sample_rows(state: &AppState, project: uuid::Uuid, newest: &str) -> toasty::Result<i64> {
+    let sql = format!("SELECT CAST(length(properties) AS INTEGER) {newest} LIMIT {SAMPLE}");
+    let sizes = Binds::new(project)
+        .query(&state.db, &sql, &[Type::I64])
+        .await?;
+    let mut total = 0;
+    let fitting = sizes
+        .iter()
+        .take_while(|row| {
+            total += row.int(0);
+            total <= SAMPLE_CHARS
+        })
+        .count();
+    Ok(i64::try_from(fitting).unwrap_or(SAMPLE))
 }
 
 fn page(filters: &Filters) -> (usize, usize) {

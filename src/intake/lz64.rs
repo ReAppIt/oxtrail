@@ -16,11 +16,23 @@ pub enum Lz64Error {
     Invalid,
     /// The output would pass the limit.
     TooLarge,
+    /// The caller's budget refused more output.
+    Busy,
 }
 
 /// The UTF-16 units of a `compressToBase64` string, refused once their UTF-8 size would pass `limit`.
 /// The dictionary holds ranges into the output, so memory stays a small multiple of `limit`.
 pub fn decompress(compressed: &str, limit: usize) -> Result<Vec<u16>, Lz64Error> {
+    decompress_within(compressed, limit, &mut |_| true)
+}
+
+/// Like [`decompress`], asking `budget` for twice the UTF-8 bytes before each write (UTF-16 and
+/// the dictionary take about that); a refusal stops it with [`Lz64Error::Busy`].
+pub fn decompress_within(
+    compressed: &str,
+    limit: usize,
+    budget: &mut dyn FnMut(usize) -> bool,
+) -> Result<Vec<u16>, Lz64Error> {
     let limit = limit.min(u32::MAX as usize);
     const BASE64_VALUE: [u8; 256] = {
         let mut table = [255u8; 256];
@@ -52,7 +64,11 @@ pub fn decompress(compressed: &str, limit: usize) -> Result<Vec<u16>, Lz64Error>
         _ => return Err(Lz64Error::Invalid),
     };
 
-    let mut out = Output::default();
+    let mut out = Output {
+        units: Vec::new(),
+        utf8_len: 0,
+        budget,
+    };
     // Placeholders for the three reserved codes, which are never looked up.
     let mut dictionary: Vec<(u32, u32)> = vec![(0, 0); 3];
     out.push(first, limit)?;
@@ -158,13 +174,13 @@ fn read_literal<I: Iterator<Item = u16>>(
 }
 
 /// The decoded units and their UTF-8 size, charged before every write.
-#[derive(Default)]
-struct Output {
+struct Output<'b> {
     units: Vec<u16>,
     utf8_len: usize,
+    budget: &'b mut dyn FnMut(usize) -> bool,
 }
 
-impl Output {
+impl Output<'_> {
     /// The cap keeps the output within `u32::MAX` units.
     fn len(&self) -> u32 {
         self.units.len() as u32
@@ -192,6 +208,9 @@ impl Output {
         let total = self.utf8_len + bytes;
         if total > limit {
             return Err(Lz64Error::TooLarge);
+        }
+        if !(self.budget)(bytes * 2) {
+            return Err(Lz64Error::Busy);
         }
         self.utf8_len = total;
         Ok(())

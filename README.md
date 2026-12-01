@@ -29,7 +29,24 @@ database in the `oxtrail-data` volume, and a healthcheck.
 - **A plain server:** `docker compose up -d`, with your HTTPS proxy in front of
   port 8000.
 
-Then open the address and sign up: the first account becomes the admin.
+Sign up right after the first deploy: until someone does, whoever reaches the address first
+creates the admin account and owns every project the instance will hold. Leave
+`OXTRAIL_ALLOW_REGISTRATION` off on a public address: `true` lets anyone who reaches it sign up,
+and every account sees every project, its events, persons, recordings, logs and errors, and its
+token. Invite people instead (Account → Team).
+
+Behind Coolify's or Dokploy's proxy nothing else needs setting:
+
+- **HTTPS.** The session cookie is `Secure` (and named `__Host-oxtrail_session`) and the
+  dashboard sends HSTS whenever the browser reached Oxtrail by a name other than `localhost`,
+  `127.0.0.1` or `[::1]`, whatever headers the proxy sends. Serving browsers over plain HTTP at
+  another name, such as `http://192.168.1.10:8000` on a LAN, needs `OXTRAIL_HTTPS=false`.
+- **Client addresses.** Sign-in limits and the `ip` stored on events use the address the proxy
+  appended to `X-Forwarded-For`, trusted only when the request comes from this machine or a private
+  network; whatever a client writes there itself is ignored. With another proxy in front of
+  Coolify's or Dokploy's (Cloudflare, say), set `OXTRAIL_TRUSTED_PROXIES=2`; with Oxtrail reachable
+  from a private network without a proxy, set `0`.
+
 Project commands need the server stopped, since the database file takes one
 process at a time:
 
@@ -65,6 +82,14 @@ docker compose start oxtrail
   be written, and past that intake answers 503, which the SDKs retry. The
   spool on disk holds the same, so it stays about that size. Every limit, and
   where it comes from, is in [docs/compat](docs/compat/intake.md#8-limits).
+- **Request memory.** Intake requests share 256 MiB for their bodies and what they decode to; past
+  that, intake answers 503, which the SDKs retry. Sign-in runs Argon2 (19 MiB each) for 2 to 4
+  requests at once, lets 32 more wait and answers 503 to the rest.
+- **Headers.** The dashboard and its API send a Content-Security-Policy (scripts and frames only
+  from Oxtrail; images, fonts and styles from Oxtrail, `data:` or HTTPS, so a recording's
+  plain-HTTP files and frames don't load in the player), `X-Frame-Options: DENY`,
+  `X-Content-Type-Options: nosniff` and `Referrer-Policy: same-origin`. What the SDKs call gets
+  none of them.
 - **Database writes.** One task writes events, logs and recordings, in
   transactions of at most 1,000 rows; sign-in, dashboard edits and the other
   writes wait their turn between those transactions instead of failing.
@@ -98,7 +123,9 @@ at a time.
 | --- | --- | --- |
 | `OXTRAIL_LISTEN` | `0.0.0.0:8000` | Address to listen on |
 | `OXTRAIL_DATA_DIR` | `data` | Directory of the database file and the spool of accepted events not yet stored |
-| `OXTRAIL_ALLOW_REGISTRATION` | `false` | `true`: anyone may sign up, not only the first user |
+| `OXTRAIL_ALLOW_REGISTRATION` | `false` | `true`: anyone may sign up, not only the first user, and sees every project |
+| `OXTRAIL_HTTPS` | `auto` | `auto`: browsers use HTTPS unless they reach Oxtrail at `localhost`, `127.0.0.1` or `[::1]`; `true` or `false` to say so |
+| `OXTRAIL_TRUSTED_PROXIES` | `auto` | How many proxies append to `X-Forwarded-For`; `auto`: one when the peer is on this machine or a private network, none otherwise |
 | `RUST_LOG` | `info` | Log filter |
 
 Set the SDK's host to Oxtrail's address and its API key to the project token.
@@ -112,8 +139,18 @@ Team, which gives a link that works once, for 7 days, for that email only.
 Personal API keys (`phx_…`, under Account → API keys) sign API requests in as
 their user with `Authorization: Bearer`, as PostHog's do. Passwords need 12 to 128 characters and are
 stored as Argon2id hashes. A session lasts 30 days without use, and 90 days at
-most. Behind an HTTPS proxy, send `X-Forwarded-Proto: https` so the session
-cookie is marked `Secure`.
+most.
+
+Guessing is limited as PostHog limits it: 30 failed sign-ins within 10 minutes lock the client
+address out for 10 minutes (403, "Too many failed login attempts"), and so do 30 for one account
+from anywhere, which PostHog doesn't count. An address gets 10 sign-up attempts an hour,
+invitations included, and a user 5 password changes a minute (429, with `Retry-After`).
+
+When someone leaves or a password leaks: an admin removes the person under Account → Team, which
+ends their sessions and deletes their personal API keys at once (the last admin can't be removed);
+anyone changes their own password under Account → Password, which signs their other browsers
+out (their API keys keep working); an admin resets a project's token in its Settings, and the
+old token stops working at once, in the SDKs and the Sentry DSN alike.
 
 ## What the SDKs can call
 
@@ -151,13 +188,16 @@ need a session.
 | `GET /api/auth/state` | Who is signed in, whether anyone has signed up yet |
 | `POST /api/signup`, `POST /api/login`, `POST /api/logout` | Sign-up, sign-in, sign-out |
 | `GET /api/users/@me/`, `GET /api/users/` | The signed-in user; everyone who can sign in |
+| `PATCH /api/users/@me/` | Your password, with `current_password` and `password`; your other sessions end |
+| `DELETE /api/organizations/:id/members/:user_uuid/` | Remove someone, with their sessions and keys (admins) |
 | `GET`, `POST /api/invites/`, `DELETE /api/invites/:id/` | Invitations (admins) |
 | `GET`, `POST /api/personal_api_keys/`, `DELETE .../:id/`, `GET .../@current` | Your personal API keys; the one signing this request |
 | `GET /api/organizations/`, `.../:id/`, `.../:id/projects/` | The instance's one organization and its projects |
 | `GET`, `POST /api/projects/`, `GET`, `PATCH .../:id/` | List, create and change projects (name, session replay, retention) |
+| `PATCH /api/projects/:id/reset_token/` | A new project token; the old one stops at once (admins) |
 | `GET /api/projects/:id/events/` | Events, newest first; `event`, `distinct_id`, `person_id`, `after` and `before` filters |
 | `GET /api/projects/:id/persons/`, `.../persons/:id/` | Persons, newest first, with `search` |
-| `GET /api/projects/:id/event_definitions/`, `.../property_definitions/` | Event and property names seen (property names in the newest 10,000 events, or people) |
+| `GET /api/projects/:id/event_definitions/`, `.../property_definitions/` | Event and property names seen (property names in the newest 10,000 events or people, at most 32 MiB of their properties) |
 | `.../insights/`, `.../dashboards/` and their items | Saved insights and dashboards ([docs/compat/insights.md](docs/compat/insights.md)) |
 | `.../error_tracking/query/issues/`, `.../issue/`, `.../issue_events/`, `.../error_tracking/issues/:id/` | Error issues ([docs/compat/errors.md](docs/compat/errors.md)) |
 | `.../logs/query/`, `count/`, `count-ranges/`, `sparkline/`, `attributes/`, `values/`, `has_logs/` | Logs ([docs/compat/logs.md](docs/compat/logs.md)) |

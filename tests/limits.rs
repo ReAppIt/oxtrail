@@ -26,9 +26,15 @@ struct Setup {
 
 impl Setup {
     async fn new() -> Self {
+        Self::with(|_| {}).await
+    }
+
+    async fn with(configure: impl FnOnce(&mut AppState)) -> Self {
         let db = oxtrail::db::open("turso::memory:").await.unwrap();
         let (events, _writer) = EventWriter::start(db.clone(), 1_000);
-        let app = router(AppState::new(db.clone(), events));
+        let mut state = AppState::new(db.clone(), events);
+        configure(&mut state);
+        let app = router(state);
         let request = Request::post("/api/signup")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
@@ -337,4 +343,145 @@ async fn person_properties_stop_growing_at_the_limit() {
     // The first fits; the next would pass the limit, so they aren't applied.
     assert!(people[0].properties.contains("k0_0"));
     assert!(!people[0].properties.contains("k1_0"));
+}
+
+/// `count` events for `token` with `bytes` of padding each, as one `/batch/` body.
+fn padded_batch(token: &str, count: usize, bytes: usize) -> String {
+    let events: Vec<Value> = (0..count)
+        .map(|i| {
+            json!({ "event": format!("padded {i}"), "distinct_id": "d",
+            "properties": { "pad": "x".repeat(bytes) } })
+        })
+        .collect();
+    json!({ "api_key": token, "batch": events }).to_string()
+}
+
+#[tokio::test]
+async fn request_bodies_in_flight_share_one_budget() {
+    let setup = Setup::with(|state| {
+        state.in_flight = oxtrail::intake::budget::Budget::new(2 * 1024 * 1024);
+    })
+    .await;
+    // A slow sender holds most of the budget with a body it doesn't finish.
+    let held = 1_900 * 1024;
+    let (mut sender, body) = http_body_util::channel::Channel::<axum::body::Bytes>::new(4);
+    let slow = tokio::spawn(
+        setup.app.clone().oneshot(
+            Request::post("/flags/?v=2")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_LENGTH, held + 2)
+                .body(Body::new(body))
+                .unwrap(),
+        ),
+    );
+    sender
+        .send_data(axum::body::Bytes::from(vec![b' '; held]))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let second = padded_batch(&setup.token, 1, 200 * 1024);
+    let (status, text) = setup.within(10, post("/batch/", second.clone())).await;
+    assert_eq!(
+        (status, text.as_str()),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "transient error, please retry"
+        )
+    );
+
+    sender
+        .send_data(axum::body::Bytes::from_static(b"{}"))
+        .await
+        .unwrap();
+    drop(sender);
+    let finished = slow.await.unwrap().unwrap();
+    assert_eq!(finished.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        setup.within(10, post("/batch/", second)).await.0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn decoded_bytes_count_against_the_budget() {
+    let setup = Setup::with(|state| {
+        state.in_flight = oxtrail::intake::budget::Budget::new(2 * 1024 * 1024);
+    })
+    .await;
+    // A bomb: 4 MiB of valid events from a few KB of gzip, past the budget but not the limits.
+    let bomb = gzip(padded_batch(&setup.token, 8, 512 * 1024).as_bytes());
+    assert!(bomb.len() < 64 * 1024);
+    let (status, _) = setup.within(30, post("/batch/", bomb.clone())).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(setup.events().await.is_empty());
+    let recording = gzip(
+        json!([{ "event": "$snapshot", "properties": { "token": setup.token, "distinct_id": "d",
+            "$session_id": "s", "$window_id": "w", "$snapshot_data": [
+                { "type": 4, "timestamp": 1, "data": { "href": "x".repeat(3 * 1024 * 1024) } }] } }])
+        .to_string()
+        .as_bytes(),
+    );
+    let (status, _) = setup.within(30, post("/s/", recording)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    let roomy = Setup::new().await;
+    let bomb = gzip(padded_batch(&roomy.token, 8, 512 * 1024).as_bytes());
+    assert_eq!(
+        roomy.within(30, post("/batch/", bomb)).await.0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn property_names_come_from_a_byte_bounded_sample() {
+    let setup = Setup::new().await;
+    let old = json!({ "api_key": setup.token, "batch": [{ "event": "old", "distinct_id": "d",
+        "timestamp": "2026-01-01T00:00:00Z", "properties": { "old_key": 1 } }] });
+    assert_eq!(
+        setup.send(post("/batch/", old.to_string())).await.0,
+        StatusCode::OK
+    );
+    // The review's suspicion: the newest events, each near the 1 MiB limit, filling the sample.
+    for _ in 0..5 {
+        let (status, _) = setup
+            .send(post("/batch/", padded_batch(&setup.token, 8, 1_000_000)))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let stored = tokio::time::timeout(Duration::from_secs(30), async {
+        while setup.events().await.len() < 41 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(stored.is_ok(), "the events weren't stored");
+    let path = format!(
+        "/api/projects/{}/property_definitions/?type=event",
+        setup.project
+    );
+    let (status, definitions) = setup.json(Request::get(&path), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let names: Vec<&str> = definitions["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|definition| definition["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"pad"), "{names:?}");
+    assert!(!names.contains(&"old_key"), "{names:?}");
+}
+
+#[tokio::test]
+async fn a_body_declared_past_every_limit_is_refused_unread() {
+    let setup = Setup::new().await;
+    // It never sends a byte: the answer comes from its Content-Length alone.
+    let (_sender, body) = http_body_util::channel::Channel::<axum::body::Bytes>::new(1);
+    let request = Request::post("/batch/")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONTENT_LENGTH, 30 * 1024 * 1024)
+        .body(Body::new(body))
+        .unwrap();
+    let (status, _) = setup.within(5, request).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
 }

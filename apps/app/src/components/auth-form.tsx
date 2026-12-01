@@ -102,13 +102,15 @@ export function useAuthSubmit(
     setPending(true);
     try {
       await send(new FormData(event.currentTarget));
+      setFailure(undefined);
       await onDone();
     } catch (error) {
       const message =
         error instanceof ApiError
           ? error.message
           : "Oxtrail can't be reached. Check your connection and try again.";
-      const field = error instanceof ApiError ? FIELD_OF_CODE[error.code] : undefined;
+      const field =
+        error instanceof ApiError ? (error.attr ?? FIELD_OF_CODE[error.code]) : undefined;
       setFailure((previous) => ({ message, field, attempt: (previous?.attempt ?? 0) + 1 }));
     } finally {
       setPending(false);

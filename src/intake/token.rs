@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::models::Project;
@@ -50,6 +51,8 @@ pub struct ProjectTokens {
     db: toasty::Db,
     // Only found tokens are kept, so unknown tokens cannot grow it; projects are never deleted yet.
     known: Arc<RwLock<HashMap<String, uuid::Uuid>>>,
+    /// Bumped by every [`ProjectTokens::forget`], so a lookup that raced it isn't remembered.
+    forgotten: Arc<AtomicU64>,
 }
 
 impl ProjectTokens {
@@ -57,6 +60,15 @@ impl ProjectTokens {
         Self {
             db,
             known: Arc::default(),
+            forgotten: Arc::default(),
+        }
+    }
+
+    /// Stops answering for `token` at once, as after its project's token is reset.
+    pub fn forget(&self, token: &str) {
+        self.forgotten.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut known) = self.known.write() {
+            known.remove(token);
         }
     }
 
@@ -79,6 +91,7 @@ impl ProjectTokens {
         {
             return Ok(Some(id));
         }
+        let generation = self.forgotten.load(Ordering::SeqCst);
         let mut db = self.db.clone();
         let found = Project::filter_by_api_token(token)
             .first()
@@ -86,6 +99,7 @@ impl ProjectTokens {
             .await?;
         if let Some(project) = &found
             && let Ok(mut known) = self.known.write()
+            && self.forgotten.load(Ordering::SeqCst) == generation
         {
             known.insert(token.to_owned(), project.id);
         }

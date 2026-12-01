@@ -1,6 +1,6 @@
-import { expect, test } from "@playwright/test";
+import { expect } from "@playwright/test";
 
-import { admin } from "./admin.ts";
+import { admin, test } from "./admin.ts";
 
 test.describe.configure({ mode: "serial" });
 

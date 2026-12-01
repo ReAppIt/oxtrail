@@ -8,7 +8,7 @@ pub(crate) mod rows;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, patch};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -36,6 +36,7 @@ pub fn routes() -> Router<AppState> {
             "/api/projects/{project}/",
             get(get_project).patch(update_project),
         )
+        .route("/api/projects/{project}/reset_token/", patch(reset_token))
         .route("/api/projects/{project}/events/", get(list_events))
         .route("/api/projects/{project}/persons/", get(list_persons))
         .route("/api/projects/{project}/persons/{person}/", get(get_person))
@@ -252,6 +253,41 @@ async fn update_project(
     .await;
     match updated {
         Ok(()) => Json(project_json(&project)).into_response(),
+        Err(error) => unavailable(error),
+    }
+}
+
+/// PostHog's `PATCH /api/projects/:id/reset_token/` (admins): a new token, the old one refused at once.
+async fn reset_token(
+    CurrentUser(user): CurrentUser,
+    State(state): State<AppState>,
+    Path(project): Path<String>,
+) -> Response {
+    if !user.is_admin {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "admin_only",
+            "Only an admin can do this.",
+        );
+    }
+    let mut project = match find_project(&state, &project).await {
+        Ok(project) => project,
+        Err(response) => return response,
+    };
+    let token = match projects::new_api_token() {
+        Ok(token) => token,
+        Err(error) => return unavailable(error),
+    };
+    let old = project.api_token.clone();
+    let mut db = state.db.clone();
+    match toasty::update!(project { api_token: token })
+        .exec(&mut db)
+        .await
+    {
+        Ok(()) => {
+            state.tokens.forget(&old);
+            Json(project_json(&project)).into_response()
+        }
         Err(error) => unavailable(error),
     }
 }

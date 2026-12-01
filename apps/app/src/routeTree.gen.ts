@@ -18,6 +18,7 @@ import { Route as AppProjectProjectIdRouteImport } from './routes/_app/project/$
 import { Route as AppProjectsNewRouteImport } from './routes/_app/projects/new'
 import { Route as AppSettingsIndexRouteImport } from './routes/_app/settings/index'
 import { Route as AppSettingsApiKeysRouteImport } from './routes/_app/settings/api-keys'
+import { Route as AppSettingsPasswordRouteImport } from './routes/_app/settings/password'
 import { Route as AppSettingsTeamRouteImport } from './routes/_app/settings/team'
 import { Route as AppProjectProjectIdIndexRouteImport } from './routes/_app/project/$projectId/index'
 import { Route as AppProjectProjectIdEventsRouteImport } from './routes/_app/project/$projectId/events'
@@ -81,6 +82,11 @@ const AppSettingsIndexRoute = AppSettingsIndexRouteImport.update({
 const AppSettingsApiKeysRoute = AppSettingsApiKeysRouteImport.update({
   id: '/api-keys',
   path: '/api-keys',
+  getParentRoute: () => AppSettingsRoute,
+} as any)
+const AppSettingsPasswordRoute = AppSettingsPasswordRouteImport.update({
+  id: '/password',
+  path: '/password',
   getParentRoute: () => AppSettingsRoute,
 } as any)
 const AppSettingsTeamRoute = AppSettingsTeamRouteImport.update({
@@ -209,6 +215,7 @@ export interface FileRoutesByFullPath {
   '/project/$projectId': typeof AppProjectProjectIdRouteWithChildren
   '/projects/new': typeof AppProjectsNewRoute
   '/settings/api-keys': typeof AppSettingsApiKeysRoute
+  '/settings/password': typeof AppSettingsPasswordRoute
   '/settings/team': typeof AppSettingsTeamRoute
   '/settings/': typeof AppSettingsIndexRoute
   '/project/$projectId/events': typeof AppProjectProjectIdEventsRoute
@@ -237,6 +244,7 @@ export interface FileRoutesByTo {
   '/': typeof AppIndexRoute
   '/projects/new': typeof AppProjectsNewRoute
   '/settings/api-keys': typeof AppSettingsApiKeysRoute
+  '/settings/password': typeof AppSettingsPasswordRoute
   '/settings/team': typeof AppSettingsTeamRoute
   '/settings': typeof AppSettingsIndexRoute
   '/project/$projectId/events': typeof AppProjectProjectIdEventsRoute
@@ -268,6 +276,7 @@ export interface FileRoutesById {
   '/_app/project/$projectId': typeof AppProjectProjectIdRouteWithChildren
   '/_app/projects/new': typeof AppProjectsNewRoute
   '/_app/settings/api-keys': typeof AppSettingsApiKeysRoute
+  '/_app/settings/password': typeof AppSettingsPasswordRoute
   '/_app/settings/team': typeof AppSettingsTeamRoute
   '/_app/settings/': typeof AppSettingsIndexRoute
   '/_app/project/$projectId/events': typeof AppProjectProjectIdEventsRoute
@@ -300,6 +309,7 @@ export interface FileRouteTypes {
     | '/project/$projectId'
     | '/projects/new'
     | '/settings/api-keys'
+    | '/settings/password'
     | '/settings/team'
     | '/settings/'
     | '/project/$projectId/events'
@@ -328,6 +338,7 @@ export interface FileRouteTypes {
     | '/'
     | '/projects/new'
     | '/settings/api-keys'
+    | '/settings/password'
     | '/settings/team'
     | '/settings'
     | '/project/$projectId/events'
@@ -358,6 +369,7 @@ export interface FileRouteTypes {
     | '/_app/project/$projectId'
     | '/_app/projects/new'
     | '/_app/settings/api-keys'
+    | '/_app/settings/password'
     | '/_app/settings/team'
     | '/_app/settings/'
     | '/_app/project/$projectId/events'
@@ -450,6 +462,13 @@ declare module '@tanstack/react-router' {
       path: '/api-keys'
       fullPath: '/settings/api-keys'
       preLoaderRoute: typeof AppSettingsApiKeysRouteImport
+      parentRoute: typeof AppSettingsRoute
+    }
+    '/_app/settings/password': {
+      id: '/_app/settings/password'
+      path: '/password'
+      fullPath: '/settings/password'
+      preLoaderRoute: typeof AppSettingsPasswordRouteImport
       parentRoute: typeof AppSettingsRoute
     }
     '/_app/settings/team': {
@@ -597,12 +616,14 @@ declare module '@tanstack/react-router' {
 
 interface AppSettingsRouteChildren {
   AppSettingsApiKeysRoute: typeof AppSettingsApiKeysRoute
+  AppSettingsPasswordRoute: typeof AppSettingsPasswordRoute
   AppSettingsTeamRoute: typeof AppSettingsTeamRoute
   AppSettingsIndexRoute: typeof AppSettingsIndexRoute
 }
 
 const AppSettingsRouteChildren: AppSettingsRouteChildren = {
   AppSettingsApiKeysRoute: AppSettingsApiKeysRoute,
+  AppSettingsPasswordRoute: AppSettingsPasswordRoute,
   AppSettingsTeamRoute: AppSettingsTeamRoute,
   AppSettingsIndexRoute: AppSettingsIndexRoute,
 }

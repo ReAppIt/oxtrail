@@ -7,6 +7,8 @@ use base64::engine::general_purpose::GeneralPurpose;
 use base64::engine::{DecodePaddingMode, GeneralPurposeConfig};
 use flate2::read::{GzDecoder, ZlibDecoder};
 
+use super::budget::Held;
+
 const BASE64: GeneralPurpose = GeneralPurpose::new(
     &base64::alphabet::STANDARD,
     GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
@@ -17,6 +19,8 @@ pub enum DecodeError {
     Empty,
     Invalid(String),
     TooLarge,
+    /// Intake's budget of bytes in flight is spent.
+    Busy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,12 +55,14 @@ pub struct LegacyInput {
     pub second_base64_pass: bool,
 }
 
-/// Decodes a legacy (v0) capture payload into JSON text, at most `limit` bytes once decoded.
-pub fn legacy(input: &LegacyInput, limit: usize) -> Result<String, DecodeError> {
+/// Decodes a legacy (v0) capture payload into JSON text, at most `limit` bytes once decoded; what it
+/// decodes to is held in `held`.
+pub fn legacy(input: &LegacyInput, limit: usize, held: &mut Held) -> Result<String, DecodeError> {
     let mut payload: Vec<u8> = match input.query_data.as_deref() {
         Some(data) if !data.is_empty() => data.as_bytes().to_vec(),
         _ => input.body.to_vec(),
     };
+    held.take(payload.len()).map_err(|_| DecodeError::Busy)?;
     if payload.is_empty() {
         return Err(DecodeError::Empty);
     }
@@ -103,9 +109,9 @@ pub fn legacy(input: &LegacyInput, limit: usize) -> Result<String, DecodeError> 
     }
 
     let mut text = if hint == Compression::Gzip || is_gzip(&payload) {
-        gunzip(&payload, limit)?
+        gunzip(&payload, limit, held)?
     } else if hint == Compression::LzString {
-        lz_string(&payload, limit)?
+        lz_string(&payload, limit, held)?
     } else {
         utf8(payload, limit)?
     };
@@ -119,17 +125,22 @@ pub fn legacy(input: &LegacyInput, limit: usize) -> Result<String, DecodeError> 
     Ok(text)
 }
 
-/// Decodes a body that is JSON, possibly gzipped (by header or by its first bytes) or deflated.
+/// Decodes a body that is JSON, possibly gzipped (by header or by its first bytes) or deflated; what
+/// it decodes to is held in `held`.
 pub fn json_body(
     body: &[u8],
     content_encoding: Option<&str>,
     limit: usize,
+    held: &mut Held,
 ) -> Result<String, DecodeError> {
     match content_encoding.map(str::to_ascii_lowercase).as_deref() {
-        Some("gzip") => gunzip(body, limit),
-        Some("deflate") => inflate(body, limit),
-        _ if is_gzip(body) => gunzip(body, limit),
-        _ => utf8(body.to_vec(), limit),
+        Some("gzip") => gunzip(body, limit, held),
+        Some("deflate") => inflate(body, limit, held),
+        _ if is_gzip(body) => gunzip(body, limit, held),
+        _ => {
+            held.take(body.len()).map_err(|_| DecodeError::Busy)?;
+            utf8(body.to_vec(), limit)
+        }
     }
 }
 
@@ -162,32 +173,78 @@ fn is_base64_like(payload: &[u8]) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
 }
 
-fn gunzip(bytes: &[u8], limit: usize) -> Result<String, DecodeError> {
-    read_limited(GzDecoder::new(bytes), limit, "gzip")
+fn gunzip(bytes: &[u8], limit: usize, held: &mut Held) -> Result<String, DecodeError> {
+    read_limited(GzDecoder::new(bytes), limit, "gzip", held)
 }
 
-fn inflate(bytes: &[u8], limit: usize) -> Result<String, DecodeError> {
-    read_limited(ZlibDecoder::new(bytes), limit, "deflate")
+fn inflate(bytes: &[u8], limit: usize, held: &mut Held) -> Result<String, DecodeError> {
+    read_limited(ZlibDecoder::new(bytes), limit, "deflate", held)
 }
 
-fn read_limited(reader: impl Read, limit: usize, what: &str) -> Result<String, DecodeError> {
+fn read_limited(
+    reader: impl Read,
+    limit: usize,
+    what: &str,
+    held: &mut Held,
+) -> Result<String, DecodeError> {
+    match read_to_vec(reader, limit, held) {
+        Ok(out) => utf8(out, limit),
+        Err(ReadError::Io(error)) => Err(DecodeError::Invalid(format!("{what}: {error}"))),
+        Err(ReadError::TooLarge) => Err(DecodeError::TooLarge),
+        Err(ReadError::Busy) => Err(DecodeError::Busy),
+    }
+}
+
+/// Why [`read_to_vec`] stopped.
+#[derive(Debug)]
+pub enum ReadError {
+    Io(std::io::Error),
+    TooLarge,
+    Busy,
+}
+
+/// Reads `reader` to its end, refused past `limit` bytes; each growth of the output is held in `held`
+/// before it is made.
+pub fn read_to_vec(
+    mut reader: impl Read,
+    limit: usize,
+    held: &mut Held,
+) -> Result<Vec<u8>, ReadError> {
     let mut out = Vec::new();
-    reader
-        .take(limit as u64 + 1)
-        .read_to_end(&mut out)
-        .map_err(|error| DecodeError::Invalid(format!("{what}: {error}")))?;
-    utf8(out, limit)
+    let mut chunk = vec![0; 64 * 1024];
+    loop {
+        let read = match reader.read(&mut chunk) {
+            Ok(0) => return Ok(out),
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(ReadError::Io(error)),
+        };
+        let needed = out.len() + read;
+        if needed > limit {
+            return Err(ReadError::TooLarge);
+        }
+        if needed > out.capacity() {
+            let target = needed.max(out.capacity() * 2).min(limit);
+            held.take(target - out.capacity())
+                .map_err(|_| ReadError::Busy)?;
+            out.reserve_exact(target - out.len());
+        }
+        out.extend_from_slice(&chunk[..read]);
+    }
 }
 
-fn lz_string(payload: &[u8], limit: usize) -> Result<String, DecodeError> {
+fn lz_string(payload: &[u8], limit: usize, held: &mut Held) -> Result<String, DecodeError> {
     let text = std::str::from_utf8(payload)
         .map_err(|_| DecodeError::Invalid("lz-string: not text".into()))?;
-    let units = super::lz64::decompress(text, limit).map_err(|error| match error {
-        super::lz64::Lz64Error::TooLarge => DecodeError::TooLarge,
-        super::lz64::Lz64Error::Invalid => {
-            DecodeError::Invalid("lz-string: cannot decompress".into())
-        }
-    })?;
+    let mut budget = |bytes| held.take(bytes).is_ok();
+    let units =
+        super::lz64::decompress_within(text, limit, &mut budget).map_err(|error| match error {
+            super::lz64::Lz64Error::TooLarge => DecodeError::TooLarge,
+            super::lz64::Lz64Error::Busy => DecodeError::Busy,
+            super::lz64::Lz64Error::Invalid => {
+                DecodeError::Invalid("lz-string: cannot decompress".into())
+            }
+        })?;
     String::from_utf16(&units).map_err(|_| DecodeError::Invalid("lz-string: bad UTF-16".into()))
 }
 
@@ -226,13 +283,19 @@ mod tests {
 
     #[test]
     fn plain_json_passes_through() {
-        assert_eq!(legacy(&input(b"{\"a\":1}"), 1_000).unwrap(), "{\"a\":1}");
+        assert_eq!(
+            legacy(&input(b"{\"a\":1}"), 1_000, &mut Held::default()).unwrap(),
+            "{\"a\":1}"
+        );
     }
 
     #[test]
     fn gzip_is_found_by_its_magic_bytes() {
         let body = gzip("[{\"event\":\"x\"}]");
-        assert_eq!(legacy(&input(&body), 1_000).unwrap(), "[{\"event\":\"x\"}]");
+        assert_eq!(
+            legacy(&input(&body), 1_000, &mut Held::default()).unwrap(),
+            "[{\"event\":\"x\"}]"
+        );
     }
 
     #[test]
@@ -246,7 +309,7 @@ mod tests {
         let mut request = input(body.as_bytes());
         request.content_type = Some("application/x-www-form-urlencoded".into());
         request.query_compression = Some("base64".into());
-        assert_eq!(legacy(&request, 1_000).unwrap(), json);
+        assert_eq!(legacy(&request, 1_000, &mut Held::default()).unwrap(), json);
     }
 
     #[test]
@@ -258,7 +321,7 @@ mod tests {
             .finish();
         let mut request = input(body.as_bytes());
         request.content_type = Some("application/x-www-form-urlencoded".into());
-        assert_eq!(legacy(&request, 1_000).unwrap(), json);
+        assert_eq!(legacy(&request, 1_000, &mut Held::default()).unwrap(), json);
     }
 
     #[test]
@@ -269,17 +332,26 @@ mod tests {
             .finish();
         let mut request = input(body.as_bytes());
         request.content_type = Some("application/x-www-form-urlencoded".into());
-        assert_eq!(legacy(&request, 1_000), Err(DecodeError::TooLarge));
+        assert_eq!(
+            legacy(&request, 1_000, &mut Held::default()),
+            Err(DecodeError::TooLarge)
+        );
     }
 
     #[test]
     fn decoded_size_is_limited() {
         let body = gzip(&"x".repeat(5_000));
-        assert_eq!(legacy(&input(&body), 1_000), Err(DecodeError::TooLarge));
+        assert_eq!(
+            legacy(&input(&body), 1_000, &mut Held::default()),
+            Err(DecodeError::TooLarge)
+        );
     }
 
     #[test]
     fn empty_payload_is_rejected() {
-        assert_eq!(legacy(&input(b""), 1_000), Err(DecodeError::Empty));
+        assert_eq!(
+            legacy(&input(b""), 1_000, &mut Held::default()),
+            Err(DecodeError::Empty)
+        );
     }
 }

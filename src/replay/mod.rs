@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 
 use crate::clock::now_ms;
 use crate::http::AppState;
+use crate::intake::budget::Held;
 use crate::intake::decode::{self, DecodeError, LegacyInput};
 use crate::intake::time::parse_lenient;
 use crate::intake::{cpu, raw};
@@ -134,7 +135,8 @@ async fn accept(
     query_sent_at: Option<i64>,
     received_ms: i64,
 ) -> Result<(), Rejection> {
-    let request = cpu::run(move || Request::read(&input, user_agent.as_deref())).await?;
+    let held = state.in_flight.share();
+    let request = cpu::run(move || Request::read(&input, user_agent.as_deref(), held)).await?;
     token::validate(&request.token).map_err(|reason| {
         Rejection(
             StatusCode::UNAUTHORIZED,
@@ -231,6 +233,8 @@ struct Request {
     /// The decoded body, and where its events are.
     text: String,
     split: raw::Split,
+    /// The decoded body in intake's budget, given back when the request is dropped.
+    _held: Held,
 }
 
 #[derive(Deserialize)]
@@ -279,19 +283,28 @@ struct FirstProperties<'a> {
 
 impl Request {
     /// Decodes the body and reads its first event; the snapshots stay unread.
-    fn read(input: &LegacyInput, user_agent: Option<&str>) -> Result<Self, Rejection> {
-        let text = decode::legacy(input, MAX_DECODED_BYTES).map_err(|error| match error {
-            DecodeError::Empty => {
-                Rejection::bad("failed to parse request: request missing data payload")
-            }
-            DecodeError::Invalid(message) => {
-                Rejection::bad(format!("failed to parse request: {message}"))
-            }
-            DecodeError::TooLarge => Rejection(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "maximum event size exceeded: decoded payload too large".into(),
-            ),
-        })?;
+    fn read(
+        input: &LegacyInput,
+        user_agent: Option<&str>,
+        mut held: Held,
+    ) -> Result<Self, Rejection> {
+        let text =
+            decode::legacy(input, MAX_DECODED_BYTES, &mut held).map_err(|error| match error {
+                DecodeError::Busy => Rejection(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "transient error, please retry".into(),
+                ),
+                DecodeError::Empty => {
+                    Rejection::bad("failed to parse request: request missing data payload")
+                }
+                DecodeError::Invalid(message) => {
+                    Rejection::bad(format!("failed to parse request: {message}"))
+                }
+                DecodeError::TooLarge => Rejection(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "maximum event size exceeded: decoded payload too large".into(),
+                ),
+            })?;
         let split = raw::split(&text, false).map_err(|message| match message.as_str() {
             "an event is not an object" => {
                 Rejection::bad("failed to parse request: event is not an object")
@@ -367,6 +380,7 @@ impl Request {
             sent_at,
             text,
             split,
+            _held: held,
         })
     }
 }
@@ -775,7 +789,7 @@ mod tests {
             content_encoding: None,
             second_base64_pass: false,
         };
-        Request::read(&input, user_agent)
+        Request::read(&input, user_agent, Held::default())
     }
 
     fn count(request: &Request) -> usize {

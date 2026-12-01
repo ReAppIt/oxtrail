@@ -1,7 +1,6 @@
 //! Sentry SDKs' errors: `POST /api/<number>/envelope/` and `/store/`, by DSN, turned into the `$exception`
 //! events PostHog's SDKs send (docs/compat/errors.md §3). Other item types are accepted and dropped.
 
-use std::io::Read;
 use std::ops::Range;
 
 use axum::body::Bytes;
@@ -13,7 +12,10 @@ use axum::{Json, Router};
 use serde_json::{Map, Value, json};
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 
+use crate::client::ClientAddress;
 use crate::http::AppState;
+use crate::intake::budget::Held;
+use crate::intake::decode::{ReadError, read_to_vec};
 use crate::intake::writer::{EventWriter, NewEvent};
 use crate::intake::{MAX_EVENT_BYTES, cpu, normalize_distinct_id};
 use crate::models::Project;
@@ -105,35 +107,32 @@ async fn project(state: &AppState, number: &str, key: Option<String>) -> Result<
 }
 
 /// The body, decompressed by `Content-Encoding` (or by its gzip magic), refused past
-/// [`MAX_BODY_BYTES`].
-fn decompress(headers: &HeaderMap, body: &[u8]) -> Result<Vec<u8>, Refused> {
+/// [`MAX_BODY_BYTES`]; what it decompresses to is held in `held`.
+fn decompress(headers: &HeaderMap, body: &[u8], held: &mut Held) -> Result<Vec<u8>, Refused> {
     let encoding = headers
         .get(header::CONTENT_ENCODING)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let mut out = Vec::new();
-    let limit = MAX_BODY_BYTES as u64 + 1;
     let result = match encoding.as_str() {
-        "gzip" | "x-gzip" => flate2::read::GzDecoder::new(body)
-            .take(limit)
-            .read_to_end(&mut out),
-        "deflate" => match flate2::read::ZlibDecoder::new(body)
-            .take(limit)
-            .read_to_end(&mut out)
-        {
-            Ok(read) => Ok(read),
-            Err(_) => {
-                out.clear();
-                flate2::read::DeflateDecoder::new(body)
-                    .take(limit)
-                    .read_to_end(&mut out)
+        "gzip" | "x-gzip" => read_to_vec(flate2::read::GzDecoder::new(body), MAX_BODY_BYTES, held),
+        "deflate" => {
+            match read_to_vec(flate2::read::ZlibDecoder::new(body), MAX_BODY_BYTES, held) {
+                Err(ReadError::Io(_)) => read_to_vec(
+                    flate2::read::DeflateDecoder::new(body),
+                    MAX_BODY_BYTES,
+                    held,
+                ),
+                other => other,
             }
-        },
-        "" | "identity" if body.starts_with(&[0x1f, 0x8b]) => flate2::read::GzDecoder::new(body)
-            .take(limit)
-            .read_to_end(&mut out),
-        "" | "identity" => return Ok(body.to_vec()),
+        }
+        "" | "identity" if body.starts_with(&[0x1f, 0x8b]) => {
+            read_to_vec(flate2::read::GzDecoder::new(body), MAX_BODY_BYTES, held)
+        }
+        "" | "identity" => {
+            held.take(body.len()).map_err(|_| busy())?;
+            return Ok(body.to_vec());
+        }
         other => {
             return Err(Refused(
                 StatusCode::BAD_REQUEST,
@@ -141,19 +140,25 @@ fn decompress(headers: &HeaderMap, body: &[u8]) -> Result<Vec<u8>, Refused> {
             ));
         }
     };
-    result.map_err(|_| {
-        Refused(
+    result.map_err(|error| match error {
+        ReadError::Io(_) => Refused(
             StatusCode::BAD_REQUEST,
             "the body can't be decompressed".into(),
-        )
-    })?;
-    if out.len() > MAX_BODY_BYTES {
-        return Err(Refused(
+        ),
+        ReadError::TooLarge => Refused(
             StatusCode::PAYLOAD_TOO_LARGE,
             "the envelope is too large".into(),
-        ));
-    }
-    Ok(out)
+        ),
+        ReadError::Busy => busy(),
+    })
+}
+
+/// Intake's budget of bytes in flight is spent: Sentry's SDKs retry a 503.
+fn busy() -> Refused {
+    Refused(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "transient error, please retry".into(),
+    )
 }
 
 /// A refusal decided off the async workers, answered by [`refuse`].
@@ -242,6 +247,7 @@ async fn project_of_header_key(
 
 async fn envelope(
     State(state): State<AppState>,
+    address: ClientAddress,
     Path(number): Path<String>,
     Query(query): Query<Map<String, Value>>,
     headers: HeaderMap,
@@ -255,14 +261,15 @@ async fn envelope(
         Err(response) => return response,
     };
     let read_headers = headers.clone();
+    let mut held = state.in_flight.share();
     let read = cpu::run(move || {
-        let body = decompress(&read_headers, &body)?;
+        let body = decompress(&read_headers, &body, &mut held)?;
         let (header, items) = parse_envelope(&body)
             .map_err(|detail| Refused(StatusCode::BAD_REQUEST, detail.into()))?;
-        Ok::<_, Refused>((body, header, items))
+        Ok::<_, Refused>((body, header, items, held))
     })
     .await;
-    let (body, header, items) = match read {
+    let (body, header, items, held) = match read {
         Ok(read) => read,
         Err(refused) => return refused.into(),
     };
@@ -277,8 +284,9 @@ async fn envelope(
         }
     };
     let writer = state.events.clone();
+    let ip = address.text();
     cpu::run(move || {
-        let ip = crate::intake::client_ip(&headers, None);
+        let _held = held;
         let mut events = Vec::new();
         for item in items.iter().filter(|item| item.kind == "event") {
             let payload = &body[item.payload.clone()];
@@ -301,6 +309,7 @@ async fn envelope(
 
 async fn store(
     State(state): State<AppState>,
+    address: ClientAddress,
     Path(number): Path<String>,
     Query(query): Query<Map<String, Value>>,
     headers: HeaderMap,
@@ -311,8 +320,10 @@ async fn store(
         Err(response) => return response,
     };
     let writer = state.events.clone();
+    let ip = address.text();
+    let mut held = state.in_flight.share();
     cpu::run(move || {
-        let body = match decompress(&headers, &body) {
+        let body = match decompress(&headers, &body, &mut held) {
             Ok(body) => body,
             Err(refused) => return refused.into(),
         };
@@ -322,7 +333,6 @@ async fn store(
         let Ok(event) = serde_json::from_slice::<Value>(&body) else {
             return refuse(StatusCode::BAD_REQUEST, "the event isn't JSON");
         };
-        let ip = crate::intake::client_ip(&headers, None);
         let events = to_event(project.id, &event, &Value::Null, &headers, ip)
             .into_iter()
             .collect();

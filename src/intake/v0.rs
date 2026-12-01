@@ -8,11 +8,12 @@ use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 
+use super::budget::Held;
 use super::decode::{self, DecodeError, LegacyInput};
 use super::time::{correct_skew, from_offset, parse_lenient};
 use super::token;
 use super::writer::NewEvent;
-use super::{MAX_EVENT_BYTES, client_ip, normalize_distinct_id, now_v7_at};
+use super::{MAX_EVENT_BYTES, normalize_distinct_id, now_v7_at};
 use super::{cpu, raw};
 use crate::clock::now_ms;
 use crate::http::AppState;
@@ -40,6 +41,8 @@ enum Rejection {
     BadRequest(String),
     Unauthorized(String),
     TooLarge(String),
+    /// Intake's budget of bytes in flight is spent.
+    Busy,
 }
 
 impl IntoResponse for Rejection {
@@ -56,6 +59,7 @@ impl IntoResponse for Rejection {
                 format!("maximum event size exceeded: {message}"),
             )
                 .into_response(),
+            Self::Busy => super::budget::busy(),
         }
     }
 }
@@ -66,7 +70,7 @@ pub async fn handle(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
-    peer: Option<std::net::SocketAddr>,
+    ip: Option<String>,
     body: Bytes,
 ) -> Response {
     if method == Method::OPTIONS {
@@ -97,7 +101,6 @@ pub async fn handle(
         content_encoding: header(header::CONTENT_ENCODING).map(str::to_owned),
         second_base64_pass: !matches!(route, Route::Plain),
     };
-    let ip = client_ip(&headers, peer);
     let query_sent_at = param("_")
         .or_else(|| param("sent_at"))
         .and_then(|value| value.parse::<i64>().ok())
@@ -136,7 +139,8 @@ async fn accept(
     received_at_ms: i64,
     ip: Option<String>,
 ) -> Result<Accepted, Rejection> {
-    let batch = cpu::run(move || Batch::read(&input)).await?;
+    let held = state.in_flight.share();
+    let batch = cpu::run(move || Batch::read(&input, held)).await?;
     token::validate(&batch.token)
         .map_err(|reason| Rejection::Unauthorized(format!("API key is not valid: {reason}")))?;
     if batch.events == 0 {
@@ -152,6 +156,7 @@ async fn accept(
     };
     let writer = state.events.clone();
     cpu::run(move || {
+        let mut batch = batch;
         let sent_at_ms = batch
             .split
             .sent_at
@@ -166,6 +171,10 @@ async fn accept(
                 raw.insert("event".into(), Value::String("$identify".into()));
             }
             let event = parse_event(raw)?;
+            batch
+                .held
+                .take(event.properties.len())
+                .map_err(|_| Rejection::Busy)?;
             if event.name != "$performance_event" {
                 new_events.push(event.into_new_event(
                     project_id,
@@ -188,6 +197,8 @@ async fn accept(
 /// A decoded body, its events found but not read, and its token.
 struct Batch {
     text: String,
+    /// The text and the events made from it, in intake's budget.
+    held: Held,
     split: raw::Split,
     events: usize,
     token: String,
@@ -195,12 +206,14 @@ struct Batch {
 
 impl Batch {
     /// Refuses, in order: an undecodable body, a missing or mixed token, and an event over 1 MiB.
-    fn read(input: &LegacyInput) -> Result<Self, Rejection> {
-        let text = decode::legacy(input, MAX_DECODED_BYTES).map_err(|error| match error {
-            DecodeError::Empty => Rejection::BadRequest("request missing data payload".into()),
-            DecodeError::Invalid(message) => Rejection::BadRequest(message),
-            DecodeError::TooLarge => Rejection::TooLarge("decoded payload too large".into()),
-        })?;
+    fn read(input: &LegacyInput, mut held: Held) -> Result<Self, Rejection> {
+        let text =
+            decode::legacy(input, MAX_DECODED_BYTES, &mut held).map_err(|error| match error {
+                DecodeError::Busy => Rejection::Busy,
+                DecodeError::Empty => Rejection::BadRequest("request missing data payload".into()),
+                DecodeError::Invalid(message) => Rejection::BadRequest(message),
+                DecodeError::TooLarge => Rejection::TooLarge("decoded payload too large".into()),
+            })?;
         let split = raw::split(&text, true).map_err(Rejection::BadRequest)?;
         let (mut events, mut too_large) = (0, false);
         let (mut first, mut mixed) = (None::<String>, false);
@@ -237,6 +250,7 @@ impl Batch {
         }
         Ok(Self {
             text,
+            held,
             split,
             events,
             token,

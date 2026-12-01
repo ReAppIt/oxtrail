@@ -26,7 +26,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// The 403 a non-admin gets, if `user` isn't one.
-fn refuse_non_admin(user: &User) -> Option<Response> {
+pub(super) fn refuse_non_admin(user: &User) -> Option<Response> {
     (!user.is_admin).then(|| {
         problem(
             StatusCode::FORBIDDEN,
