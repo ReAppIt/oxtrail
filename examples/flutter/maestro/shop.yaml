@@ -1,0 +1,20 @@
+# The Flutter shop on a device, tapped through as a person would: CI's devices workflow runs it.
+appId: com.oxtrail.flutter_shop
+---
+- launchApp:
+    clearState: true
+# A debug build starts slowly on an emulator without a GPU.
+- extendedWaitUntil:
+    visible: "Your cart is empty."
+    timeout: 60000
+- tapOn: "Add to cart"
+- assertVisible: "1 in your cart."
+- tapOn: "Add to cart"
+- assertVisible: "2 in your cart."
+- tapOn:
+    id: "email"
+- inputText: "flutter-device@example.com"
+- tapOn: "Sign in"
+- assertVisible: "Signed in as flutter-device@example.com."
+# In the background, posthog-android sends what it has queued.
+- pressKey: Home
