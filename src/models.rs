@@ -18,6 +18,12 @@ pub struct Project {
 
     /// The project's number in Sentry DSNs (`…/<number>`): Sentry's SDKs keep only digits there.
     pub sentry_number: Option<i64>,
+
+    /// Session replay on: the SDKs' remote config asks them to record. Off when unset, as in PostHog.
+    pub session_recording_opt_in: Option<bool>,
+
+    /// Recordings keep browser console logs; on when unset, as in PostHog.
+    pub capture_console_log_opt_in: Option<bool>,
 }
 
 /// One event as an SDK sent it.
@@ -348,4 +354,74 @@ pub struct LogRecord {
     pub trace_id: String,
 
     pub span_id: String,
+}
+
+/// A session's recording, summed over its blocks as PostHog's `session_replay_events` does.
+#[derive(Debug, toasty::Model)]
+#[key(project_id, session_id)]
+#[index(project_id, start_ms)]
+pub struct Recording {
+    pub project_id: uuid::Uuid,
+
+    pub session_id: String,
+
+    pub distinct_id: String,
+
+    /// The first and last event's time; Unix time in milliseconds.
+    pub start_ms: i64,
+    pub end_ms: i64,
+
+    /// The first page or screen the recording shows.
+    pub first_url: Option<String>,
+
+    pub click_count: i64,
+    pub keypress_count: i64,
+    pub mouse_activity_count: i64,
+    pub active_ms: i64,
+    pub console_log_count: i64,
+    pub console_warn_count: i64,
+    pub console_error_count: i64,
+
+    /// Bytes of the stored JSON lines, before compression.
+    pub size: i64,
+    pub event_count: i64,
+    /// Requests that sent it.
+    pub message_count: i64,
+
+    /// `web` or `mobile`.
+    pub snapshot_source: String,
+    pub snapshot_library: Option<String>,
+
+    /// When the last block arrived; Unix time in milliseconds. A recording is ongoing for 5 minutes after.
+    pub received_ms: i64,
+}
+
+/// One request's events of a recording: gzipped JSON lines of `[windowId, event]`.
+#[derive(Debug, toasty::Model)]
+#[index(project_id, session_id)]
+pub struct RecordingBlock {
+    #[key]
+    #[auto]
+    pub id: i64,
+
+    pub project_id: uuid::Uuid,
+
+    pub session_id: String,
+
+    /// The first and last event's time; Unix time in milliseconds.
+    pub first_ms: i64,
+    pub last_ms: i64,
+
+    pub data: Vec<u8>,
+}
+
+/// A user has watched a recording.
+#[derive(Debug, toasty::Model)]
+#[key(project_id, session_id, user_id)]
+pub struct RecordingView {
+    pub project_id: uuid::Uuid,
+
+    pub session_id: String,
+
+    pub user_id: uuid::Uuid,
 }

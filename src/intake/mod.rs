@@ -16,7 +16,7 @@ use axum::Extension;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
-use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::http::{HeaderMap, Method, Uri};
 use axum::response::Response;
 use axum::routing::{MethodRouter, any, get, on, post};
 use tower_http::cors::CorsLayer;
@@ -58,16 +58,14 @@ pub fn routes() -> Router<AppState> {
                 flags::config,
             ),
         )
-        // Not served yet. A browser needs CORS headers on the 404, or posthog-js sees a
-        // network error and retries instead of dropping the replay.
-        .route("/s", any(not_served))
-        .route("/s/", any(not_served))
+        .route("/s", recordings())
+        .route("/s/", recordings())
         .route("/static/{*file}", get(scripts::redirect))
         .layer(CorsLayer::very_permissive())
 }
 
-async fn not_served() -> StatusCode {
-    StatusCode::NOT_FOUND
+fn recordings() -> MethodRouter<AppState> {
+    any(crate::replay::intake).layer(DefaultBodyLimit::max(crate::replay::MAX_BODY_BYTES))
 }
 
 fn legacy(route: v0::Route) -> MethodRouter<AppState> {

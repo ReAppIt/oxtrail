@@ -32,7 +32,10 @@ pub fn routes() -> Router<AppState> {
             get(list_projects_of_organization),
         )
         .route("/api/projects/", get(list_projects).post(create_project))
-        .route("/api/projects/{project}/", get(get_project))
+        .route(
+            "/api/projects/{project}/",
+            get(get_project).patch(update_project),
+        )
         .route("/api/projects/{project}/events/", get(list_events))
         .route("/api/projects/{project}/persons/", get(list_persons))
         .route("/api/projects/{project}/persons/{person}/", get(get_person))
@@ -59,6 +62,8 @@ pub(crate) fn project_json(project: &Project) -> Value {
         "week_start_day": 0,
         "test_account_filters": [],
         "test_account_filters_default_checked": false,
+        "session_recording_opt_in": project.session_recording_opt_in.unwrap_or(false),
+        "capture_console_log_opt_in": project.capture_console_log_opt_in.unwrap_or(true),
         "created_at": iso(project.created_at_ms),
     })
 }
@@ -139,6 +144,55 @@ async fn get_project(
     match find_project(&state, &project).await {
         Ok(project) => Json(project_json(&project)).into_response(),
         Err(response) => response,
+    }
+}
+
+/// What PATCH may change on a project, as PostHog's `projects` API names it.
+#[derive(Deserialize)]
+struct ProjectChanges {
+    name: Option<String>,
+    session_recording_opt_in: Option<bool>,
+    capture_console_log_opt_in: Option<bool>,
+}
+
+async fn update_project(
+    _: CurrentUser,
+    State(state): State<AppState>,
+    Path(project): Path<String>,
+    Json(changes): Json<ProjectChanges>,
+) -> Response {
+    let mut project = match find_project(&state, &project).await {
+        Ok(project) => project,
+        Err(response) => return response,
+    };
+    let name = match changes.name.map(|name| name.trim().to_owned()) {
+        Some(name) if name.is_empty() => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "invalid_input",
+                "The name can't be empty.",
+            );
+        }
+        Some(name) => name,
+        None => project.name.clone(),
+    };
+    let recording = changes
+        .session_recording_opt_in
+        .or(project.session_recording_opt_in);
+    let console = changes
+        .capture_console_log_opt_in
+        .or(project.capture_console_log_opt_in);
+    let mut db = state.db.clone();
+    let updated = toasty::update!(project {
+        name: name,
+        session_recording_opt_in: recording,
+        capture_console_log_opt_in: console,
+    })
+    .exec(&mut db)
+    .await;
+    match updated {
+        Ok(()) => Json(project_json(&project)).into_response(),
+        Err(error) => unavailable(error),
     }
 }
 
@@ -286,7 +340,7 @@ fn event_json(row: &Row) -> Value {
 }
 
 /// PostHog's default: the `email`, `name` or `username` property, else the distinct ID.
-fn display_name(properties: &Map<String, Value>, fallback: &str) -> String {
+pub(crate) fn display_name(properties: &Map<String, Value>, fallback: &str) -> String {
     ["email", "name", "username"]
         .iter()
         .find_map(|key| {

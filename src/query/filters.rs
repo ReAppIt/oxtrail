@@ -50,6 +50,34 @@ impl Sql {
                     column: true,
                 });
             }
+            // Recordings (`recordings r`): PostHog's `type: "recording"` filters.
+            "recording" => {
+                let column = match key {
+                    "duration" => "((r.end_ms - r.start_ms) / 1000)",
+                    "active_seconds" => "(r.active_ms / 1000)",
+                    "inactive_seconds" => {
+                        "max((r.end_ms - r.start_ms) / 1000 - r.active_ms / 1000, 0)"
+                    }
+                    "click_count" => "r.click_count",
+                    "keypress_count" => "r.keypress_count",
+                    "mouse_activity_count" => "r.mouse_activity_count",
+                    "console_log_count" => "r.console_log_count",
+                    "console_warn_count" => "r.console_warn_count",
+                    "console_error_count" => "r.console_error_count",
+                    "snapshot_source" => "r.snapshot_source",
+                    "start_url" => "r.first_url",
+                    other => {
+                        return Err(QueryError::new(format!(
+                            "Recordings can't be filtered by {other:?}."
+                        )));
+                    }
+                };
+                return Ok(Property {
+                    json: column,
+                    path: String::new(),
+                    column: true,
+                });
+            }
             other => {
                 return Err(QueryError::new(format!(
                     "{other} properties aren't supported yet: use event or person properties."

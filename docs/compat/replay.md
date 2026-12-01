@@ -1,0 +1,118 @@
+# Session replay
+
+Taken from PostHog's remote config (`posthog/models/remote_config.py`), capture's recordings route
+(`rust/capture`, MIT, "Copyright (c) 2023 PostHog"), its replay ingestion (`nodejs/src/ingestion/pipelines/
+sessionreplay/`), its session recordings API (`posthog/session_recordings/`), the MCP server's replay tools, and
+the senders: posthog-js 1.456.2, posthog-ios 4.2.1, posthog-android 4.2.2, posthog-react-native 4.88.2 and
+posthog_flutter 6.1.1. Read on 2026-12-01; nothing from PostHog's `ee/`. Oxtrail's code: `src/replay/`, the
+player in `apps/app/src/lib/replay.ts` and `apps/app/src/components/replay-player.tsx`.
+
+## 1. Turning recording on
+
+- A project records when `session_recording_opt_in` is true (off by default, as in PostHog): the dashboard's
+  Settings, or `PATCH /api/projects/:id/` `{"session_recording_opt_in": true}`. `capture_console_log_opt_in`
+  (on by default) keeps browser console logs in recordings.
+- `/array/<token>/config` and `/flags?config=true` then answer `sessionRecording` as PostHog's default for a team
+  with recording on: `{"endpoint": "/s/", "consoleLogRecordingEnabled": <console setting>, "recorderVersion":
+  "v2", "version": 1, "sampleRate": null, "minimumDurationMilliseconds": null, "linkedFlag": null,
+  "networkPayloadCapture": null, "masking": null, "urlTriggers": [], "urlBlocklist": [], "eventTriggers": [],
+  "triggerMatchType": null, "scriptConfig": null, "domains": [], "recordCanvas": false, "canvasFps": null,
+  "canvasQuality": null}`; else `false`. posthog-js records on any object; the mobile SDKs also need their own
+  `sessionReplay` option. The config is cached for 5 minutes (`Cache-Control: public, max-age=300`).
+- posthog-js loads its recorder from `/static/<version>/lazy-recorder.js`, which redirects to npm (intake.md §7),
+  unless the app bundles it (`import "posthog-js/dist/lazy-recorder"`, as `examples/react` does).
+
+## 2. Intake: `/s/` and `/s` (any method)
+
+- Body decoding as legacy capture's, without the second base64 pass: gzip by magic bytes (posthog-js sends gzip as
+  `text/plain` with no hint), `Content-Encoding: gzip` (mobile), `?compression=`, form `data=`. At most 25 MiB on
+  the wire, 100 MiB decoded (413 beyond).
+- A JSON array of `$snapshot` events, or one event. The first event gives the token (top-level `token`, `$token`
+  or `api_key`, else `properties.token`), `distinct_id` (top-level, else `properties.distinct_id`), `$session_id`,
+  `$window_id` (default: the session id), `$snapshot_source` (default `web`) and `$lib` (default: the User-Agent's
+  product when it names `posthog`). Every event's `$snapshot_data` (an array, or one object) joins the request's
+  events.
+- Answers, worded as PostHog's capture words them:
+
+| Status | Body | When |
+|---|---|---|
+| 200 | `{"status":"Ok"}` | stored, or the token belongs to no project (dropped) |
+| 204 | empty | the same with `?beacon=1` |
+| 400 | `request holds no event` | `[]` |
+| 400 | `event submitted without a distinct_id` | none, or empty |
+| 400 | `replay event submitted without session id` | no `$session_id` |
+| 400 | `replay event has invalid session id` | not a string of 1 to 70 `[A-Za-z0-9-]` |
+| 400 | `replay event submitted without snapshot data` | an event without `$snapshot_data` |
+| 400 | `failed to parse request: …` | undecodable |
+| 401 | `event submitted without an api_key`, `API key is not valid: …` | |
+| 503 | `transient error, please retry` | the writer can't take it now; SDKs retry |
+
+- Events kept, as PostHog's ingestion keeps them: objects with a numeric `timestamp` above 0, within 7 days of
+  now. With a `sent_at` (posthog-js puts it in each event; else `?_=`/`?sent_at=` in ms), timestamps are shifted by
+  the clock skew rounded to 5 minutes. A request left with no events is answered 200 and stores nothing.
+- Each request is one **block**: gzipped JSON lines `[windowId, event]`, events as sent (posthog-js's
+  `cv: "2024-10"` fields stay packed). Blocks are written by the events writer, between event batches, and the
+  answer waits until the block is stored.
+
+## 3. Per-recording summary
+
+Each block adds to its recording, as PostHog's `session_replay_events` sums blocks:
+
+| Field | From |
+|---|---|
+| start, end | min and max event `timestamp` |
+| `start_url` | the earliest block's first `data.href`, or `data.payload.href` of a custom event other than `$json_ld`; trimmed, ≤ 4 KiB |
+| `click_count` | incremental (3) mouse interactions (source 2) of type click, double click, context menu or touch end |
+| `keypress_count` | incremental inputs (source 5) |
+| `mouse_activity_count` | incremental mouse moves, mouse interactions and touch moves (sources 1, 2, 6) |
+| active time | PostHog's segmenter per block: incremental events of sources 1–7 and 12 are active; a segment breaks after 5 s without one; each active segment counts at least 1 ms |
+| console counts | `rrweb/console@1` plugin events: `warn`/`countReset` → warn, `error`/`assert` → error, others → log; only while `capture_console_log_opt_in` is on |
+| size, event and message counts | bytes of the block's lines, events, requests |
+| source, library, distinct id | the first block's |
+
+## 4. Reading: `/api/projects/:id/session_recordings/` (also under `/api/environments/`)
+
+- `GET …/` lists recordings: `{"results": [...], "has_next", "version": 4, "next_cursor"?}`. Query parameters are
+  JSON-decoded when they parse, as PostHog reads them; an unknown one is a 400. Supported: `date_from` (`-3d` by
+  default) and `date_to` on the start, `limit` (50), `offset`, or `after` with the previous `next_cursor`
+  (base64 of `{"order_value", "secondary_value"}`), `order` (`start_time`, `duration`, `recording_duration`,
+  `active_seconds`, `inactive_seconds`, `console_error_count`, `click_count`, `keypress_count`,
+  `mouse_activity_count`, `activity_score`, `recording_ttl`) and `order_direction` (`DESC`), `session_ids`,
+  `person_uuid`, `distinct_ids`, `properties` (person properties, and `type: "recording"` keys `duration`,
+  `active_seconds`, `inactive_seconds`, the counts, `snapshot_source`, `start_url`) joined by `operand`, and
+  `having_predicates`. Accepted and ignored: `filter_test_accounts`, `hide_viewed_recordings`,
+  `event_match_scope`, `comment_text`, `session_recording_id`, `user_modified_filters`, `experiment_exposure`,
+  `modifiers`, `tags`. `events`, `actions` and `console_log_filters` with items are a 400: not filtered yet.
+- A recording: `id`, `distinct_id`, `viewed` (by you), `viewers` (others' emails), `recording_duration`,
+  `active_seconds`, `inactive_seconds`, `start_time`, `end_time`, the counts, `start_url` (≤ 512 characters),
+  `person` (`{id, uuid, name, distinct_ids (≤ 10), properties, created_at, last_seen_at: null}`, or for a distinct
+  id with no person `{id: null, uuid: uuid5(932979b4-…, "<project>:<distinct_id>"), name: null, distinct_ids:
+  [distinct_id], properties: {}, created_at: null}`), `snapshot_source`, `snapshot_library`, `ongoing` (a block in
+  the last 5 minutes), `activity_score` (PostHog's formula, 0 to 100; `null` on a single recording),
+  `external_references: []`, `matches_filters: true`, `total_size`, `event_count`. `retention_period_days`,
+  `expiry_time` and `recording_ttl` are `null`: Oxtrail keeps recordings until they're deleted.
+- `GET …/:id/` one recording, 404 `Recording not found`. `PATCH …/:id/` `{"viewed": true}` marks it watched
+  (`{"success": true}`; `analyzed` is accepted). `GET …/:id/viewed/` `{"viewed", "other_viewers"}`.
+- `DELETE …/:id/` 204; `POST …/bulk_delete/` `{"session_recording_ids": [1..100]}` →
+  `{"success", "deleted_count", "total_requested", "failed_ids"}`. Deletes go through the writer too.
+- `GET …/:id/snapshots/` lists blocks: `{"sources": [{"source": "blob_v2", "start_timestamp", "end_timestamp",
+  "blob_key": "<index>"}], "replay_proxy_token": null, "block_token": null, "block_token_expires_at": null}`.
+  `?source=blob_v2&start_blob_key=A&end_blob_key=B` (inclusive, at most 100 blocks) answers the blocks' JSON lines
+  as `application/jsonl`. Deviation: `decompress=false` is answered the same way, not as PostHog's length-prefixed
+  snappy blocks; PostHog's player falls back to plain lines.
+- `GET …/:id/console_logs/` `{"results": [{timestamp, level (info, warn, error), message (≤ 3000 characters),
+  truncated}], "has_more", "console_log_capture_enabled", "logs_expired": false}`; `level` (comma list), `after`,
+  `before`, `limit` (100, ≤ 500), `offset`.
+- `POST /api/(projects|environments)/:id/query/` with `{"query": {"kind": "RecordingsQuery", ...}}` runs the same
+  list for PostHog's MCP server, with `next_cursor` (or `null`), `query`, `is_cached`, `last_refresh`, `timezone`.
+
+## 5. Playback in the dashboard
+
+- posthog-js's own rrweb (`posthog-js/dist/rrweb`, MIT), as PostHog's player uses it, loaded only on the player page.
+- Before replaying: `cv: "2024-10"` fields are unpacked (each character one gzip byte; full snapshot `data`,
+  mutation `adds`, `removes`, `texts`, `attributes`, style sheet `adds`, `removes`).
+- Mobile recordings are screenshots (every current mobile SDK sends `type: "screenshot"` wireframes): each frame,
+  or each mutation of frames, becomes a page holding the images where the SDK drew them, and touches point at it.
+  This is Oxtrail's own transform, not PostHog's wireframe transformer.
+- Not yet: replay filters by events or console logs, playlists, comments, network requests in the player, and the
+  device checks of mobile recordings (plan step 9).

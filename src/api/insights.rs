@@ -785,6 +785,8 @@ async fn dashboard_json(state: &AppState, dashboard: &Dashboard, compute: bool) 
         api_token: String::new(),
         created_at_ms: 0,
         sentry_number: None,
+        session_recording_opt_in: None,
+        capture_console_log_opt_in: None,
     };
     let (context, insights) = match (
         context(&mut db, &project).await,

@@ -245,11 +245,11 @@ async fn browser_preflight_and_replay_route() {
         "true"
     );
 
-    // Browsers must see a plain answer, never a CORS failure: replay isn't served yet, and
+    // Browsers must see a plain answer, never a CORS failure: an empty recording is refused, and
     // posthog-js's lazy-loaded scripts are redirected to npm.
     let npm = "https://cdn.jsdelivr.net/npm/posthog-js@";
     for (method, path, status, location) in [
-        (Method::POST, "/s/", StatusCode::NOT_FOUND, None),
+        (Method::POST, "/s/", StatusCode::BAD_REQUEST, None),
         (
             Method::GET,
             "/static/1.456.2/surveys.js",

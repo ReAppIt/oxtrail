@@ -14,7 +14,10 @@ property-update logic, and the person UUID namespace. `src/errors/mod.rs`
 adapts cymbal (`rust/cymbal`, "Copyright (c) 2023 PostHog"): frame resolution
 without symbol files, the V2 fingerprint and the properties written back on
 exceptions. `src/logs/mod.rs` adapts capture-logs (`rust/capture-logs`, same
-notice): token rules, body decoding and the log row. Nothing comes from
+notice): token rules, body decoding and the log row. `src/replay/mod.rs` adapts
+capture's recordings rules (`rust/capture`) and the replay ingestion's block
+summary and activity segmenter (`nodejs/src/ingestion/pipelines/sessionreplay/`).
+Nothing comes from
 PostHog's `ee/` directory, which is not under this license.
 
 ```text

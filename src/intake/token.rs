@@ -60,6 +60,15 @@ impl ProjectTokens {
         }
     }
 
+    /// The project with this token, settings included, or `None` when there is none.
+    pub async fn project(&self, token: &str) -> toasty::Result<Option<Project>> {
+        let Some(id) = self.project_id(token).await? else {
+            return Ok(None);
+        };
+        let mut db = self.db.clone();
+        Project::filter_by_id(id).first().exec(&mut db).await
+    }
+
     /// The project with this token, or `None` when there is none.
     pub async fn project_id(&self, token: &str) -> toasty::Result<Option<uuid::Uuid>> {
         if let Some(id) = self
