@@ -37,8 +37,10 @@ enum ProjectCommand {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
-        // Plain text in containers: log viewers show colour codes as noise.
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
+        // On stderr, so command output (a new project's token) stays clean on stdout. Plain text in
+        // containers: log viewers show colour codes as noise.
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )

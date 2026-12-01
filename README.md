@@ -127,7 +127,13 @@ apps would:
 OXTRAIL_HOST=http://localhost:8000 OXTRAIL_TOKEN=phc_... vp -C examples/node run start
 # posthog-js in a React page, on port 5174
 VITE_OXTRAIL_HOST=http://localhost:8000 VITE_OXTRAIL_TOKEN=phc_... vp -C examples/react dev
+# posthog-ios, built for macOS (no simulator): the shop's features run once
+OXTRAIL_HOST=http://localhost:8000 OXTRAIL_TOKEN=phc_... swift run --package-path examples/ios shop-runner
 ```
+
+The mobile examples keep what the app does in shared code (`ShopFeatures` for
+iOS), so a headless runner drives it today and the app itself on a simulator
+or emulator later, for session replay.
 
 The portal checks run each example and then find what it sent in the
 dashboard.
