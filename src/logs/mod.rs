@@ -423,9 +423,11 @@ async fn export(
     if let Some(project) = project {
         let now_us = jiff::Timestamp::now().as_microsecond();
         let rows = rows(project, request, now_us);
-        if let Err(problem) = store(&state.db, rows).await {
-            tracing::error!(%problem, "storing logs failed");
-            return error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error");
+        if state.events.store_logs(rows).await.is_err() {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Logs can't be stored now: try again later",
+            );
         }
     }
     let protobuf = headers
@@ -445,11 +447,8 @@ async fn export(
     Json(json!({})).into_response()
 }
 
-async fn store(db: &toasty::Db, rows: Vec<LogRecord>) -> toasty::Result<()> {
-    if rows.is_empty() {
-        return Ok(());
-    }
-    let mut db = db.clone();
+/// Writes `rows` in one transaction; only the event writer calls it, so logs never race events.
+pub(crate) async fn store(db: &mut toasty::Db, rows: &[LogRecord]) -> toasty::Result<()> {
     let mut tx = db.transaction().await?;
     for row in rows {
         toasty::create!(LogRecord {
@@ -457,17 +456,17 @@ async fn store(db: &toasty::Db, rows: Vec<LogRecord>) -> toasty::Result<()> {
             project_id: row.project_id,
             timestamp_us: row.timestamp_us,
             observed_us: row.observed_us,
-            body: row.body,
-            severity_text: row.severity_text,
+            body: row.body.clone(),
+            severity_text: row.severity_text.clone(),
             severity_number: row.severity_number,
-            service_name: row.service_name,
-            attributes: row.attributes,
-            resource_attributes: row.resource_attributes,
-            resource_fingerprint: row.resource_fingerprint,
-            instrumentation_scope: row.instrumentation_scope,
-            event_name: row.event_name,
-            trace_id: row.trace_id,
-            span_id: row.span_id,
+            service_name: row.service_name.clone(),
+            attributes: row.attributes.clone(),
+            resource_attributes: row.resource_attributes.clone(),
+            resource_fingerprint: row.resource_fingerprint.clone(),
+            instrumentation_scope: row.instrumentation_scope.clone(),
+            event_name: row.event_name.clone(),
+            trace_id: row.trace_id.clone(),
+            span_id: row.span_id.clone(),
         })
         .exec(&mut tx)
         .await?;

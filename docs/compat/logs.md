@@ -13,8 +13,9 @@ Taken from PostHog's logs intake (`rust/capture-logs`, MIT, "Copyright (c) 2023 
 - Body: OTLP protobuf (`ExportLogsServiceRequest`), else OTLP/JSON, else JSON lines of requests, whatever the
   `Content-Type`. Gzip by `Content-Encoding`, by posthog-js's `?compression=gzip-js`, or by gzip's magic bytes;
   `deflate` too; other encodings → 415. Over 2 MiB, before or after decompression → 413. Undecodable → 400.
-- Answer: 200 with an empty `application/x-protobuf` body for protobuf requests, `{}` otherwise. CORS mirrors
-  the origin, for browsers.
+- Answer, once the rows are stored: 200 with an empty `application/x-protobuf` body for protobuf requests, `{}`
+  otherwise. When they can't be stored now, 503, which the SDKs retry. The rows go through the writer that
+  stores events, between event batches. CORS mirrors the origin, for browsers.
 - One row per log record: `timestamp` (from `timeUnixNano`; 0 means now; more than 24 hours off means now, the
   original kept in the attribute `posthog.original_timestamp`), `observed_timestamp` (when received), `body` (a
   string as is, anything else as JSON text), `severity_text`/`severity_number` (a number above 0 decides: 1–4 trace,

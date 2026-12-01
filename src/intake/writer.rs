@@ -3,14 +3,14 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use super::spool::{self, Spool};
 
 use crate::errors::ExceptionStep;
 use crate::errors::store::Linked;
-use crate::models::Event;
+use crate::models::{Event, LogRecord};
 use crate::persons::PersonStep;
 use crate::persons::store::{self, EventRef};
 
@@ -38,10 +38,11 @@ pub struct NewEvent {
 #[derive(Debug, PartialEq, Eq)]
 pub struct QueueFull;
 
-/// Hands events to the one task that writes them, in batches.
+/// Hands events, in batches, and logs to the one task that writes the database's big tables.
 #[derive(Clone)]
 pub struct EventWriter {
     sender: mpsc::Sender<Queued>,
+    logs: mpsc::Sender<Logs>,
     spool: Option<Arc<Mutex<Spool>>>,
 }
 
@@ -50,6 +51,15 @@ struct Queued {
     event: NewEvent,
     segment: Option<u64>,
 }
+
+/// Log rows to write, and the request waiting to hear they were.
+struct Logs {
+    rows: Vec<LogRecord>,
+    stored: oneshot::Sender<Result<(), QueueFull>>,
+}
+
+/// Log requests waiting for the writer; more answer 503.
+const LOG_REQUESTS: usize = 64;
 
 impl EventWriter {
     /// Starts the writer task with the queue in memory only. It ends once every `EventWriter`
@@ -75,8 +85,16 @@ impl EventWriter {
         spool: Option<Arc<Mutex<Spool>>>,
     ) -> (Self, JoinHandle<()>) {
         let (sender, receiver) = mpsc::channel(capacity);
-        let task = tokio::spawn(run(db, receiver, spool.clone()));
-        (Self { sender, spool }, task)
+        let (logs, log_receiver) = mpsc::channel(LOG_REQUESTS);
+        let task = tokio::spawn(run(db, receiver, log_receiver, spool.clone()));
+        (
+            Self {
+                sender,
+                logs,
+                spool,
+            },
+            task,
+        )
     }
 
     /// Queues all of `events` or none of them.
@@ -102,6 +120,18 @@ impl EventWriter {
             permit.send(Queued { event, segment });
         }
         Ok(())
+    }
+
+    /// Writes `rows` between event batches and waits until they are stored.
+    pub async fn store_logs(&self, rows: Vec<LogRecord>) -> Result<(), QueueFull> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let (stored, done) = oneshot::channel();
+        self.logs
+            .try_send(Logs { rows, stored })
+            .map_err(|_| QueueFull)?;
+        done.await.unwrap_or(Err(QueueFull))
     }
 }
 
@@ -138,40 +168,78 @@ pub async fn recover(db: &mut toasty::Db, dir: &Path) -> anyhow::Result<usize> {
     Ok(fresh.len())
 }
 
-/// Writes batches in order. A failed batch is retried with backoff, never dropped, so a full
-/// queue makes intake answer 503 meanwhile; after [`ATTEMPTS`] it's written one event at a time.
+/// Writes event batches in order, and log requests between them. A failed batch is retried with
+/// backoff, never dropped, so a full queue makes intake answer 503 meanwhile; after [`ATTEMPTS`]
+/// it's written one event at a time.
 async fn run(
     mut db: toasty::Db,
     mut receiver: mpsc::Receiver<Queued>,
+    mut logs: mpsc::Receiver<Logs>,
     spool: Option<Arc<Mutex<Spool>>>,
 ) {
     let mut batch = Vec::with_capacity(MAX_BATCH);
-    while receiver.recv_many(&mut batch, MAX_BATCH).await > 0 {
-        if let Some(spool) = &spool
-            && let Err(error) = lock(spool).sync()
-        {
-            tracing::warn!(%error, "could not flush the spool");
-        }
-        write_with_retries(&mut db, &batch).await;
-        if let Some(spool) = &spool {
-            let mut stored: HashMap<u64, u64> = HashMap::new();
-            for queued in &batch {
-                if let Some(segment) = queued.segment {
-                    *stored.entry(segment).or_default() += 1;
+    loop {
+        tokio::select! {
+            biased;
+            Some(request) = logs.recv() => {
+                let stored = store_logs(&mut db, request.rows).await;
+                let _ = request.stored.send(stored);
+            }
+            count = receiver.recv_many(&mut batch, MAX_BATCH) => {
+                if count == 0 {
+                    break;
                 }
-            }
-            let mut spool = lock(spool);
-            for (segment, count) in stored {
-                spool.stored(segment, count);
+                write_events(&mut db, &batch, spool.as_deref()).await;
+                batch.clear();
             }
         }
-        batch.clear();
     }
     if let Some(spool) = &spool
         && let Err(error) = lock(spool).close_current()
     {
         tracing::warn!(%error, "could not close the spool");
     }
+}
+
+async fn write_events(db: &mut toasty::Db, batch: &[Queued], spool: Option<&Mutex<Spool>>) {
+    if let Some(spool) = spool
+        && let Err(error) = lock(spool).sync()
+    {
+        tracing::warn!(%error, "could not flush the spool");
+    }
+    write_with_retries(db, batch).await;
+    if let Some(spool) = spool {
+        let mut stored: HashMap<u64, u64> = HashMap::new();
+        for queued in batch {
+            if let Some(segment) = queued.segment {
+                *stored.entry(segment).or_default() += 1;
+            }
+        }
+        let mut spool = lock(spool);
+        for (segment, count) in stored {
+            spool.stored(segment, count);
+        }
+    }
+}
+
+/// Tries of a log request before it's refused, so the SDK sends it again later.
+const LOG_ATTEMPTS: u32 = 3;
+
+async fn store_logs(db: &mut toasty::Db, rows: Vec<LogRecord>) -> Result<(), QueueFull> {
+    let mut delay = Duration::from_millis(100);
+    for attempt in 1..=LOG_ATTEMPTS {
+        match crate::logs::store(db, &rows).await {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                tracing::error!(%error, attempt, count = rows.len(), "storing logs failed");
+                if attempt < LOG_ATTEMPTS {
+                    tokio::time::sleep(delay).await;
+                    delay *= 2;
+                }
+            }
+        }
+    }
+    Err(QueueFull)
 }
 
 /// Tries of a whole batch before it's written event by event.
