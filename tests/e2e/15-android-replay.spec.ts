@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { type Page, expect, test } from "@playwright/test";
 
-import { createProject, signIn } from "./admin.ts";
+import { createProject, signIn, waitForEvent } from "./admin.ts";
 
 const project = fileURLToPath(new URL("../../examples/android/", import.meta.url));
 
@@ -44,14 +44,8 @@ test("posthog-android on an emulator: its screenshots play as a recording", asyn
   });
 
   await tab(page, "Events").click();
-  await expect
-    .soft(async () => {
-      await page.reload();
-      await expect(page.getByRole("button", { name: "$identify", exact: true })).toBeVisible({
-        timeout: 1_000,
-      });
-    })
-    .toPass({ timeout: 60_000 });
+  await waitForEvent(page, "add_to_cart");
+  await waitForEvent(page, "$identify");
 
   await tab(page, "Replays").click();
   const row = page.getByRole("row").filter({ hasText: "com.oxtrail.shop.MainActivity" });
@@ -60,7 +54,7 @@ test("posthog-android on an emulator: its screenshots play as a recording", asyn
     await expect(row).toBeVisible({ timeout: 1_000 });
   }).toPass({ timeout: 120_000 });
   // The recording started anonymously; identify made it the person's.
-  await expect.soft(row).toContainText("android-device@example.com");
+  await expect(row).toContainText("android-device@example.com");
   await row.getByRole("link").click();
   await expect(page.getByText("posthog-android", { exact: true })).toBeVisible();
   await expect(page.frameLocator(".replay-screen iframe").locator("img").first()).toBeVisible();

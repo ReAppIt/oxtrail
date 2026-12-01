@@ -5,11 +5,12 @@ appId: com.oxtrail.shop
     clearState: true
 - tapOn: "Add to cart"
 - tapOn: "Add to cart"
+- assertVisible: "2 in your cart."
 - tapOn:
     id: "email"
 - inputText: "android-device@example.com"
 - tapOn:
     id: "sign_in"
-- waitForAnimationToEnd
+- assertVisible: "Signed in as android-device@example.com."
 # In the background, posthog-android sends what it has queued.
 - pressKey: Home
