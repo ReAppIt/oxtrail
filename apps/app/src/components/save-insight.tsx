@@ -37,7 +37,7 @@ export function SaveInsight({
   );
 
   return (
-    <section aria-labelledby="save-heading" className="grid gap-3 border p-4">
+    <section aria-labelledby="save-heading" className="grid gap-3 rounded-lg border p-4">
       <h2 id="save-heading" className="font-medium">
         Save as an insight
       </h2>

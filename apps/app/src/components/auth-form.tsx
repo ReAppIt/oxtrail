@@ -120,7 +120,7 @@ export function useAuthSubmit(
       ref={summary}
       role="alert"
       tabIndex={-1}
-      className="mb-6 flex items-start gap-2 border border-destructive/40 bg-destructive/5 p-3 text-sm outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      className="mb-6 flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-sm outline-none focus-visible:ring-1 focus-visible:ring-ring"
     >
       <CircleAlert aria-hidden className="mt-0.5 size-4 shrink-0 text-destructive" />
       <span>{failure.message}</span>

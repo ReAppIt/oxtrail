@@ -22,7 +22,7 @@ function Insights() {
             to={view.to}
             params={{ projectId }}
             activeOptions={{ exact: view.exact, includeSearch: false }}
-            className="border px-3 py-1 text-muted-foreground"
+            className="rounded-md border px-3 py-1 text-muted-foreground"
             activeProps={{
               className: "border-primary bg-primary text-primary-foreground",
               "aria-current": "page",

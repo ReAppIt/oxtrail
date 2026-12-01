@@ -55,7 +55,7 @@ function ApiKeys() {
           </Button>
         </form>
         {created ? (
-          <div className="grid gap-2 border p-3 text-sm">
+          <div className="grid gap-2 rounded-lg border p-3 text-sm">
             <p>Copy it now: it won't be shown again.</p>
             <code className="block bg-muted px-2 py-1 text-xs break-all">{created}</code>
             <div>

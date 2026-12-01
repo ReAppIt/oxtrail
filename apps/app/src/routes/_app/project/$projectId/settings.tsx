@@ -16,7 +16,7 @@ function Settings() {
   const { project: current } = project.useLoaderData();
   const host = window.location.origin;
   return (
-    <div className="grid max-w-3xl gap-8">
+    <div className="grid max-w-3xl grid-cols-[minmax(0,1fr)] gap-8">
       <section aria-labelledby="token">
         <h2 id="token" className="text-lg font-semibold">
           Project token
@@ -25,7 +25,7 @@ function Settings() {
           PostHog's SDKs send with this token as their API key. It's not a secret: it only allows
           sending events.
         </p>
-        <code className="mt-3 block border bg-muted px-3 py-2 text-xs break-all">
+        <code className="mt-3 block rounded-md border bg-muted px-3 py-2 text-xs break-all">
           {current.api_token}
         </code>
       </section>
@@ -37,11 +37,11 @@ function Settings() {
           Use PostHog's official SDK unchanged, with this Oxtrail as its host.
         </p>
         <h3 className="mt-4 text-sm font-semibold">Web (posthog-js)</h3>
-        <pre className="mt-2 overflow-x-auto border bg-muted px-3 py-2 text-xs">
+        <pre className="mt-2 overflow-x-auto rounded-md border bg-muted px-3 py-2 text-xs">
           {`posthog.init("${current.api_token}", { api_host: "${host}" });`}
         </pre>
         <h3 className="mt-4 text-sm font-semibold">Node.js (posthog-node)</h3>
-        <pre className="mt-2 overflow-x-auto border bg-muted px-3 py-2 text-xs">
+        <pre className="mt-2 overflow-x-auto rounded-md border bg-muted px-3 py-2 text-xs">
           {`new PostHog("${current.api_token}", { host: "${host}" });`}
         </pre>
       </section>
@@ -55,7 +55,7 @@ function Settings() {
             Sentry's SDKs send their errors here with this DSN; they join PostHog's in the same
             issues. Their other data is accepted and dropped.
           </p>
-          <code className="mt-3 block border bg-muted px-3 py-2 text-xs break-all">
+          <code className="mt-3 block rounded-md border bg-muted px-3 py-2 text-xs break-all">
             {dsn(host, current.api_token, current.sentry_number)}
           </code>
         </section>

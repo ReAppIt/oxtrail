@@ -11,6 +11,11 @@
   pointer-events: none;
 }
 
+/* rrweb places the pointer with inline left and top once the recording moves it. */
+.replay-screen .replayer-mouse:not([style*="left"]) {
+  display: none;
+}
+
 .replay-screen .replayer-mouse {
   position: absolute;
   width: 16px;
