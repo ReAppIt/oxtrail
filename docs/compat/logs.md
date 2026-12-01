@@ -4,7 +4,7 @@ Taken from PostHog's logs intake (`rust/capture-logs`, MIT, "Copyright (c) 2023 
 (`products/logs/backend/`), its logs retention (`posthog/models/team/logs_retention.py`, the team serializer,
 `nodejs/src/logs/`, the `logs34` table), the MCP server's logs tools, and the senders: posthog-js and the native
 SDKs' `captureLog`, and Convex's PostHog log stream. Read on 2026-12-01. Oxtrail's code: `src/logs/`,
-`src/retention.rs`.
+`src/retention.rs`. Checked with PostHog's MCP server in `tests/mcp`.
 
 ## 1. Intake: `POST /i/v1/logs` (also `/i/v1/logs/`, `/v1/logs`)
 

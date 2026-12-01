@@ -21,7 +21,7 @@ const LIFETIME_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/invites/", get(list).post(create))
-        .route("/api/invites/check", get(check))
+        .route("/api/invites/check/", get(check))
         .route("/api/invites/{id}/", delete(revoke))
 }
 

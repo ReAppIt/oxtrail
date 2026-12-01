@@ -13,7 +13,7 @@ const MAX_KEYS: usize = 100_000;
 
 /// The limits Oxtrail applies, PostHog's unless a test sets others.
 pub struct Limits {
-    /// Failed sign-ins per account and per client address (PostHog: `AXES_FAILURE_LIMIT`, cool-off).
+    /// Failed sign-ins per client address (PostHog: `AXES_FAILURE_LIMIT`, cool-off).
     pub sign_in: Lockout,
     /// Sign-up attempts per client address, invitations included (`SignupAttemptIPThrottle`).
     pub sign_up: Rate,

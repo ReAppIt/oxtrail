@@ -58,9 +58,9 @@ impl Setup {
                 Some(json!({ "name": "Shop" })),
             )
             .await;
-        setup.project = project["id"].as_str().unwrap().to_owned();
+        setup.project = project["id"].to_string();
         setup.token = project["api_token"].as_str().unwrap().to_owned();
-        setup.number = project["sentry_number"].as_i64().unwrap();
+        setup.number = project["id"].as_i64().unwrap();
         setup
     }
 
@@ -434,7 +434,7 @@ async fn decoded_bytes_count_against_the_budget() {
 }
 
 #[tokio::test]
-async fn property_names_come_from_a_byte_bounded_sample() {
+async fn property_names_are_kept_from_every_event_whatever_its_size() {
     let setup = Setup::new().await;
     let old = json!({ "api_key": setup.token, "batch": [{ "event": "old", "distinct_id": "d",
         "timestamp": "2026-01-01T00:00:00Z", "properties": { "old_key": 1 } }] });
@@ -442,7 +442,8 @@ async fn property_names_come_from_a_byte_bounded_sample() {
         setup.send(post("/batch/", old.to_string())).await.0,
         StatusCode::OK
     );
-    // The review's suspicion: the newest events, each near the 1 MiB limit, filling the sample.
+    // The review's suspicion, when names came from a sample of events: the newest events near the
+    // 1 MiB limit filled it. Stored definitions keep every name and read no events.
     for _ in 0..5 {
         let (status, _) = setup
             .send(post("/batch/", padded_batch(&setup.token, 8, 1_000_000)))
@@ -469,7 +470,7 @@ async fn property_names_come_from_a_byte_bounded_sample() {
         .map(|definition| definition["name"].as_str().unwrap())
         .collect();
     assert!(names.contains(&"pad"), "{names:?}");
-    assert!(!names.contains(&"old_key"), "{names:?}");
+    assert!(names.contains(&"old_key"), "{names:?}");
 }
 
 #[tokio::test]

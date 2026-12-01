@@ -109,18 +109,47 @@ describe("bootstrap", () => {
     }
   });
 
-  test.fails("project-get — waits for GET /api/organizations/:org/projects/:id/", () =>
-    answers("project-get", {}, "Shop"));
-
-  test.fails("switch-project — waits for numeric project ids (sentry_number as id)", async () => {
-    const listed = oxtrailSaid(await call("projects-get"), /\/projects\/$/);
-    const shop = listed.results.find((project: { name: string }) => project.name === "Shop");
-    await answers("switch-project", { projectId: shop.id }, "Switched to project");
+  test("project-get", async () => {
+    const answer = await answers("project-get", {}, "Shop");
+    expect(answer.text).toMatch("autocapture_exceptions_opt_in: true");
   });
 
-  test.fails("project-get by id — waits for numeric project ids and the org-scoped route", async () => {
+  test("switch-project", async () => {
     const listed = oxtrailSaid(await call("projects-get"), /\/projects\/$/);
-    await answers("project-get", { id: listed.results[0].id }, "api_token");
+    const shop = listed.results.find((project: { name: string }) => project.name === "Shop");
+    const answer = await answers("switch-project", { projectId: shop.id }, "Switched to project");
+    expect(answer.text).not.toMatch("Products not enabled: exception autocapture");
+  });
+
+  test("switch-project between two projects by number", async () => {
+    const { project: shop, blog } = harness.seed;
+    expect([shop, blog]).toEqual([1, 2]);
+    try {
+      await answers("switch-project", { projectId: blog }, `Switched to project ${blog}`);
+      const empty = await answers("insights-list", {});
+      expect(empty.exchanges.map(({ path }) => path)).toContain(`/api/projects/${blog}/insights/`);
+      expect(empty.text).not.toMatch("Pageviews");
+    } finally {
+      await answers("switch-project", { projectId: shop }, `Switched to project ${shop}`);
+    }
+    const back = await answers("insights-list", {}, "Pageviews");
+    expect(back.exchanges.map(({ path }) => path)).toContain(`/api/projects/${shop}/insights/`);
+  });
+
+  test("project-get by id", async () => {
+    const listed = oxtrailSaid(await call("projects-get"), /\/projects\/$/);
+    await answers("project-get", { id: listed.results[1].id }, "Blog", "api_token");
+  });
+
+  test("project-settings-update", async () => {
+    const answer = await answers(
+      "project-settings-update",
+      { id: harness.seed.blog, name: "Blog posts" },
+      "Blog posts",
+    );
+    expect(answer.exchanges.map(({ method, path }) => `${method} ${path}`)).toContain(
+      `PATCH /api/organizations/${harness.seed.organization}/projects/${harness.seed.blog}/`,
+    );
   });
 });
 
@@ -131,34 +160,96 @@ describe("persons", () => {
 });
 
 describe("event and property definitions", () => {
-  test.fails("event-definition-get — waits for GET event_definitions/by_name/?name=", async () => {
+  test("event-definition-get", async () => {
     const answer = await answers("event-definition-get", { eventName: "$pageview" }, "$pageview");
     expect(answer.text).not.toMatch("found: false");
   });
 
-  test.fails("event-definition-update — waits for by_name and PATCH event_definitions/:id/ with stored metadata", () =>
-    answers(
+  test("event-definition-get for an event never seen", async () => {
+    const answer = await call("event-definition-get", { eventName: "refund" });
+    expect(answer.text).toMatch("found: false");
+  });
+
+  test("event-definition-update", async () => {
+    await answers(
       "event-definition-update",
       { eventName: "purchase", data: { description: "An order was paid", tags: ["checkout"] } },
       "An order was paid",
-    ));
+    );
+    await answers(
+      "event-definition-get",
+      { eventName: "purchase" },
+      "An order was paid",
+      "checkout",
+    );
+  });
 
-  test.fails("property-definition-update — waits for ?properties= and PATCH property_definitions/:id/", () =>
-    answers(
+  test("event-definition-create", async () => {
+    await answers(
+      "event-definition-create",
+      { eventName: "refund", data: { description: "Money went back", verified: true } },
+      "Money went back",
+    );
+    const again = await call("event-definition-create", { eventName: "refund" });
+    expect(again.isError).toBe(true);
+    expect(again.text).toMatch("already exists");
+  });
+
+  test("property-definition-update", async () => {
+    const answer = await answers(
       "property-definition-update",
       { propertyName: "price", data: { description: "Unit price" } },
       "Unit price",
-    ));
+    );
+    const found = oxtrailSaid(answer, /\/property_definitions\/\?/);
+    expect(found.results.map((property: { name: string }) => property.name)).toEqual(["price"]);
+  });
 
-  test.fails("read-data-schema events — waits for POST mcp_tools/read_taxonomy/", () =>
-    answers("read-data-schema", { query: { kind: "events" } }, "purchase"));
+  test("read-data-schema events", () =>
+    answers("read-data-schema", { query: { kind: "events" } }, "purchase", "Money went back"));
 
-  test.fails("read-data-schema event_properties — waits for POST mcp_tools/read_taxonomy/", () =>
+  test("read-data-schema event_properties", () =>
     answers(
       "read-data-schema",
       { query: { kind: "event_properties", event_name: "purchase" } },
-      "price",
+      "price: Numeric",
+      "Unit price",
     ));
+
+  test("read-data-schema person properties", () =>
+    answers(
+      "read-data-schema",
+      { query: { kind: "entity_properties", entity: "person" } },
+      "email",
+    ));
+
+  test("read-data-schema event_property_values", () =>
+    answers(
+      "read-data-schema",
+      {
+        query: {
+          kind: "event_property_values",
+          event_name: "$pageview",
+          property_name: "$browser",
+        },
+      },
+      "Chrome (9)",
+    ));
+
+  test("read-data-schema entity_property_values", () =>
+    answers(
+      "read-data-schema",
+      { query: { kind: "entity_property_values", entity: "person", property_name: "email" } },
+      "alice@example.com",
+    ));
+
+  test("read-data-schema for actions says Oxtrail has none", async () => {
+    const answer = await call("read-data-schema", {
+      query: { kind: "action_properties", action_id: 1 },
+    });
+    expect(answer.isError).toBe(true);
+    expect(answer.text).toMatch("Oxtrail has no actions yet");
+  });
 });
 
 describe("insights and dashboards", () => {
@@ -403,8 +494,10 @@ describe("session recordings", () => {
 });
 
 describe("tools Oxtrail has no endpoint for", () => {
-  test.fails("feature-flag-get-all — waits for unserved /api routes to answer a JSON 404 with a detail", async () => {
+  test("feature-flag-get-all says Oxtrail doesn't serve feature flags", async () => {
     const answer = await call("feature-flag-get-all");
+    expect(answer.isError).toBe(true);
     expect(answer.text).toMatch("posthog-error-detail");
+    expect(answer.text).toMatch("Oxtrail doesn't serve feature flags yet.");
   });
 });

@@ -6,6 +6,7 @@ pub mod client;
 pub mod clock;
 pub mod config;
 pub mod db;
+pub mod definitions;
 pub mod errors;
 pub mod http;
 pub mod intake;

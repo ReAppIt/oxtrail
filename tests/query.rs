@@ -43,8 +43,8 @@ impl Setup {
         let (_, project) = setup
             .call("/api/projects/", json!({ "name": "Shop" }))
             .await;
-        setup.project = project["id"].as_str().unwrap().to_owned();
-        let id = uuid::Uuid::parse_str(&setup.project).unwrap();
+        setup.project = project["id"].to_string();
+        let id = uuid::Uuid::parse_str(project["uuid"].as_str().unwrap()).unwrap();
 
         // (event, distinct_id, properties, day, minute)
         let events: &[(&str, &str, Value, i64, i64)] = &[

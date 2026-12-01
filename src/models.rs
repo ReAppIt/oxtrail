@@ -16,8 +16,10 @@ pub struct Project {
     /// Unix time in milliseconds.
     pub created_at_ms: i64,
 
-    /// The project's number in Sentry DSNs (`…/<number>`): Sentry's SDKs keep only digits there.
-    pub sentry_number: Option<i64>,
+    /// The project's `id` in PostHog's API and in Sentry DSNs (`…/<number>`), which take only digits.
+    #[unique]
+    #[column("sentry_number")]
+    pub number: i64,
 
     /// Session replay on: the SDKs' remote config asks them to record. Off when unset, as in PostHog.
     pub session_recording_opt_in: Option<bool>,
@@ -449,4 +451,95 @@ pub struct RecordingView {
     pub session_id: String,
 
     pub user_id: uuid::Uuid,
+}
+
+/// An event name of a project, seen or defined ahead of its first event, as PostHog's event
+/// definitions keep it with what people wrote about it.
+#[derive(Debug, toasty::Model)]
+#[index(project_id)]
+pub struct EventDefinition {
+    /// A UUIDv5 of the project and the name, so the writer needs no read to find it.
+    #[key]
+    pub id: uuid::Uuid,
+
+    pub project_id: uuid::Uuid,
+
+    pub name: String,
+
+    /// When the first and the last event of this name arrived; Unix time in milliseconds, unset until one does.
+    pub created_at_ms: Option<i64>,
+    pub last_seen_at_ms: Option<i64>,
+
+    pub description: Option<String>,
+
+    /// Tag names as a JSON array.
+    pub tags: String,
+
+    pub verified: bool,
+    pub verified_at_ms: Option<i64>,
+    pub verified_by: Option<uuid::Uuid>,
+
+    pub hidden: bool,
+
+    /// The last change people made; Unix time in milliseconds.
+    pub updated_at_ms: Option<i64>,
+    pub updated_by: Option<uuid::Uuid>,
+}
+
+/// A property name of a project's events or persons, as PostHog's property definitions keep it.
+#[derive(Debug, toasty::Model)]
+#[index(project_id, kind)]
+pub struct PropertyDefinition {
+    /// A UUIDv5 of the project, the kind and the name.
+    #[key]
+    pub id: uuid::Uuid,
+
+    pub project_id: uuid::Uuid,
+
+    /// PostHog's numbers: 1 an event property, 2 a person property.
+    pub kind: i64,
+
+    pub name: String,
+
+    /// `DateTime`, `String`, `Numeric`, `Boolean` or `Duration`: the first value's, until someone sets it.
+    pub property_type: Option<String>,
+
+    pub description: Option<String>,
+
+    /// Tag names as a JSON array.
+    pub tags: String,
+
+    pub verified: bool,
+    pub verified_at_ms: Option<i64>,
+    pub verified_by: Option<uuid::Uuid>,
+
+    pub hidden: bool,
+
+    /// The last change people made; Unix time in milliseconds.
+    pub updated_at_ms: Option<i64>,
+    pub updated_by: Option<uuid::Uuid>,
+}
+
+/// A property seen on an event of a name, as PostHog's `posthog_eventproperty`.
+#[derive(Debug, toasty::Model)]
+#[key(project_id, event, property)]
+pub struct EventProperty {
+    pub project_id: uuid::Uuid,
+
+    pub event: String,
+
+    pub property: String,
+}
+
+/// Work done once over data stored before Oxtrail did it as data arrives, and how far it got.
+#[derive(Debug, toasty::Model)]
+pub struct Backfill {
+    /// What it fills, such as `definitions`.
+    #[key]
+    pub name: String,
+
+    /// The last event done, in key order; unset before the first.
+    pub after: Option<uuid::Uuid>,
+
+    pub done: bool,
 }

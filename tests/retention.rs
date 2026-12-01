@@ -23,6 +23,7 @@ struct Setup {
 
 struct Project {
     id: String,
+    uuid: uuid::Uuid,
     token: String,
 }
 
@@ -55,7 +56,7 @@ impl Setup {
                 Some(json!({ "name": name })),
             )
             .await;
-        let id = project["id"].as_str().unwrap().to_owned();
+        let id = project["id"].to_string();
         let mut settings = settings;
         settings["session_recording_opt_in"] = json!(true);
         let (status, _) = self
@@ -67,6 +68,7 @@ impl Setup {
         assert_eq!(status, StatusCode::OK);
         Project {
             id,
+            uuid: uuid::Uuid::parse_str(project["uuid"].as_str().unwrap()).unwrap(),
             token: project["api_token"].as_str().unwrap().to_owned(),
         }
     }
@@ -130,7 +132,7 @@ impl Setup {
     }
 
     async fn count(&self, table: &str, project: &Project) -> i64 {
-        let id = uuid::Uuid::parse_str(&project.id).unwrap();
+        let id = project.uuid;
         let rows = toasty::sql::query(format!(
             "SELECT CAST(count(*) AS INTEGER) FROM {table} WHERE project_id = ?1"
         ))
@@ -156,7 +158,7 @@ impl Setup {
         days_ago: i64,
         kept: Option<i64>,
     ) {
-        let project_id = uuid::Uuid::parse_str(&project.id).unwrap();
+        let project_id = project.uuid;
         let start = jiff::Timestamp::now().as_millisecond() - days_ago * DAY_MS;
         toasty::create!(Recording {
             project_id: project_id,

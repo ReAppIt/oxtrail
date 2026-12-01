@@ -1,5 +1,5 @@
-//! Sign-in under attack (exposure review finding 6): guessing is refused per account and per client
-//! address as PostHog refuses it, and Argon2 runs a few at a time.
+//! Sign-in under attack (exposure review finding 6): guessing is refused per client address as
+//! PostHog refuses it, and Argon2 runs a few at a time.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -89,28 +89,26 @@ fn locked_out() -> Value {
 }
 
 #[tokio::test]
-async fn guessing_one_account_locks_it_from_every_address() {
+async fn guessing_an_account_never_locks_its_owner_out() {
     let app = app(|state| {
         state.allow_registration = true;
         state.limits = limits(3, 100);
     })
     .await;
     sign_up(&app, "198.51.100.1", "ann@example.com").await;
-    sign_up(&app, "198.51.100.1", "bob@example.com").await;
 
+    // From many addresses, as a botnet guesses: no address reaches the limit.
     let wrong = credentials("ann@example.com", "not the password");
-    for peer in ["203.0.113.1", "203.0.113.2"] {
+    for peer in ["203.0.113.1", "203.0.113.2", "203.0.113.3", "203.0.113.4"] {
         let answer = post(&app, "/api/login", peer, None, wrong.clone()).await;
         assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
     }
-    // The failure that reaches the limit answers with the lockout, as django-axes does for PostHog.
-    let answer = post(&app, "/api/login", "203.0.113.3", None, wrong).await;
-    assert_eq!(
-        (answer.status, &answer.body),
-        (StatusCode::FORBIDDEN, &locked_out())
-    );
-    let right = credentials("ann@example.com", PASSWORD);
-    let answer = post(&app, "/api/login", "203.0.113.4", None, right).await;
+    // From one, which locks that address out, as django-axes does for PostHog.
+    for _ in 0..2 {
+        let answer = post(&app, "/api/login", "203.0.113.5", None, wrong.clone()).await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+    }
+    let answer = post(&app, "/api/login", "203.0.113.5", None, wrong).await;
     assert_eq!(
         (answer.status, &answer.body),
         (StatusCode::FORBIDDEN, &locked_out())
@@ -122,8 +120,8 @@ async fn guessing_one_account_locks_it_from_every_address() {
         .unwrap();
     assert!((590..=600).contains(&wait), "{wait}");
 
-    let other = credentials("bob@example.com", PASSWORD);
-    let answer = post(&app, "/api/login", "203.0.113.5", None, other).await;
+    let right = credentials("ann@example.com", PASSWORD);
+    let answer = post(&app, "/api/login", "198.51.100.1", None, right).await;
     assert_eq!(answer.status, StatusCode::OK);
 }
 

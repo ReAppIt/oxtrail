@@ -51,9 +51,9 @@ impl Setup {
                 None,
             )
             .await;
-        setup.project = project["id"].as_str().unwrap().to_owned();
+        setup.project = project["id"].to_string();
         setup.token = project["api_token"].as_str().unwrap().to_owned();
-        setup.number = project["sentry_number"].as_i64().unwrap();
+        setup.number = project["id"].as_i64().unwrap();
         setup
     }
 

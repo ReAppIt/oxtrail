@@ -36,9 +36,7 @@ pub fn routes() -> Router<AppState> {
         ]);
     Router::new()
         .route("/api/{number}/envelope/", post(envelope))
-        .route("/api/{number}/envelope", post(envelope))
         .route("/api/{number}/store/", post(store))
-        .route("/api/{number}/store", post(store))
         .layer(cors)
 }
 
@@ -97,7 +95,7 @@ async fn project(state: &AppState, number: &str, key: Option<String>) -> Result<
         .await
         .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "database unavailable"))?
         .ok_or_else(|| refuse(StatusCode::UNAUTHORIZED, "unknown sentry_key"))?;
-    if project.sentry_number != Some(number) {
+    if project.number != number {
         return Err(refuse(
             StatusCode::UNAUTHORIZED,
             "the sentry_key belongs to another project",

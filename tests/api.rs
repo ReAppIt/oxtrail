@@ -137,8 +137,10 @@ async fn projects() {
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(project["name"], "Web shop");
     assert!(project["api_token"].as_str().unwrap().starts_with("phc_"));
-    let id = project["id"].as_str().unwrap();
+    let id = project["id"].as_i64().unwrap();
     assert_eq!(setup.get(&format!("/api/projects/{id}/")).await, project);
+    let uuid = project["uuid"].as_str().unwrap();
+    assert_eq!(setup.get(&format!("/api/projects/{uuid}/")).await, project);
     assert_eq!(
         setup.get("/api/projects/").await["results"],
         json!([project])
@@ -163,6 +165,137 @@ async fn projects() {
     }
 }
 
+/// PostHog's MCP server and CLI name projects by number, under `projects` or `environments`,
+/// with or without a trailing slash.
+#[tokio::test]
+async fn projects_by_number_or_uuid_on_every_path() {
+    let setup = Setup::new().await;
+    let mut created = Vec::new();
+    for name in ["Shop", "Blog"] {
+        let (_, project) = setup
+            .call(
+                Method::POST,
+                "/api/projects/",
+                Some(json!({ "name": name })),
+            )
+            .await;
+        created.push(project);
+    }
+    let [shop, blog] = [&created[0], &created[1]];
+    assert_eq!(
+        (shop["id"].as_i64(), blog["id"].as_i64()),
+        (Some(1), Some(2))
+    );
+    assert_eq!(shop["project_id"], shop["id"]);
+    assert!(uuid::Uuid::parse_str(shop["uuid"].as_str().unwrap()).is_ok());
+    assert_eq!(shop["autocapture_exceptions_opt_in"], true);
+    assert_eq!(
+        (&shop["surveys_opt_in"], &shop["heatmaps_opt_in"]),
+        (&json!(false), &json!(false))
+    );
+
+    let organization = setup.get("/api/organizations/").await["results"][0]["id"].clone();
+    let organization = organization.as_str().unwrap();
+    for path in [
+        "/api/projects/2/".to_owned(),
+        "/api/projects/2".to_owned(),
+        format!("/api/projects/{}/", blog["uuid"].as_str().unwrap()),
+        "/api/environments/2".to_owned(),
+        format!("/api/organizations/{organization}/projects/2/"),
+        format!("/api/organizations/{organization}/projects/2"),
+    ] {
+        assert_eq!(setup.get(&path).await["name"], "Blog", "{path}");
+    }
+    assert_eq!(setup.get("/api/projects/@current/").await["name"], "Shop");
+    assert_eq!(
+        setup.get("/api/projects/1/events").await["results"],
+        json!([])
+    );
+    assert_eq!(
+        setup.get("/api/environments/1/events/").await["results"],
+        json!([])
+    );
+    let (status, _) = setup
+        .call(Method::GET, "/api/organizations/@current/projects/3/", None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, renamed) = setup
+        .call(
+            Method::PATCH,
+            &format!("/api/organizations/{organization}/projects/2/"),
+            Some(json!({ "name": "Blog posts", "timezone": "Europe/Berlin" })),
+        )
+        .await;
+    assert_eq!(
+        (status, &renamed["name"]),
+        (StatusCode::OK, &json!("Blog posts"))
+    );
+    assert_eq!(renamed["id"], 2);
+
+    // What the MCP server looks up around a tool call, empty.
+    for (path, answer) in [
+        (
+            "integrations/?limit=100",
+            json!({ "count": 0, "next": null, "previous": null, "results": [] }),
+        ),
+        (
+            "business_knowledge/sources/availability/",
+            json!({ "has_sources": false, "has_repositories": false }),
+        ),
+        (
+            "data_catalog/metric_availability",
+            json!({ "has_metrics": false }),
+        ),
+        (
+            "mcp_server_installations/available_tools/",
+            json!({ "servers": [] }),
+        ),
+    ] {
+        assert_eq!(
+            setup.get(&format!("/api/environments/1/{path}")).await,
+            answer,
+            "{path}"
+        );
+    }
+
+    // Anything else under /api/ says what Oxtrail doesn't serve.
+    for (method, path, feature) in [
+        (
+            Method::GET,
+            "/api/projects/1/feature_flags/",
+            "feature flags",
+        ),
+        (
+            Method::POST,
+            "/api/environments/1/mcp_tools/execute_sql/",
+            "the execute sql MCP tool",
+        ),
+        (
+            Method::PATCH,
+            "/api/projects/1/error_tracking/issues/0b1f6f3a-0c51-4c7e-9b5e-2b8f8f8f8f8f/assign/",
+            "error tracking issues assign",
+        ),
+        (
+            Method::GET,
+            "/api/organizations/@current/members",
+            "organization members",
+        ),
+        (Method::GET, "/api/projects/1/groups_types/", "groups"),
+    ] {
+        let (status, body) = setup.call(method, path, None).await;
+        assert_eq!(
+            (status, body),
+            (
+                StatusCode::NOT_FOUND,
+                json!({ "type": "invalid_request", "code": "not_found",
+                    "detail": format!("Oxtrail doesn't serve {feature} yet."), "attr": null })
+            ),
+            "{path}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn events_newest_first_with_filters_and_pages() {
     let setup = Setup::new().await;
@@ -173,8 +306,8 @@ async fn events_newest_first_with_filters_and_pages() {
             Some(json!({ "name": "Web" })),
         )
         .await;
-    let id = project["id"].as_str().unwrap();
-    let project_id = uuid::Uuid::parse_str(id).unwrap();
+    let id = project["id"].as_i64().unwrap();
+    let project_id = uuid::Uuid::parse_str(project["uuid"].as_str().unwrap()).unwrap();
     setup
         .send(project_id, &[
             ("$pageview", "anon-1", json!({ "$process_person_profile": false, "$current_url": "https://shop.example/" }), 0),
@@ -251,8 +384,8 @@ async fn persons_with_search_and_detail() {
             Some(json!({ "name": "Web" })),
         )
         .await;
-    let id = project["id"].as_str().unwrap();
-    let project_id = uuid::Uuid::parse_str(id).unwrap();
+    let id = project["id"].as_i64().unwrap();
+    let project_id = uuid::Uuid::parse_str(project["uuid"].as_str().unwrap()).unwrap();
     setup
         .send(project_id, &[
             ("$identify", "user-1", json!({ "$anon_distinct_id": "anon-1", "$set": { "email": "ann@shop.example" } }), 0),

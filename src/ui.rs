@@ -9,6 +9,9 @@ static DIST: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/apps/app/dist");
 /// A built file, or `index.html` for any other page so the UI's router can show it.
 /// Everything else is 404, so unknown SDK and API calls never get the page.
 pub async fn serve(method: Method, uri: Uri) -> Response {
+    if uri.path().starts_with("/api/") {
+        return crate::api::not_served(uri.path());
+    }
     if method != Method::GET && method != Method::HEAD {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -19,7 +22,7 @@ pub async fn serve(method: Method, uri: Uri) -> Response {
         return file_response(path, file.contents(), immutable);
     }
     let last_segment = path.rsplit('/').next().unwrap_or_default();
-    if path.starts_with("api/") || last_segment.contains('.') {
+    if last_segment.contains('.') {
         return StatusCode::NOT_FOUND.into_response();
     }
     match DIST.get_file("index.html") {

@@ -335,6 +335,8 @@ async fn what_posthogs_mcp_server_reads_first() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(me["distinct_id"], me["id"]);
     assert_eq!(me["team"]["id"], project["id"]);
+    assert_eq!(me["team"]["uuid"], project["uuid"]);
+    assert!(me["team"]["id"].is_i64(), "{me}");
     let organization = me["organization"]["id"].as_str().unwrap().to_owned();
     assert_eq!(me["organizations"][0]["id"], organization.as_str());
 

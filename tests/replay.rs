@@ -44,7 +44,7 @@ impl Setup {
                 Some(json!({ "name": "Shop" })),
             )
             .await;
-        setup.project = project["id"].as_str().unwrap().to_owned();
+        setup.project = project["id"].to_string();
         setup.token = project["api_token"].as_str().unwrap().to_owned();
         setup
     }
@@ -317,6 +317,23 @@ async fn recordings_in_and_out() {
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["results"][0]["id"], "s-mobile");
     assert_eq!(answer["next_cursor"], Value::Null);
+    // An event property filter, which the MCP server's list tool offers, is refused clearly.
+    for filter in [
+        json!({ "type": "event", "key": "$browser", "value": ["Chrome"], "operator": "exact" }),
+        json!({ "key": "$browser", "value": ["Chrome"], "operator": "exact" }),
+    ] {
+        let (status, answer) = setup
+            .send(
+                Request::post(format!("/api/projects/{}/query/", setup.project)),
+                Some(json!({ "query": { "kind": "RecordingsQuery", "properties": [filter] } })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+        assert_eq!(
+            answer["detail"],
+            "Oxtrail doesn't filter recordings by event properties yet: use recording or person properties."
+        );
+    }
 
     // One recording, marked viewed.
     let (status, _) = setup

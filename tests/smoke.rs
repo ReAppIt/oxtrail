@@ -14,6 +14,7 @@ async fn projects_get_unique_tokens() {
     let second = oxtrail::projects::create(&mut db, "Mobile").await.unwrap();
 
     assert_ne!(first.api_token, second.api_token);
+    assert_eq!((first.number, second.number), (1, 2));
     assert!(first.api_token.starts_with("phc_"));
     assert_eq!(first.api_token.len(), 47);
     let found = Project::get_by_api_token(&mut db, &second.api_token)

@@ -7,7 +7,7 @@ serializer), the MCP server's replay tools, and
 the senders: posthog-js 1.456.2, posthog-ios 4.2.1, posthog-android 4.2.2, posthog-react-native 4.88.2 and
 posthog_flutter 6.1.1. Read on 2026-12-01; nothing from PostHog's `ee/`. Oxtrail's code: `src/replay/`, the
 player in `apps/app/src/lib/replay.ts` and `apps/app/src/components/replay-player.tsx`, retention in
-`src/retention.rs`.
+`src/retention.rs`. Checked with PostHog's MCP server in `tests/mcp`.
 
 ## 1. Turning recording on
 
@@ -87,7 +87,8 @@ Each block adds to its recording, as PostHog's `session_replay_events` sums bloc
   `duration`, `active_seconds`, `inactive_seconds`, the counts, `snapshot_source`, `start_url`) joined by
   `operand`, and `having_predicates`. Accepted and ignored: `filter_test_accounts`, `hide_viewed_recordings`,
   `event_match_scope`, `comment_text`, `session_recording_id`, `user_modified_filters`, `experiment_exposure`,
-  `modifiers`, `tags`. `events`, `actions` and `console_log_filters` with items are a 400: not filtered yet.
+  `modifiers`, `tags`. `events`, `actions` and `console_log_filters` with items are a 400: not filtered yet, and so
+  is an event property in `properties` (`type: "event"`, or no `type`), which PostHog's MCP list tool offers.
 - A recording: `id`, `distinct_id`, `viewed` (by you), `viewers` (others' emails), `recording_duration`,
   `active_seconds`, `inactive_seconds`, `start_time`, `end_time`, the counts, `start_url` (≤ 512 characters),
   `person` (`{id, uuid, name, distinct_ids (≤ 10), properties, created_at, last_seen_at: null}`, or for a distinct
@@ -121,9 +122,9 @@ Each block adds to its recording, as PostHog's `session_replay_events` sums bloc
 - Mobile recordings are screenshots (every current mobile SDK sends `type: "screenshot"` wireframes): each frame,
   or each mutation of frames, becomes a page holding the images where the SDK drew them, and touches point at it.
   This is Oxtrail's own transform, not PostHog's wireframe transformer.
-- Not yet: replay filters by events or console logs, playlists, comments, network requests in the player, and the
-  device checks of iOS and React Native recordings (Android and Flutter are checked on an emulator, in the
-  Devices workflow).
+- Not yet: replay filters by events or console logs, playlists, comments, network requests in the player. Mobile
+  recordings are checked on devices in the Devices workflow: posthog-android, posthog_flutter and
+  posthog-react-native on an Android emulator, posthog-ios on a simulator.
 
 ## 6. Retention
 

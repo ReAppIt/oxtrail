@@ -4,7 +4,7 @@ Taken from PostHog's insights and dashboards APIs (`products/product_analytics/b
 `products/dashboards/backend/`) and the MCP server's tools for them (`insights-list`, `insight-get`,
 `insight-create`, `insight-update`, `insight-delete`, `insight-query`, `dashboards-get-all`, `dashboard-get`,
 `dashboard-create`, `dashboard-update`, `dashboard-delete`, `dashboard-create-tile`, `dashboard-delete-tile`,
-`dashboard-insights-run`), all MIT, read on 2026-12-01. Oxtrail's code: `src/api/insights.rs`.
+`dashboard-insights-run`), all MIT, read on 2026-12-01. Oxtrail's code: `src/api/insights.rs`. Checked with PostHog's MCP server in `tests/mcp`.
 
 ## Conventions
 

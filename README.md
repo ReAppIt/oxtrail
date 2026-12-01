@@ -11,8 +11,8 @@ and they work unchanged.
 > **Status:** early development. Events, persons, trends, funnels, retention,
 > dashboards, web analytics, error issues, logs and web session replay work, in
 > the dashboard and through PostHog's API. Feature flags and surveys are not yet
-> there. Mobile replays are checked on an emulator for Android and Flutter, not
-> yet for iOS and React Native.
+> there. Mobile replays are checked on devices in CI: Android, Flutter and React
+> Native on an emulator, iOS on a simulator.
 
 Oxtrail is not affiliated with PostHog. It implements the API that PostHog's
 open-source SDKs speak; "PostHog" is a trademark of PostHog Inc.
@@ -93,6 +93,10 @@ docker compose start oxtrail
 - **Database writes.** One task writes events, logs and recordings, in
   transactions of at most 1,000 rows; sign-in, dashboard edits and the other
   writes wait their turn between those transactions instead of failing.
+- **Event and property definitions.** The same task notes each event's name, its properties and
+  their types as it stores the event, and writes only what it hasn't written lately. A database
+  from before Oxtrail kept them gets them from its stored events once, a few thousand events at a
+  time between new ones, carrying on after a restart where it stopped.
 
 ## Run from source
 
@@ -142,9 +146,10 @@ stored as Argon2id hashes. A session lasts 30 days without use, and 90 days at
 most.
 
 Guessing is limited as PostHog limits it: 30 failed sign-ins within 10 minutes lock the client
-address out for 10 minutes (403, "Too many failed login attempts"), and so do 30 for one account
-from anywhere, which PostHog doesn't count. An address gets 10 sign-up attempts an hour,
-invitations included, and a user 5 password changes a minute (429, with `Retry-After`).
+address out for 10 minutes (403, "Too many failed login attempts"). Accounts aren't locked, as
+PostHog doesn't lock them: anyone who knows an email could keep its owner out. An address gets 10
+sign-up attempts an hour, invitations included, and a user 5 password changes a minute (429, with
+`Retry-After`).
 
 When someone leaves or a password leaks: an admin removes the person under Account → Team, which
 ends their sessions and deletes their personal API keys at once (the last admin can't be removed);
@@ -192,24 +197,33 @@ need a session.
 | `DELETE /api/organizations/:id/members/:user_uuid/` | Remove someone, with their sessions and keys (admins) |
 | `GET`, `POST /api/invites/`, `DELETE /api/invites/:id/` | Invitations (admins) |
 | `GET`, `POST /api/personal_api_keys/`, `DELETE .../:id/`, `GET .../@current` | Your personal API keys; the one signing this request |
-| `GET /api/organizations/`, `.../:id/`, `.../:id/projects/` | The instance's one organization and its projects |
+| `GET /api/organizations/`, `.../:id/`, `.../:id/projects/`, `GET`, `PATCH .../:id/projects/:id/` | The instance's one organization and its projects |
 | `GET`, `POST /api/projects/`, `GET`, `PATCH .../:id/` | List, create and change projects (name, session replay, retention) |
 | `PATCH /api/projects/:id/reset_token/` | A new project token; the old one stops at once (admins) |
 | `GET /api/projects/:id/events/` | Events, newest first; `event`, `distinct_id`, `person_id`, `after` and `before` filters |
 | `GET /api/projects/:id/persons/`, `.../persons/:id/` | Persons, newest first, with `search` |
-| `GET /api/projects/:id/event_definitions/`, `.../property_definitions/` | Event and property names seen (property names in the newest 10,000 events or people, at most 32 MiB of their properties) |
+| `GET`, `POST .../event_definitions/`, `GET .../by_name/?name=`, `GET`, `PATCH .../event_definitions/:id/` | Event names seen or defined ahead, with descriptions, tags, verified and hidden ([docs/compat/definitions.md](docs/compat/definitions.md)) |
+| `GET .../property_definitions/`, `GET`, `PATCH .../property_definitions/:id/` | Event and person properties and their types, likewise |
+| `POST .../mcp_tools/read_taxonomy/` | What PostHog's MCP tool `read-data-schema` reads: events, properties and their values |
 | `.../insights/`, `.../dashboards/` and their items | Saved insights and dashboards ([docs/compat/insights.md](docs/compat/insights.md)) |
 | `.../error_tracking/query/issues/`, `.../issue/`, `.../issue_events/`, `.../error_tracking/issues/:id/` | Error issues ([docs/compat/errors.md](docs/compat/errors.md)) |
 | `.../logs/query/`, `count/`, `count-ranges/`, `sparkline/`, `attributes/`, `values/`, `has_logs/` | Logs ([docs/compat/logs.md](docs/compat/logs.md)) |
 | `.../session_recordings/`, `.../:id/`, `snapshots/`, `console_logs/`, `bulk_delete/` | Session recordings ([docs/compat/replay.md](docs/compat/replay.md)) |
 | `POST /api/projects/:id/query/` | PostHog's typed queries: trends, funnels, retention, web analytics and recordings ([docs/compat/query.md](docs/compat/query.md)) |
 
+A project's `id` is its number (1, 2, …), as PostHog's are, and the one in its Sentry DSN; its
+`uuid` stays too. Every `/api/projects/:id/` path takes either, or `@current` for the first
+project; every project path also answers under `/api/environments/:id/`, and every `/api/` path
+with or without its trailing slash, which PostHog's CLI leaves out. A path Oxtrail doesn't serve
+answers 404 with a `detail` saying what it doesn't serve yet, such as feature flags.
+
 PostHog's MCP server, built from its source (`services/mcp`) with
 `POSTHOG_API_BASE_URL` set to Oxtrail's address and a personal API key, answers
-its organization, persons, insights, dashboards, trends, funnels, retention,
-web analytics, error tracking, logs and session recordings tools; `tests/mcp`
-checks each against PostHog's own server. Switching projects, event and
-property definitions and `read-data-schema` don't work yet.
+its organization, project (switching projects too), persons, event and property
+definitions, `read-data-schema`, insights, dashboards, trends, funnels,
+retention, web analytics, error tracking, logs and session recordings tools;
+`tests/mcp` checks each against PostHog's own server. Its tools for what Oxtrail
+doesn't have yet, such as feature flags, tell the agent so.
 
 ## Examples
 
@@ -241,7 +255,16 @@ Dart client, which has no logs or replay. The Flutter app itself (`flutter run
 --dart-define=OXTRAIL_HOST=… --dart-define=OXTRAIL_TOKEN=phc_…`, Android in
 `examples/flutter/android`) sends its `captureLog` and records its screen, and
 the device check covers both. The React Native app starts with `vp -C examples/react-native
-run start`, reading `EXPO_PUBLIC_OXTRAIL_HOST` and `EXPO_PUBLIC_OXTRAIL_TOKEN`. The Android
+run start`, reading `EXPO_PUBLIC_OXTRAIL_HOST` and `EXPO_PUBLIC_OXTRAIL_TOKEN`. It also
+builds as an Android app with session replay, through `@posthog/react-native-plugin`
+(which records with posthog-android 3.74.2): `vp -C examples/react-native exec expo
+prebuild --platform android --no-install`, then in `examples/react-native/android`
+`./gradlew :app:createBundleReleaseJsAndAssets --rerun :app:assembleRelease` with the
+two variables set. The release APK carries its JS bundle, so no Metro server is
+needed; Expo Go can't load the native plugin. The iOS app is the Shop scheme of
+`examples/ios/App/Shop.xcodeproj` (Xcode 26+); it reads the launch arguments
+`-oxtrailHost` (default `http://127.0.0.1:8000`, since a simulator shares the Mac's
+network) and `-oxtrailToken`. The Android
 example needs JDK 21 and the Android SDK (`ANDROID_HOME`, or `sdk.dir` in
 `examples/android/local.properties`); on an emulator it reaches Oxtrail at
 `http://10.0.2.2:8000`, or wherever `-PoxtrailHost=` says.
@@ -284,13 +307,15 @@ docker compose -f compose.yaml -f tests/e2e/compose.ci.yaml down --volumes
 vp run build && cargo build && vp -C tests/e2e exec playwright test
 ```
 
-The device checks (`15-android-replay.spec.ts`, `16-flutter-replay.spec.ts`) run
-only in the Devices workflow, nightly, on request, and on pull requests that
-touch replay or the Android or Flutter example. An emulator runs
-`examples/android` with posthog-android's session replay on, and
-`examples/flutter` with posthog_flutter's. Maestro taps through each
-(`maestro/shop.yaml` in each example), and the portal finds the Flutter app's
-log and plays both recordings back. Elsewhere they are skipped.
+The device checks (`15-android-replay.spec.ts`, `16-flutter-replay.spec.ts`,
+`17-react-native-replay.spec.ts`, `18-ios-replay.spec.ts`) run only in the
+Devices workflow, nightly, on request, and on pull requests that touch replay
+or a mobile example. An Android emulator runs `examples/android`,
+`examples/flutter` and `examples/react-native`, and an iOS simulator on a macOS
+runner runs `examples/ios`'s app, each with its SDK's session replay on.
+Maestro taps through each (`maestro/shop.yaml` in each example), and the portal
+finds its events and its log and plays its recording back. Elsewhere they are
+skipped.
 
 `tests/mcp` runs PostHog's MCP server, unchanged, against Oxtrail. Build it
 from a sparse checkout of `PostHog/posthog` as `.github/workflows/ci.yml`
@@ -322,7 +347,9 @@ each in one transaction: a failed migration changes nothing.
   is slow on big tables such as events and logs.
 - Making a field required, or adding a required one, fails while existing rows
   hold no value: Toasty's `#[default]` applies to new inserts only. Fill those
-  rows in the generated migration first.
+  rows before that migration runs, as `src/db.rs` numbers projects before 0010.
+- A rebuild drops the table's other indexes: this Toasty recreates only the ones the change touches.
+  Add the rest back at the end of the generated migration, as 0010 does for the `projects` token index.
 
 ## License
 

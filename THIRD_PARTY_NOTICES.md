@@ -19,6 +19,8 @@ capture's recordings rules (`rust/capture`) and the replay ingestion's block
 summary and activity segmenter (`nodejs/src/ingestion/pipelines/sessionreplay/`).
 `src/retention.rs` adapts the retention periods and the recordings list's expiry
 (`posthog/session_recordings/data_retention.py`, `posthog/models/team/logs_retention.py`).
+`src/definitions.rs` adapts the property definitions service (`rust/property-defs-rs`):
+what each event defines, the properties it skips and how a property's type is decided.
 Nothing comes from
 PostHog's `ee/` directory, which is not under this license.
 

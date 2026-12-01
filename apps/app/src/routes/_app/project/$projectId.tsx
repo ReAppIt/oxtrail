@@ -35,7 +35,7 @@ function ProjectLayout() {
               <Link
                 key={other.id}
                 to="/project/$projectId/events"
-                params={{ projectId: other.id }}
+                params={{ projectId: String(other.id) }}
                 className="text-muted-foreground underline-offset-4 hover:underline"
               >
                 {other.name}
@@ -51,7 +51,7 @@ function ProjectLayout() {
           <Link
             key={tab.to}
             to={tab.to}
-            params={{ projectId: project.id }}
+            params={{ projectId: String(project.id) }}
             className="-mb-px border-b-2 border-transparent pb-2 whitespace-nowrap text-muted-foreground"
             activeProps={{ className: "border-primary text-foreground", "aria-current": "page" }}
           >

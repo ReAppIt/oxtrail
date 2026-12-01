@@ -3,7 +3,7 @@
 Taken from PostHog's query endpoint (`posthog/api/query.py`), its trends runner
 (`products/product_analytics/backend/hogql_queries/trends/`), its date helpers (`posthog/utils.py`,
 `posthog/hogql_queries/utils/query_date_range.py`, `timestamp_utils.py`) and its MCP server (`services/mcp`), all MIT,
-read on 2026-12-01. Oxtrail's code: `src/query/` (`dates.rs`, `filters.rs`, `trends.rs`).
+read on 2026-12-01. Oxtrail's code: `src/query/` (`dates.rs`, `filters.rs`, `trends.rs`). Checked with PostHog's MCP server in `tests/mcp`.
 
 ## 1. The endpoint
 

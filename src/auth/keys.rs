@@ -22,7 +22,6 @@ const TOUCH_MS: i64 = 5 * 60 * 1_000;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/personal_api_keys/", get(list).post(create))
-        .route("/api/personal_api_keys/@current", get(current))
         .route("/api/personal_api_keys/@current/", get(current))
         .route("/api/personal_api_keys/{id}/", delete(remove))
 }

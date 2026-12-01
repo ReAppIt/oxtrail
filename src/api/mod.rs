@@ -1,14 +1,15 @@
 //! The dashboard's REST API, in PostHog's shapes: `{ "results": [...], "next": <url or null> }` lists.
 //! Every route needs a signed-in user; every project is visible to every user.
 
-mod definitions;
+pub(crate) mod definitions;
 mod insights;
 pub(crate) mod rows;
+mod taxonomy;
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -25,11 +26,16 @@ const MAX_LIMIT: usize = 500;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .merge(insights::routes())
+        .merge(definitions::routes())
         .route("/api/organizations/", get(list_organizations))
         .route("/api/organizations/{organization}/", get(get_organization))
         .route(
             "/api/organizations/{organization}/projects/",
             get(list_projects_of_organization),
+        )
+        .route(
+            "/api/organizations/{organization}/projects/{project}/",
+            get(get_project_of_organization).patch(update_project_of_organization),
         )
         .route("/api/projects/", get(list_projects).post(create_project))
         .route(
@@ -41,24 +47,33 @@ pub fn routes() -> Router<AppState> {
         .route("/api/projects/{project}/persons/", get(list_persons))
         .route("/api/projects/{project}/persons/{person}/", get(get_person))
         .route(
-            "/api/projects/{project}/event_definitions/",
-            get(definitions::events),
+            "/api/projects/{project}/mcp_tools/read_taxonomy/",
+            post(taxonomy::read),
+        )
+        .route("/api/projects/{project}/integrations/", get(nothing))
+        .route(
+            "/api/projects/{project}/business_knowledge/sources/availability/",
+            get(nothing),
         )
         .route(
-            "/api/projects/{project}/property_definitions/",
-            get(definitions::properties),
+            "/api/projects/{project}/data_catalog/metric_availability/",
+            get(nothing),
+        )
+        .route(
+            "/api/projects/{project}/mcp_server_installations/available_tools/",
+            get(nothing),
         )
 }
 
 /// A project, with the PostHog fields its MCP server reads; projects have no timezone setting yet.
 pub(crate) fn project_json(project: &Project) -> Value {
     json!({
-        "id": project.id,
+        "id": project.number,
         "uuid": project.id,
+        "project_id": project.number,
         "organization": organization::ID,
         "name": project.name,
         "api_token": project.api_token,
-        "sentry_number": project.sentry_number,
         "timezone": "UTC",
         "week_start_day": 0,
         "test_account_filters": [],
@@ -69,8 +84,89 @@ pub(crate) fn project_json(project: &Project) -> Value {
         "logs_settings": project
             .logs_retention_days
             .map(|days| json!({ "retention_days": days })),
+        // Every `$exception` becomes an issue; the SDKs' remote config still leaves autocapture off.
+        "autocapture_exceptions_opt_in": true,
+        "autocapture_opt_out": false,
+        "autocapture_web_vitals_opt_in": false,
+        "capture_performance_opt_in": false,
+        "heatmaps_opt_in": false,
+        "surveys_opt_in": false,
         "created_at": iso(project.created_at_ms),
     })
+}
+
+/// Empty answers to what PostHog's MCP server looks up around a tool call: integrations,
+/// knowledge sources, saved metrics and third-party tools, which Oxtrail has none of.
+async fn nothing(
+    _: CurrentUser,
+    State(state): State<AppState>,
+    Path(project): Path<String>,
+    uri: Uri,
+) -> Response {
+    if let Err(response) = find_project(&state, &project).await {
+        return response;
+    }
+    let path = uri.path();
+    Json(if path.ends_with("/sources/availability/") {
+        json!({ "has_sources": false, "has_repositories": false })
+    } else if path.ends_with("/metric_availability/") {
+        json!({ "has_metrics": false })
+    } else if path.ends_with("/available_tools/") {
+        json!({ "servers": [] })
+    } else {
+        json!({ "count": 0, "next": null, "previous": null, "results": [] })
+    })
+    .into_response()
+}
+
+/// PostHog's 404 for an `/api/` path Oxtrail doesn't serve, naming what the path is for.
+pub fn not_served(path: &str) -> Response {
+    let segments: Vec<&str> = path
+        .trim_matches('/')
+        .split('/')
+        .skip(1)
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    // `projects/:id/feature_flags/...` is about feature flags, `users/...` about users.
+    let rest = match segments.as_slice() {
+        ["projects" | "environments" | "organizations", _, rest @ ..] if !rest.is_empty() => rest,
+        rest => rest,
+    };
+    let words: Vec<String> = rest
+        .iter()
+        .filter(|segment| !is_identifier(segment))
+        .map(|segment| segment.replace(['_', '-'], " "))
+        .collect();
+    let feature = match words.first().map(String::as_str) {
+        None => "this path".to_owned(),
+        Some("mcp tools") => format!("the {} MCP tool", words[1..].join(" ")),
+        Some("early access feature") => "early access features".to_owned(),
+        Some("hog functions") => "data pipelines (hog functions)".to_owned(),
+        Some("alerts") => "insight alerts".to_owned(),
+        Some("groups types") => "groups".to_owned(),
+        Some("session recording playlists") => "recording playlists".to_owned(),
+        Some("members") if segments.first() == Some(&"organizations") => {
+            "organization members".to_owned()
+        }
+        Some(_) => words.join(" "),
+    };
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({
+            "type": "invalid_request",
+            "code": "not_found",
+            "detail": format!("Oxtrail doesn't serve {feature} yet."),
+            "attr": null,
+        })),
+    )
+        .into_response()
+}
+
+/// An id in a path: a number, a UUID, `@current` or `@me`.
+fn is_identifier(segment: &str) -> bool {
+    segment.starts_with('@')
+        || segment.bytes().all(|byte| byte.is_ascii_digit())
+        || uuid::Uuid::parse_str(segment).is_ok()
 }
 
 async fn list_organizations(_: CurrentUser) -> Json<Value> {
@@ -97,12 +193,39 @@ async fn list_projects_of_organization(
     if organization::matches(&id) {
         list_projects(user, state).await
     } else {
-        problem(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "There is no such organization.",
-        )
+        no_organization()
     }
+}
+
+fn no_organization() -> Response {
+    problem(
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "There is no such organization.",
+    )
+}
+
+async fn get_project_of_organization(
+    user: CurrentUser,
+    state: State<AppState>,
+    Path((organization, project)): Path<(String, String)>,
+) -> Response {
+    if !organization::matches(&organization) {
+        return no_organization();
+    }
+    get_project(user, state, Path(project)).await
+}
+
+async fn update_project_of_organization(
+    user: CurrentUser,
+    state: State<AppState>,
+    Path((organization, project)): Path<(String, String)>,
+    changes: Json<ProjectChanges>,
+) -> Response {
+    if !organization::matches(&organization) {
+        return no_organization();
+    }
+    update_project(user, state, Path(project), changes).await
 }
 
 async fn list_projects(_: CurrentUser, State(state): State<AppState>) -> Response {
@@ -292,6 +415,7 @@ async fn reset_token(
     }
 }
 
+/// The project a path names: by its number, its UUID, or `@current` (the first, `@me`'s `team`).
 pub(crate) async fn find_project(state: &AppState, id: &str) -> Result<Project, Response> {
     let not_found = || {
         problem(
@@ -300,14 +424,29 @@ pub(crate) async fn find_project(state: &AppState, id: &str) -> Result<Project, 
             "There is no such project.",
         )
     };
-    let id = uuid::Uuid::parse_str(id).map_err(|_| not_found())?;
     let mut db = state.db.clone();
-    Project::filter_by_id(id)
-        .first()
-        .exec(&mut db)
-        .await
-        .map_err(unavailable)?
-        .ok_or_else(not_found)
+    let found = if id == "@current" {
+        projects::list(&mut db)
+            .await
+            .map_err(unavailable)?
+            .into_iter()
+            .next()
+    } else if !id.is_empty() && id.len() <= 18 && id.bytes().all(|byte| byte.is_ascii_digit()) {
+        let number: i64 = id.parse().map_err(|_| not_found())?;
+        Project::filter_by_number(number)
+            .first()
+            .exec(&mut db)
+            .await
+            .map_err(unavailable)?
+    } else {
+        let id = uuid::Uuid::parse_str(id).map_err(|_| not_found())?;
+        Project::filter_by_id(id)
+            .first()
+            .exec(&mut db)
+            .await
+            .map_err(unavailable)?
+    };
+    found.ok_or_else(not_found)
 }
 
 #[derive(Deserialize)]
@@ -410,7 +549,11 @@ async fn list_events(
         if let Some(person) = filters.person_id {
             query.append_pair("person_id", &person.to_string());
         }
-        format!("/api/projects/{}/events/?{}", project.id, query.finish())
+        format!(
+            "/api/projects/{}/events/?{}",
+            project.number,
+            query.finish()
+        )
     });
     Json(json!({ "results": results, "next": next })).into_response()
 }
@@ -512,7 +655,11 @@ async fn list_persons(
         if let Some(search) = &filters.search {
             query.append_pair("search", search);
         }
-        format!("/api/projects/{}/persons/?{}", project.id, query.finish())
+        format!(
+            "/api/projects/{}/persons/?{}",
+            project.number,
+            query.finish()
+        )
     });
     Json(json!({ "results": results, "next": next })).into_response()
 }

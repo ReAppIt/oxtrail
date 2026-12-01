@@ -3,7 +3,7 @@
 Taken from PostHog's exception processor cymbal (`rust/cymbal`, MIT, "Copyright (c) 2023 PostHog"), its error
 tracking API (`products/error_tracking/backend/`), its SDKs' `captureException`, its MCP server's error tracking
 tools, and Sentry's public SDK documentation (`getsentry/sentry-docs`) and JavaScript SDK, read on 2026-12-01.
-Nothing comes from PostHog's `ee/` or from Sentry's Relay. Oxtrail's code: `src/errors/`.
+Nothing comes from PostHog's `ee/` or from Sentry's Relay. Oxtrail's code: `src/errors/`. Checked with PostHog's MCP server in `tests/mcp`.
 
 ## 1. `$exception` events
 
@@ -42,8 +42,9 @@ PostHog's SDKs send `$exception` events with `$exception_list`: items `{type, va
 
 ## 3. Sentry SDKs
 
-- DSN: `http(s)://<project token>@<oxtrail host>/<project's Sentry number>`, shown in the project's settings. The
-  number is an integer, as Sentry's SDKs need; the token is the project's API token.
+- DSN: `http(s)://<project token>@<oxtrail host>/<project id>`, shown in the project's settings. The id is the
+  project's number ([definitions.md](definitions.md) §1), an integer as Sentry's SDKs need; the token is the
+  project's API token.
 - `POST /api/<number>/envelope/` and `/api/<number>/store/`, signed by `?sentry_key=`, `X-Sentry-Auth: Sentry
   sentry_key=…` or the envelope's `dsn`; a wrong key answers 401, none 403. A key outside the body is checked
   before the body is read. Bodies may be gzip or deflate, by `Content-Encoding` or gzip's magic; other encodings

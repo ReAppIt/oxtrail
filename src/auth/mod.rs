@@ -30,10 +30,10 @@ const MAX_BODY_BYTES: usize = 64 * 1024;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/api/auth/state", get(auth_state))
-        .route("/api/signup", post(sign_up))
-        .route("/api/login", post(log_in))
-        .route("/api/logout", post(log_out))
+        .route("/api/auth/state/", get(auth_state))
+        .route("/api/signup/", post(sign_up))
+        .route("/api/login/", post(log_in))
+        .route("/api/logout/", post(log_out))
         .route("/api/users/", get(list_users))
         .merge(account::routes())
         .merge(invites::routes())
@@ -260,7 +260,7 @@ struct LogIn {
     password: String,
 }
 
-/// Refused while the account or the client address is locked out; each failure counts against both.
+/// Refused while the client address is locked out; each failure counts against it.
 async fn log_in(
     State(state): State<AppState>,
     ClientAddress(address): ClientAddress,
@@ -268,11 +268,7 @@ async fn log_in(
     Json(body): Json<LogIn>,
 ) -> Response {
     let email = normalize_email(&body.email);
-    let keys: Vec<String> = address
-        .map(address_key)
-        .into_iter()
-        .chain(email.as_ref().map(|email| format!("email:{email}")))
-        .collect();
+    let keys: Vec<String> = address.map(address_key).into_iter().collect();
     let lockout = &state.limits.sign_in;
     if let Some(wait) = lockout.locked(&keys) {
         return locked_out(lockout.cooloff(), wait);
@@ -333,8 +329,9 @@ pub(crate) async fn me_json(state: &AppState, user: &User) -> Response {
     };
     let team = projects.first().map(|project| {
         json!({
-            "id": project.id,
+            "id": project.number,
             "uuid": project.id,
+            "project_id": project.number,
             "name": project.name,
             "timezone": "UTC",
             "organization": crate::organization::ID,
