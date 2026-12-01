@@ -56,6 +56,9 @@ pub struct DateRangeInput {
     pub date_to: Option<String>,
     #[serde(rename = "explicitDate", default)]
     pub explicit_date: Option<bool>,
+    /// Drop the bucket still in progress, so `-7d` means the last 7 whole days.
+    #[serde(rename = "excludeIncompletePeriods", default)]
+    pub exclude_incomplete: Option<bool>,
 }
 
 /// What a relative date moved by: PostHog adjusts ranges by it.
@@ -305,6 +308,19 @@ impl Range {
                 Interval::Minute if to_relative => set_time(&to, to.hour(), to.minute(), false),
                 _ => to,
             };
+        }
+        let mut from = from;
+        if input.exclude_incomplete == Some(true) {
+            // `date_to` ends with the last whole bucket; `date_from` starts with a whole one.
+            let current = align(now, interval);
+            if to >= current {
+                to = current
+                    .checked_sub(jiff::SignedDuration::from_micros(1))
+                    .unwrap_or(current);
+            }
+            if align(&from, interval) != from {
+                from = step(&align(&from, interval), interval);
+            }
         }
         let exact_lower = explicit
             || (interval.is_sub_day() && from_delta.is_some())

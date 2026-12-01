@@ -12,8 +12,8 @@ read on 2026-12-01. Oxtrail's code: `src/query/` (`dates.rs`, `filters.rs`, `tre
 - Signed in by session or by a personal API key (`Authorization: Bearer phx_…`).
 - Body `{"query": {...}}`; `refresh` and the other `QueryRequest` fields are accepted and ignored: every query is
   computed now, never cached, and answered with 200.
-- `query` is a `TrendsQuery` (§2 to §6), `FunnelsQuery` (§7) or `RetentionQuery` (§8), or an `InsightVizNode` whose
-  `source` is one (saved insights store that wrapper).
+- `query` is a `TrendsQuery` (§2 to §6), `FunnelsQuery` (§7), `RetentionQuery` (§8), `WebOverviewQuery` or
+  `WebStatsTableQuery` (§9), or an `InsightVizNode` whose `source` is one (saved insights store that wrapper).
 - Errors: 400 `{"type": "validation_error", "code": "invalid_input", "detail": "...", "attr": null}`, the shape the
   MCP server maps. `HogQLQuery` and every other kind answer 400 for now.
 
@@ -180,3 +180,34 @@ Taken from PostHog's retention runner (`…/hogql_queries/retention/`).
   "label": "Day 0", "values": [{"aggregation_value": null, "count": 2.0, "label": "Day 0"}, …]}`, `totalIntervals`
   values each, counts as floats. With a breakdown, a block of rows per value.
 - Envelope: as funnels without `total_median_conversion_time`; `resolved_date_range` is the cohorts' span.
+
+## 9. Web analytics: `WebOverviewQuery` and `WebStatsTableQuery`
+
+Taken from PostHog's web analytics runners (`products/web_analytics/backend/hogql_queries/`) and its sessions table
+(`posthog/hogql/database/schema/sessions_v2.py`).
+
+- Sessions: PostHog keeps a sessions table; Oxtrail rebuilds each session from its events, by `$session_id`, reading a
+  day past each end of the range. Start and end are its first and last event of any kind; duration the whole seconds
+  between them. A session with no `$pageview` is neither a bounce nor not; otherwise it bounced unless it had more
+  than one `$pageview`, any `$autocapture`, or lasted 10 seconds. Its entry and exit values come from its first and
+  last event. A visitor is a person (or a distinct ID without one).
+- Both take `properties` (applied to the `$pageview` and `$screen` events counted), `dateRange` (with
+  `excludeIncompletePeriods`: the range ends with the last whole bucket, which PostHog's MCP server sets when
+  comparing), `interval` (only rounds `date_to`) and `compareFilter`. `conversionGoal` answers 400.
+- `WebOverviewQuery`: of the sessions that **began** in the period and had a view in it, `results` are exactly
+  `[{key: "visitors", kind: "unit"}, {"views", "unit"}, {"sessions", "unit"}, {"session duration", "duration_s"},
+  {"bounce rate", "percentage"}]`, each with `value` and `previous` (floats, null when not comparing or nothing to
+  average), `changeFromPreviousPct` (`round(100 × (value − previous) / previous)`, halves to even) and
+  `isIncreaseBad` (true for bounce rate only). Bounce rate is ×100.
+- `WebStatsTableQuery`: `breakdownBy` `Page` (`$pathname`, else the path of `$current_url`), `InitialPage`,
+  `ExitPage`, `ScreenName`, `InitialReferringDomain`, `InitialUTMSource|Medium|Campaign|Term|Content`, `Browser`,
+  `OS`, `DeviceType`, `Country` (`$geoip_country_code`) or `Language` (before the `-`); others answer 400. Page-like
+  and screen rows without a value are dropped, the rest kept as `null`. `columns` are
+  `context.columns.breakdown_value`, `visitors`, (`sessions` with `includeTrafficMetrics`), `views`, (`bounce_rate`
+  with `includeBounceRate`, a fraction), `ui_fill_fraction` (the sort column's share), `cross_sell` (always `""`).
+  Metric cells are `[current, previous]`, `previous` null unless comparing. Without comparison every view in the
+  period counts; when comparing, views split by when their session began. A page's bounce rate is that of the
+  sessions that entered on it. Rows sort by `orderBy` (`Visitors` by default, `Views`, `BounceRate`; `DESC` by
+  default), then visitors, views and value; `limit` (100, at most 50,000) and `offset` page them, with `hasMore`,
+  `limit`, `offset` and `types` in the answer.
+- Envelope: also `dateFrom`, `dateTo` (`2026-12-01 00:00:00`), `samplingRate` null, `preComputeStrategy` `live`.

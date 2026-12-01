@@ -1,10 +1,12 @@
-//! `POST /api/projects/:id/query/`: PostHog's typed queries (docs/compat/query.md): trends, funnels and retention.
+//! `POST /api/projects/:id/query/`: PostHog's typed queries (docs/compat/query.md): trends, funnels, retention
+//! and web analytics.
 
 pub mod dates;
 pub mod filters;
 pub mod funnels;
 pub mod retention;
 pub mod trends;
+pub mod web;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -136,6 +138,8 @@ pub async fn run(db: &toasty::Db, project: uuid::Uuid, query: &Value) -> Result<
         Some("TrendsQuery") => trends::run(db, project, &parse(source)?, &now).await?,
         Some("FunnelsQuery") => funnels::run(db, project, &parse(source)?, &now).await?,
         Some("RetentionQuery") => retention::run(db, project, &parse(source)?, &now).await?,
+        Some("WebOverviewQuery") => web::overview(db, project, &parse(source)?, &now).await?,
+        Some("WebStatsTableQuery") => web::stats(db, project, &parse(source)?, &now).await?,
         Some("HogQLQuery") => {
             return Err(QueryError::new(
                 "Oxtrail doesn't run HogQL: use a typed query such as TrendsQuery.",

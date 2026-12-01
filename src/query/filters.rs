@@ -241,7 +241,9 @@ impl Property {
 }
 
 /// The person behind an event (`events e` joined to `person_distinct_ids d`), or its distinct ID without one.
-pub const ACTOR: &str = "COALESCE(hex(d.person_id), 'd:' || e.distinct_id)";
+/// (`hex(NULL)` is `''`, not NULL, so the person is tested first.)
+pub const ACTOR: &str =
+    "(CASE WHEN d.person_id IS NULL THEN 'd:' || e.distinct_id ELSE hex(d.person_id) END)";
 
 /// PostHog's breakdown value for "no value".
 pub const NULL_VALUE: &str = "$$_posthog_breakdown_null_$$";

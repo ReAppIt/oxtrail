@@ -119,7 +119,7 @@ need a session.
 | `GET /api/projects/:id/persons/`, `.../persons/:id/` | Persons, newest first, with `search` |
 | `GET /api/projects/:id/event_definitions/`, `.../property_definitions/` | Event and property names seen |
 | `.../insights/`, `.../dashboards/` and their items | Saved insights and dashboards ([docs/compat/insights.md](docs/compat/insights.md)) |
-| `POST /api/projects/:id/query/` | PostHog's typed queries: trends, funnels and retention ([docs/compat/query.md](docs/compat/query.md)) |
+| `POST /api/projects/:id/query/` | PostHog's typed queries: trends, funnels, retention and web analytics ([docs/compat/query.md](docs/compat/query.md)) |
 
 ## Examples
 

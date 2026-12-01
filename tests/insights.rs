@@ -521,3 +521,232 @@ async fn saved_insights_on_dashboards() {
         (StatusCode::BAD_REQUEST, Some("query"))
     );
 }
+
+fn web(kind: &str, extra: Value) -> Value {
+    let mut query = json!({
+        "kind": kind,
+        "properties": [],
+        "dateRange": { "date_from": "2026-11-24", "date_to": "2026-11-30" },
+    });
+    query
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    query
+}
+
+#[tokio::test]
+async fn web_analytics_from_sessions() {
+    let setup = Setup::new().await;
+    let view = |path: &str, session: &str, extra: Value| {
+        let mut properties = json!({ "$pathname": path, "$session_id": session });
+        properties
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        properties
+    };
+    let project = setup
+        .project(&[
+            // s1: two pages from Google, no bounce.
+            (
+                "$pageview",
+                "a",
+                view(
+                    "/",
+                    "s1",
+                    json!({ "$browser": "Chrome", "$referring_domain": "google.com" }),
+                ),
+                "2026-11-24T10:00:00Z",
+            ),
+            (
+                "$pageview",
+                "a",
+                view("/pricing", "s1", json!({ "$browser": "Chrome" })),
+                "2026-11-24T10:00:30Z",
+            ),
+            // s2: one page, gone at once: a bounce.
+            (
+                "$pageview",
+                "b",
+                view(
+                    "/",
+                    "s2",
+                    json!({ "$browser": "Safari", "$referring_domain": "$direct" }),
+                ),
+                "2026-11-25T09:00:00Z",
+            ),
+            // s3: one page and a click: no bounce.
+            (
+                "$pageview",
+                "b",
+                view("/blog", "s3", json!({ "$browser": "Safari" })),
+                "2026-11-26T12:00:00Z",
+            ),
+            (
+                "$autocapture",
+                "b",
+                json!({ "$session_id": "s3" }),
+                "2026-11-26T12:00:05Z",
+            ),
+            // s4 began before the range: not in the overview, but its view in range is.
+            (
+                "$pageview",
+                "c",
+                view("/", "s4", json!({})),
+                "2026-11-23T23:59:50Z",
+            ),
+            (
+                "$pageview",
+                "c",
+                view("/pricing", "s4", json!({})),
+                "2026-11-24T00:00:10Z",
+            ),
+            // s5: the previous week.
+            (
+                "$pageview",
+                "d",
+                view("/", "s5", json!({})),
+                "2026-11-18T10:00:00Z",
+            ),
+        ])
+        .await;
+
+    let overview = setup
+        .query(
+            &project,
+            web(
+                "WebOverviewQuery",
+                json!({ "compareFilter": { "compare": true } }),
+            ),
+        )
+        .await;
+    let items = overview["results"].as_array().unwrap();
+    let keys: Vec<&str> = items
+        .iter()
+        .map(|item| item["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "visitors",
+            "views",
+            "sessions",
+            "session duration",
+            "bounce rate"
+        ]
+    );
+    let values: Vec<f64> = items
+        .iter()
+        .map(|item| item["value"].as_f64().unwrap())
+        .collect();
+    assert_eq!(values[..3], [2.0, 4.0, 3.0]);
+    assert!((values[3] - 35.0 / 3.0).abs() < 1e-9, "{values:?}");
+    assert!((values[4] - 100.0 / 3.0).abs() < 1e-9, "{values:?}");
+    let previous: Vec<f64> = items
+        .iter()
+        .map(|item| item["previous"].as_f64().unwrap())
+        .collect();
+    assert_eq!(previous, [2.0, 2.0, 2.0, 10.0, 50.0]);
+    let changes: Vec<i64> = items
+        .iter()
+        .map(|item| item["changeFromPreviousPct"].as_i64().unwrap())
+        .collect();
+    assert_eq!(changes, [0, 100, 50, 17, -33]);
+    assert_eq!(items[4]["isIncreaseBad"], true);
+    assert_eq!(items[4]["kind"], "percentage");
+
+    let pages = setup
+        .query(
+            &project,
+            web(
+                "WebStatsTableQuery",
+                json!({ "breakdownBy": "Page", "includeBounceRate": true }),
+            ),
+        )
+        .await;
+    assert_eq!(
+        pages["columns"],
+        json!([
+            "context.columns.breakdown_value",
+            "context.columns.visitors",
+            "context.columns.views",
+            "context.columns.bounce_rate",
+            "context.columns.ui_fill_fraction",
+            "context.columns.cross_sell"
+        ])
+    );
+    assert_eq!(
+        pages["results"],
+        json!([
+            ["/", [2.0, null], [2.0, null], [0.5, null], 0.4, ""],
+            ["/pricing", [2.0, null], [2.0, null], [null, null], 0.4, ""],
+            ["/blog", [1.0, null], [1.0, null], [0.0, null], 0.2, ""]
+        ])
+    );
+    assert_eq!(pages["hasMore"], false);
+
+    // Ties on visitors go to views: Google's visitor saw two pages.
+    let referrers = setup
+        .query(
+            &project,
+            web(
+                "WebStatsTableQuery",
+                json!({ "breakdownBy": "InitialReferringDomain" }),
+            ),
+        )
+        .await;
+    let rows: Vec<(Value, f64)> = referrers["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row[0].clone(), row[1][0].as_f64().unwrap()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (Value::Null, 2.0),
+            (json!("google.com"), 1.0),
+            (json!("$direct"), 1.0)
+        ]
+    );
+
+    let (status, body) = setup
+        .post(
+            &format!("/api/projects/{project}/query/"),
+            json!({ "query": web("WebStatsTableQuery", json!({ "breakdownBy": "InitialChannelType" })) }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+#[tokio::test]
+async fn anonymous_visitors_count_one_each() {
+    let setup = Setup::new().await;
+    let personless = json!({ "$process_person_profile": false });
+    let project = setup
+        .project(&[
+            (
+                "$pageview",
+                "anon-1",
+                personless.clone(),
+                "2026-11-24T10:00:00Z",
+            ),
+            (
+                "$pageview",
+                "anon-2",
+                personless.clone(),
+                "2026-11-24T11:00:00Z",
+            ),
+            ("$pageview", "known", json!({}), "2026-11-24T12:00:00Z"),
+        ])
+        .await;
+    let body = setup
+        .query(
+            &project,
+            json!({ "kind": "TrendsQuery", "series": [{ "kind": "EventsNode", "event": "$pageview", "math": "dau" }],
+                "dateRange": { "date_from": "2026-11-24", "date_to": "2026-11-24" } }),
+        )
+        .await;
+    assert_eq!(body["results"][0]["data"], json!([3]));
+}
