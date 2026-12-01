@@ -133,12 +133,17 @@ OXTRAIL_HOST=http://localhost:8000 OXTRAIL_TOKEN=phc_... swift run --package-pat
 cd examples/android && OXTRAIL_HOST=http://localhost:8000 OXTRAIL_TOKEN=phc_... ./gradlew :app:testDebugUnitTest
 # posthog-react-native: the Expo app's screen tapped through in Node by Jest (no emulator)
 OXTRAIL_HOST=http://localhost:8000 OXTRAIL_TOKEN=phc_... vp -C examples/react-native run runner
+# posthog_flutter: the app's screen tapped through by flutter test (no device), with the
+# Dart client posthog_flutter uses on Linux and Windows
+cd examples/flutter && OXTRAIL_HOST=http://localhost:8000 OXTRAIL_TOKEN=phc_... flutter test
 ```
 
 The mobile examples keep what the app does in shared code (`ShopFeatures` for
 iOS, `Shop` for Android, `src/shop.ts` for React Native), so a headless runner
 drives it today and the app itself on a simulator or emulator later, for
-session replay. The React Native app starts with `vp -C examples/react-native
+session replay. On macOS, iOS and Android posthog_flutter wraps posthog-ios and
+posthog-android, which their own examples cover; the Flutter runner checks the
+Dart client. The React Native app starts with `vp -C examples/react-native
 run start`, reading `EXPO_PUBLIC_OXTRAIL_HOST` and `EXPO_PUBLIC_OXTRAIL_TOKEN`. The Android
 example needs JDK 21 and the Android SDK (`ANDROID_HOME`, or `sdk.dir` in
 `examples/android/local.properties`); on an emulator it reaches Oxtrail at
@@ -170,8 +175,8 @@ its dashboard in Chromium with Playwright, starting with the first sign-up. CI
 builds the image and starts it from `compose.yaml` (with
 `tests/e2e/compose.ci.yaml` on top), then points them at it through
 `OXTRAIL_E2E_URL`. Without that variable they start the binary in
-`target/debug`. The iOS check runs on macOS only, and the Android one where
-the Android SDK is:
+`target/debug`. The iOS check runs on macOS only, the Android one where the
+Android SDK is, and the Flutter one where `flutter` is on the PATH:
 
 ```bash
 docker build --tag oxtrail:ci .

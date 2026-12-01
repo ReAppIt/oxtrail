@@ -66,6 +66,14 @@ jobs:
       - name: Build the Android example and fetch Robolectric's Android
         run: ./gradlew --quiet :app:testDebugUnitTest
         working-directory: examples/android
+      # examples/flutter: posthog_flutter's Dart client (Linux and Windows) under flutter test.
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: stable
+          flutter-version: 3.50.1
+          cache: true
+      - run: flutter pub get && flutter analyze
+        working-directory: examples/flutter
       - run: vp -C tests/e2e exec playwright test
         env:
           OXTRAIL_E2E_URL: http://127.0.0.1:8199
