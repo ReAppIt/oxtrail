@@ -2,6 +2,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::models::Event;
+use crate::persons::PersonStep;
+use crate::persons::store::{self, EventRef};
 
 /// Most events written in one transaction.
 const MAX_BATCH: usize = 1_000;
@@ -17,6 +19,7 @@ pub struct NewEvent {
     pub received_at_ms: i64,
     pub properties: String,
     pub ip: Option<String>,
+    pub person: PersonStep,
 }
 
 /// The queue is full: the caller should answer 503 so the SDK retries later.
@@ -65,6 +68,27 @@ async fn run(mut db: toasty::Db, mut receiver: mpsc::Receiver<NewEvent>) {
 async fn write(db: &mut toasty::Db, batch: &[NewEvent]) -> toasty::Result<()> {
     let mut tx = db.transaction().await?;
     for event in batch {
+        match &event.person {
+            PersonStep::Drop => continue,
+            PersonStep::Personless => {}
+            PersonStep::Process(ops) => {
+                // A savepoint, so a failed person update loses only itself, never the event.
+                let mut savepoint = tx.transaction().await?;
+                let event_ref = EventRef {
+                    project_id: event.project_id,
+                    distinct_id: &event.distinct_id,
+                    timestamp_ms: event.timestamp_ms,
+                    uuid: event.uuid,
+                };
+                match store::apply(&mut savepoint, &event_ref, ops).await {
+                    Ok(()) => savepoint.commit().await?,
+                    Err(error) => {
+                        tracing::error!(%error, uuid = %event.uuid, "person update failed");
+                        savepoint.rollback().await?;
+                    }
+                }
+            }
+        }
         Event::upsert_by_uuid(event.uuid)
             .project_id(event.project_id)
             .event(&event.event)

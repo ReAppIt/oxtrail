@@ -3,6 +3,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use oxtrail::intake::writer::{EventWriter, NewEvent};
 use oxtrail::models::{Event, Project};
+use oxtrail::persons::PersonStep;
 use tower::ServiceExt;
 
 #[tokio::test]
@@ -43,6 +44,7 @@ async fn writer_stores_batches_and_ignores_repeated_uuids() {
         received_at_ms: 1_767_225_600_500,
         properties: "{}".to_owned(),
         ip: None,
+        person: PersonStep::Personless,
     };
     let repeated = uuid::Uuid::now_v7();
     writer

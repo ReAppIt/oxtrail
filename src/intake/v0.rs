@@ -15,6 +15,7 @@ use super::writer::NewEvent;
 use super::{MAX_EVENT_BYTES, client_ip, normalize_distinct_id, now_v7_at};
 use crate::clock::now_ms;
 use crate::http::AppState;
+use crate::persons::{self, PersonStep};
 
 /// Decoded payloads larger than this are refused.
 pub const MAX_DECODED_BYTES: usize = 100 * 1024 * 1024;
@@ -246,6 +247,7 @@ struct LegacyEvent {
     uuid: Option<uuid::Uuid>,
     /// The `properties` object as JSON text.
     properties: String,
+    person: PersonStep,
     ignore_sent_at: bool,
     timestamp: Option<String>,
     offset_ms: Option<i64>,
@@ -283,6 +285,7 @@ impl LegacyEvent {
             received_at_ms,
             properties: self.properties,
             ip,
+            person: self.person,
         }
     }
 }
@@ -340,6 +343,7 @@ fn parse_event(mut raw: Map<String, Value>) -> Result<LegacyEvent, Rejection> {
         }
     }
     let ignore_sent_at = properties.get("$ignore_sent_at") == Some(&Value::Bool(true));
+    let person = persons::prepare(&name, &mut properties);
     let properties = Value::Object(properties).to_string();
     if properties.len() > MAX_EVENT_BYTES {
         return Err(Rejection::TooLarge("one event is larger than 1 MiB".into()));
@@ -351,6 +355,7 @@ fn parse_event(mut raw: Map<String, Value>) -> Result<LegacyEvent, Rejection> {
         distinct_id: normalize_distinct_id(&distinct_id),
         uuid,
         properties,
+        person,
         ignore_sent_at,
         timestamp: string_field(&raw, &["timestamp"]),
         offset_ms: raw.get("offset").and_then(Value::as_i64),

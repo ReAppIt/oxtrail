@@ -3,7 +3,8 @@
 
 use oxtrail::http::{AppState, router};
 use oxtrail::intake::writer::EventWriter;
-use oxtrail::models::Event;
+use oxtrail::models::{Event, PersonDistinctId};
+use oxtrail::persons::store;
 use serde::Deserialize;
 
 #[derive(Deserialize, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -60,4 +61,28 @@ async fn posthog_js_events_are_stored() {
     sent.sort();
     stored.sort();
     assert_eq!(stored, sent, "every event the browser sent is stored once");
+
+    // posthog-js's default: anonymous until identify, which links the anonymous ID to the person.
+    let anonymous = &stored
+        .iter()
+        .find(|event| event.event == "$pageview")
+        .unwrap()
+        .distinct_id;
+    let person = store::find(&mut db, project.id, "user-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(person.is_identified);
+    let properties: serde_json::Value = serde_json::from_str(&person.properties).unwrap();
+    assert_eq!(properties["email"], "user@example.com");
+    assert!(properties.get("$initial_browser").is_some(), "{properties}");
+    let ids: Vec<String> = PersonDistinctId::filter_by_person_id(person.id)
+        .exec(&mut db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|link| link.distinct_id)
+        .collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    assert!(ids.contains(anonymous), "{ids:?} lacks {anonymous}");
 }
