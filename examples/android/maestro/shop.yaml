@@ -8,8 +8,8 @@ appId: com.oxtrail.shop
 - tapOn:
     id: "email"
 - inputText: "android-device@example.com"
-- hideKeyboard
-- tapOn: "Sign in"
+- tapOn:
+    id: "sign_in"
 - waitForAnimationToEnd
 # In the background, posthog-android sends what it has queued.
 - pressKey: Home

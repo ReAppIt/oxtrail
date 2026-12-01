@@ -74,7 +74,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: playwright-results
-          path: tests/e2e/test-results
+          path: |
+            tests/e2e/test-results
+            ~/.maestro/tests
           retention-days: 7
       - if: always()
         run: $COMPOSE down --volumes
