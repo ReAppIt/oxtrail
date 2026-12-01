@@ -1,0 +1,10 @@
+//! Oxtrail: a self-hosted backend that PostHog's official SDKs talk to unchanged.
+
+pub mod clock;
+pub mod config;
+pub mod db;
+pub mod http;
+pub mod intake;
+pub mod models;
+pub mod projects;
+pub mod ui;

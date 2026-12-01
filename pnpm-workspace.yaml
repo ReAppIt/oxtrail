@@ -1,0 +1,37 @@
+packages:
+  - apps/*
+  - packages/*
+  - tests/sdk
+
+# React and TypeScript match ReAppIt/core's shared versions.
+catalog:
+  "@types/node": 24.19.4
+  "@types/react": ^19.3.0
+  "@types/react-dom": ^19.3.0
+  lucide-react: ^1.72.0
+  next-themes: ^0.4.6
+  react: 19.3.1
+  react-dom: 19.3.1
+  sonner: ^2.0.8
+  tailwindcss: ^4.3.5
+  typescript: 7.0.2
+
+# Every package that peer-depends on vite gets the core Vite+ ships instead.
+overrides:
+  vite: npm:@voidzero-dev/vite-plus-core@8.3.8001
+
+# core-js (from posthog-js) only prints a banner on install.
+allowBuilds:
+  core-js: false
+
+minimumReleaseAgeExclude:
+  - "@posthog/core@1.69.4"
+  - posthog-js@1.456.2
+
+permissions:
+  "@tanstack/react-router":
+    skills: false
+  "@tanstack/react-start":
+    skills: false
+  "@tanstack/router-plugin":
+    skills: false

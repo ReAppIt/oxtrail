@@ -1,0 +1,36 @@
+[package]
+name = "oxtrail"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+description = "Self-hosted analytics, errors and logs backend for PostHog's official SDKs, in one Rust binary"
+repository = "https://github.com/ReAppIt/oxtrail"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+axum = "0.8.9"
+base64 = "0.23.1"
+clap = { version = "4.6.10", features = ["derive"] }
+flate2 = "1.1.11"
+form_urlencoded = "1.2.3"
+getrandom = "0.4.3"
+include_dir = "0.7.4"
+jiff = "1.0.3"
+lz-str = "0.2.1"
+mime_guess = "2.0.5"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tower-http = { version = "0.7.1", features = ["cors"] }
+tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal"] }
+# Toasty 0.11 is on Turso 0.7; Turso 0.8 support is only on main so far.
+toasty = { git = "https://github.com/tokio-rs/toasty", rev = "90a9094272f49675e94e5c37b8e60dda1ca93c4c", features = ["migration", "turso"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+uuid = { version = "1.29.3", features = ["v4", "v7"] }
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+tokio = { version = "1.54.1", features = ["process"] }
+tower = { version = "0.5.3", features = ["util"] }

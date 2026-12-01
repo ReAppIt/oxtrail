@@ -1,0 +1,3 @@
+{
+  "extends": "@oxtrail/config/tsconfig.base.json"
+}

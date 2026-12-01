@@ -1,0 +1,27 @@
+import { defineConfig } from "vite-plus";
+
+const ignored = [
+  "**/node_modules/**",
+  "apps/*/dist/**",
+  "**/.tanstack/**",
+  "apps/*/src/routeTree.gen.ts",
+  // The Rust side: cargo fmt, Toasty and hand-written docs own these.
+  "target/**",
+  "toasty/**",
+  "*.toml",
+  "*.md",
+  "docs/**",
+];
+
+export default defineConfig({
+  lint: {
+    ignorePatterns: ignored,
+    options: { typeAware: true, typeCheck: true },
+  },
+  fmt: {
+    ignorePatterns: ignored,
+    singleQuote: false,
+    semi: true,
+    sortPackageJson: true,
+  },
+});

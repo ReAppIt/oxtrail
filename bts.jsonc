@@ -1,0 +1,27 @@
+// Better-T-Stack, adapted: the backend is the Rust server at the repository root.
+// Its `apps/web` (TanStack Router) is `apps/app` here, the dashboard the binary
+// embeds; `apps/web` is the landing page, from a second run with
+// `--frontend tanstack-start`, prerendered to static HTML. Left out: varlock (no
+// environment values), TanStack Query, the test and chat scaffolding. tests/sdk
+// joins the workspace.
+
+{
+  "$schema": "https://r2.better-t-stack.dev/schema.json",
+  "version": "3.49.3",
+  "createdAt": "2026-12-01T08:25:46.115Z",
+  "reproducibleCommand": "pnpm create better-t-stack@3.49.3 oxtrail --frontend tanstack-router --backend none --runtime none --database none --orm none --api none --auth none --payments none --addons vite-plus --examples none --db-setup none --web-deploy none --server-deploy none --no-git --package-manager pnpm --no-install",
+  "database": "none",
+  "orm": "none",
+  "backend": "none",
+  "runtime": "none",
+  "frontend": ["tanstack-router"],
+  "addons": ["vite-plus"],
+  "examples": [],
+  "auth": "none",
+  "payments": "none",
+  "packageManager": "pnpm",
+  "dbSetup": "none",
+  "api": "none",
+  "webDeploy": "none",
+  "serverDeploy": "none",
+}
