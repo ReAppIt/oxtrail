@@ -1,1 +1,50 @@
 @import "@oxtrail/ui/globals.css";
+
+/* rrweb's replayer: the recorded page, and the pointer it moves over it. */
+.replay-screen .replayer-wrapper {
+  position: relative;
+}
+
+.replay-screen iframe {
+  border: 0;
+  background: #fff;
+  pointer-events: none;
+}
+
+.replay-screen .replayer-mouse {
+  position: absolute;
+  width: 16px;
+  height: 16px;
+  margin: -8px 0 0 -8px;
+  border: 2px solid #fff;
+  border-radius: 9999px;
+  background: var(--primary);
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 0.4);
+  transition:
+    left 0.05s linear,
+    top 0.05s linear;
+  pointer-events: none;
+}
+
+.replay-screen .replayer-mouse.active {
+  animation: replay-click 0.3s ease-out;
+}
+
+@keyframes replay-click {
+  from {
+    box-shadow: 0 0 0 0 var(--primary);
+  }
+  to {
+    box-shadow: 0 0 0 12px transparent;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .replay-screen .replayer-mouse {
+    transition: none;
+  }
+
+  .replay-screen .replayer-mouse.active {
+    animation: none;
+  }
+}

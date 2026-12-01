@@ -36,6 +36,8 @@ import { Route as AppProjectProjectIdInsightsRetentionRouteImport } from './rout
 import { Route as AppProjectProjectIdInsightsTrendsRouteImport } from './routes/_app/project/$projectId/insights/trends'
 import { Route as AppProjectProjectIdPersonsIndexRouteImport } from './routes/_app/project/$projectId/persons/index'
 import { Route as AppProjectProjectIdPersonsPersonIdRouteImport } from './routes/_app/project/$projectId/persons/$personId'
+import { Route as AppProjectProjectIdReplaysIndexRouteImport } from './routes/_app/project/$projectId/replays/index'
+import { Route as AppProjectProjectIdReplaysSessionIdRouteImport } from './routes/_app/project/$projectId/replays/$sessionId'
 
 const AppRoute = AppRouteImport.update({
   id: '/_app',
@@ -186,6 +188,18 @@ const AppProjectProjectIdPersonsPersonIdRoute =
     path: '/persons/$personId',
     getParentRoute: () => AppProjectProjectIdRoute,
   } as any)
+const AppProjectProjectIdReplaysIndexRoute =
+  AppProjectProjectIdReplaysIndexRouteImport.update({
+    id: '/replays/',
+    path: '/replays/',
+    getParentRoute: () => AppProjectProjectIdRoute,
+  } as any)
+const AppProjectProjectIdReplaysSessionIdRoute =
+  AppProjectProjectIdReplaysSessionIdRouteImport.update({
+    id: '/replays/$sessionId',
+    path: '/replays/$sessionId',
+    getParentRoute: () => AppProjectProjectIdRoute,
+  } as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof AppIndexRoute
@@ -210,10 +224,12 @@ export interface FileRoutesByFullPath {
   '/project/$projectId/insights/retention': typeof AppProjectProjectIdInsightsRetentionRoute
   '/project/$projectId/insights/trends': typeof AppProjectProjectIdInsightsTrendsRoute
   '/project/$projectId/persons/$personId': typeof AppProjectProjectIdPersonsPersonIdRoute
+  '/project/$projectId/replays/$sessionId': typeof AppProjectProjectIdReplaysSessionIdRoute
   '/project/$projectId/dashboards/': typeof AppProjectProjectIdDashboardsIndexRoute
   '/project/$projectId/errors/': typeof AppProjectProjectIdErrorsIndexRoute
   '/project/$projectId/insights/': typeof AppProjectProjectIdInsightsIndexRoute
   '/project/$projectId/persons/': typeof AppProjectProjectIdPersonsIndexRoute
+  '/project/$projectId/replays/': typeof AppProjectProjectIdReplaysIndexRoute
 }
 export interface FileRoutesByTo {
   '/login': typeof LoginRoute
@@ -235,10 +251,12 @@ export interface FileRoutesByTo {
   '/project/$projectId/insights/retention': typeof AppProjectProjectIdInsightsRetentionRoute
   '/project/$projectId/insights/trends': typeof AppProjectProjectIdInsightsTrendsRoute
   '/project/$projectId/persons/$personId': typeof AppProjectProjectIdPersonsPersonIdRoute
+  '/project/$projectId/replays/$sessionId': typeof AppProjectProjectIdReplaysSessionIdRoute
   '/project/$projectId/dashboards': typeof AppProjectProjectIdDashboardsIndexRoute
   '/project/$projectId/errors': typeof AppProjectProjectIdErrorsIndexRoute
   '/project/$projectId/insights': typeof AppProjectProjectIdInsightsIndexRoute
   '/project/$projectId/persons': typeof AppProjectProjectIdPersonsIndexRoute
+  '/project/$projectId/replays': typeof AppProjectProjectIdReplaysIndexRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -265,10 +283,12 @@ export interface FileRoutesById {
   '/_app/project/$projectId/insights/retention': typeof AppProjectProjectIdInsightsRetentionRoute
   '/_app/project/$projectId/insights/trends': typeof AppProjectProjectIdInsightsTrendsRoute
   '/_app/project/$projectId/persons/$personId': typeof AppProjectProjectIdPersonsPersonIdRoute
+  '/_app/project/$projectId/replays/$sessionId': typeof AppProjectProjectIdReplaysSessionIdRoute
   '/_app/project/$projectId/dashboards/': typeof AppProjectProjectIdDashboardsIndexRoute
   '/_app/project/$projectId/errors/': typeof AppProjectProjectIdErrorsIndexRoute
   '/_app/project/$projectId/insights/': typeof AppProjectProjectIdInsightsIndexRoute
   '/_app/project/$projectId/persons/': typeof AppProjectProjectIdPersonsIndexRoute
+  '/_app/project/$projectId/replays/': typeof AppProjectProjectIdReplaysIndexRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -295,10 +315,12 @@ export interface FileRouteTypes {
     | '/project/$projectId/insights/retention'
     | '/project/$projectId/insights/trends'
     | '/project/$projectId/persons/$personId'
+    | '/project/$projectId/replays/$sessionId'
     | '/project/$projectId/dashboards/'
     | '/project/$projectId/errors/'
     | '/project/$projectId/insights/'
     | '/project/$projectId/persons/'
+    | '/project/$projectId/replays/'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/login'
@@ -320,10 +342,12 @@ export interface FileRouteTypes {
     | '/project/$projectId/insights/retention'
     | '/project/$projectId/insights/trends'
     | '/project/$projectId/persons/$personId'
+    | '/project/$projectId/replays/$sessionId'
     | '/project/$projectId/dashboards'
     | '/project/$projectId/errors'
     | '/project/$projectId/insights'
     | '/project/$projectId/persons'
+    | '/project/$projectId/replays'
   id:
     | '__root__'
     | '/_app'
@@ -349,10 +373,12 @@ export interface FileRouteTypes {
     | '/_app/project/$projectId/insights/retention'
     | '/_app/project/$projectId/insights/trends'
     | '/_app/project/$projectId/persons/$personId'
+    | '/_app/project/$projectId/replays/$sessionId'
     | '/_app/project/$projectId/dashboards/'
     | '/_app/project/$projectId/errors/'
     | '/_app/project/$projectId/insights/'
     | '/_app/project/$projectId/persons/'
+    | '/_app/project/$projectId/replays/'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -552,6 +578,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppProjectProjectIdPersonsPersonIdRouteImport
       parentRoute: typeof AppProjectProjectIdRoute
     }
+    '/_app/project/$projectId/replays/': {
+      id: '/_app/project/$projectId/replays/'
+      path: '/replays'
+      fullPath: '/project/$projectId/replays/'
+      preLoaderRoute: typeof AppProjectProjectIdReplaysIndexRouteImport
+      parentRoute: typeof AppProjectProjectIdRoute
+    }
+    '/_app/project/$projectId/replays/$sessionId': {
+      id: '/_app/project/$projectId/replays/$sessionId'
+      path: '/replays/$sessionId'
+      fullPath: '/project/$projectId/replays/$sessionId'
+      preLoaderRoute: typeof AppProjectProjectIdReplaysSessionIdRouteImport
+      parentRoute: typeof AppProjectProjectIdRoute
+    }
   }
 }
 
@@ -608,9 +648,11 @@ interface AppProjectProjectIdRouteChildren {
   AppProjectProjectIdDashboardsDashboardIdRoute: typeof AppProjectProjectIdDashboardsDashboardIdRoute
   AppProjectProjectIdErrorsIssueIdRoute: typeof AppProjectProjectIdErrorsIssueIdRoute
   AppProjectProjectIdPersonsPersonIdRoute: typeof AppProjectProjectIdPersonsPersonIdRoute
+  AppProjectProjectIdReplaysSessionIdRoute: typeof AppProjectProjectIdReplaysSessionIdRoute
   AppProjectProjectIdDashboardsIndexRoute: typeof AppProjectProjectIdDashboardsIndexRoute
   AppProjectProjectIdErrorsIndexRoute: typeof AppProjectProjectIdErrorsIndexRoute
   AppProjectProjectIdPersonsIndexRoute: typeof AppProjectProjectIdPersonsIndexRoute
+  AppProjectProjectIdReplaysIndexRoute: typeof AppProjectProjectIdReplaysIndexRoute
 }
 
 const AppProjectProjectIdRouteChildren: AppProjectProjectIdRouteChildren = {
@@ -626,10 +668,13 @@ const AppProjectProjectIdRouteChildren: AppProjectProjectIdRouteChildren = {
   AppProjectProjectIdErrorsIssueIdRoute: AppProjectProjectIdErrorsIssueIdRoute,
   AppProjectProjectIdPersonsPersonIdRoute:
     AppProjectProjectIdPersonsPersonIdRoute,
+  AppProjectProjectIdReplaysSessionIdRoute:
+    AppProjectProjectIdReplaysSessionIdRoute,
   AppProjectProjectIdDashboardsIndexRoute:
     AppProjectProjectIdDashboardsIndexRoute,
   AppProjectProjectIdErrorsIndexRoute: AppProjectProjectIdErrorsIndexRoute,
   AppProjectProjectIdPersonsIndexRoute: AppProjectProjectIdPersonsIndexRoute,
+  AppProjectProjectIdReplaysIndexRoute: AppProjectProjectIdReplaysIndexRoute,
 }
 
 const AppProjectProjectIdRouteWithChildren =

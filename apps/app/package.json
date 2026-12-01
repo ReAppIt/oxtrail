@@ -13,6 +13,7 @@
     "@tanstack/react-router": "^1.170.46",
     "lucide-react": "catalog:",
     "next-themes": "catalog:",
+    "posthog-js": "1.456.2",
     "react": "catalog:",
     "react-dom": "catalog:",
     "recharts": "3.8.0",

@@ -1,4 +1,9 @@
-import { createFileRoute, getRouteApi } from "@tanstack/react-router";
+import { Checkbox } from "@oxtrail/ui/components/checkbox";
+import { Label } from "@oxtrail/ui/components/label";
+import { createFileRoute, getRouteApi, useRouter } from "@tanstack/react-router";
+import { useState } from "react";
+
+import { type Project, api } from "@/lib/api";
 
 const project = getRouteApi("/_app/project/$projectId");
 
@@ -40,6 +45,7 @@ function Settings() {
           {`new PostHog("${current.api_token}", { host: "${host}" });`}
         </pre>
       </section>
+      <Replay project={current} />
       {current.sentry_number ? (
         <section aria-labelledby="sentry">
           <h2 id="sentry" className="text-lg font-semibold">
@@ -55,6 +61,56 @@ function Settings() {
         </section>
       ) : null}
     </div>
+  );
+}
+
+/** The project's session replay switches, saved as they change. */
+function Replay({ project: current }: { project: Project }) {
+  const router = useRouter();
+  const [status, setStatus] = useState("");
+
+  async function change(changes: Parameters<typeof api.updateProject>[1]) {
+    setStatus("Saving…");
+    try {
+      await api.updateProject(current.id, changes);
+      await router.invalidate();
+      setStatus("Saved.");
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Not saved. Try again.");
+    }
+  }
+
+  return (
+    <section aria-labelledby="replay">
+      <h2 id="replay" className="text-lg font-semibold">
+        Session replay
+      </h2>
+      <p className="mt-1 text-sm text-muted-foreground">
+        PostHog's SDKs record sessions when this is on: posthog-js records the page, the mobile SDKs
+        send screenshots when their own session replay option is on too.
+      </p>
+      <div className="mt-3 grid gap-3">
+        <div className="flex items-center gap-2">
+          <Checkbox
+            id="record-sessions"
+            checked={current.session_recording_opt_in}
+            onCheckedChange={(checked) => void change({ session_recording_opt_in: checked })}
+          />
+          <Label htmlFor="record-sessions">Record sessions</Label>
+        </div>
+        <div className="flex items-center gap-2">
+          <Checkbox
+            id="record-console"
+            checked={current.capture_console_log_opt_in}
+            onCheckedChange={(checked) => void change({ capture_console_log_opt_in: checked })}
+          />
+          <Label htmlFor="record-console">Keep browser console logs in recordings</Label>
+        </div>
+      </div>
+      <p role="status" className="mt-2 text-sm text-muted-foreground">
+        {status}
+      </p>
+    </section>
   );
 }
 

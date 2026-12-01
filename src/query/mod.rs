@@ -140,6 +140,16 @@ pub async fn run(db: &toasty::Db, project: uuid::Uuid, query: &Value) -> Result<
         Some("RetentionQuery") => retention::run(db, project, &parse(source)?, &now).await?,
         Some("WebOverviewQuery") => web::overview(db, project, &parse(source)?, &now).await?,
         Some("WebStatsTableQuery") => web::stats(db, project, &parse(source)?, &now).await?,
+        Some("RecordingsQuery") => {
+            let query = parse(source)?;
+            let mut answer = crate::replay::api::run(db, project, &query, None).await?;
+            answer["next_cursor"] = answer.get("next_cursor").cloned().unwrap_or(Value::Null);
+            answer["query"] = source.clone();
+            answer["is_cached"] = json!(false);
+            answer["last_refresh"] = json!(now.timestamp().to_string());
+            answer["timezone"] = json!("UTC");
+            return Ok(answer);
+        }
         Some("HogQLQuery") => {
             return Err(QueryError::new(
                 "Oxtrail doesn't run HogQL: use a typed query such as TrendsQuery.",

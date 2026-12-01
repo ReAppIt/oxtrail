@@ -2,6 +2,8 @@
 // come from VITE_OXTRAIL_HOST, VITE_OXTRAIL_TOKEN and VITE_SENTRY_DSN, or ?host=, ?token= and ?dsn=.
 import * as Sentry from "@sentry/react";
 import posthog from "posthog-js";
+// Session replay's recorder, bundled, so recording needs no script from a CDN.
+import "posthog-js/dist/lazy-recorder";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 

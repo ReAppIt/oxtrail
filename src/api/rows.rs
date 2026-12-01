@@ -136,6 +136,14 @@ impl Row {
         self.optional_uuid(index).unwrap_or_default()
     }
 
+    /// A `BLOB` column; anything else reads as empty.
+    pub fn bytes(&self, index: usize) -> Vec<u8> {
+        match self.cell(index) {
+            Cell::Bytes(bytes) => bytes.clone(),
+            _ => Vec::new(),
+        }
+    }
+
     /// A JSON object column; anything else reads as `{}`.
     pub fn object(&self, index: usize) -> Map<String, Value> {
         serde_json::from_str(&self.text(index)).unwrap_or_default()

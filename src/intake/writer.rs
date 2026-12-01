@@ -38,11 +38,11 @@ pub struct NewEvent {
 #[derive(Debug, PartialEq, Eq)]
 pub struct QueueFull;
 
-/// Hands events, in batches, and logs to the one task that writes the database's big tables.
+/// Hands events, in batches, and logs and recordings to the one task that writes the big tables.
 #[derive(Clone)]
 pub struct EventWriter {
     sender: mpsc::Sender<Queued>,
-    logs: mpsc::Sender<Logs>,
+    jobs: mpsc::Sender<Job>,
     spool: Option<Arc<Mutex<Spool>>>,
 }
 
@@ -52,14 +52,21 @@ struct Queued {
     segment: Option<u64>,
 }
 
-/// Log rows to write, and the request waiting to hear they were.
-struct Logs {
-    rows: Vec<LogRecord>,
+/// A write that waits its turn between event batches.
+enum Write {
+    Logs(Vec<LogRecord>),
+    Recording(Box<crate::replay::Snapshot>),
+    DeleteRecordings(uuid::Uuid, Vec<String>),
+}
+
+/// A write, and the request waiting to hear it was stored.
+struct Job {
+    write: Write,
     stored: oneshot::Sender<Result<(), QueueFull>>,
 }
 
-/// Log requests waiting for the writer; more answer 503.
-const LOG_REQUESTS: usize = 64;
+/// Requests waiting for the writer; more answer 503.
+const WAITING_JOBS: usize = 64;
 
 impl EventWriter {
     /// Starts the writer task with the queue in memory only. It ends once every `EventWriter`
@@ -85,12 +92,12 @@ impl EventWriter {
         spool: Option<Arc<Mutex<Spool>>>,
     ) -> (Self, JoinHandle<()>) {
         let (sender, receiver) = mpsc::channel(capacity);
-        let (logs, log_receiver) = mpsc::channel(LOG_REQUESTS);
-        let task = tokio::spawn(run(db, receiver, log_receiver, spool.clone()));
+        let (jobs, job_receiver) = mpsc::channel(WAITING_JOBS);
+        let task = tokio::spawn(run(db, receiver, job_receiver, spool.clone()));
         (
             Self {
                 sender,
-                logs,
+                jobs,
                 spool,
             },
             task,
@@ -127,9 +134,33 @@ impl EventWriter {
         if rows.is_empty() {
             return Ok(());
         }
+        self.job(Write::Logs(rows)).await
+    }
+
+    /// Writes a recording's block between event batches and waits until it is stored.
+    pub async fn store_recording(
+        &self,
+        snapshot: crate::replay::Snapshot,
+    ) -> Result<(), QueueFull> {
+        self.job(Write::Recording(Box::new(snapshot))).await
+    }
+
+    /// Deletes recordings between event batches, so a delete never races a block being written.
+    pub async fn delete_recordings(
+        &self,
+        project: uuid::Uuid,
+        sessions: Vec<String>,
+    ) -> Result<(), QueueFull> {
+        if sessions.is_empty() {
+            return Ok(());
+        }
+        self.job(Write::DeleteRecordings(project, sessions)).await
+    }
+
+    async fn job(&self, write: Write) -> Result<(), QueueFull> {
         let (stored, done) = oneshot::channel();
-        self.logs
-            .try_send(Logs { rows, stored })
+        self.jobs
+            .try_send(Job { write, stored })
             .map_err(|_| QueueFull)?;
         done.await.unwrap_or(Err(QueueFull))
     }
@@ -174,16 +205,16 @@ pub async fn recover(db: &mut toasty::Db, dir: &Path) -> anyhow::Result<usize> {
 async fn run(
     mut db: toasty::Db,
     mut receiver: mpsc::Receiver<Queued>,
-    mut logs: mpsc::Receiver<Logs>,
+    mut jobs: mpsc::Receiver<Job>,
     spool: Option<Arc<Mutex<Spool>>>,
 ) {
     let mut batch = Vec::with_capacity(MAX_BATCH);
     loop {
         tokio::select! {
             biased;
-            Some(request) = logs.recv() => {
-                let stored = store_logs(&mut db, request.rows).await;
-                let _ = request.stored.send(stored);
+            Some(job) = jobs.recv() => {
+                let stored = write_job(&mut db, &job.write).await;
+                let _ = job.stored.send(stored);
             }
             count = receiver.recv_many(&mut batch, MAX_BATCH) => {
                 if count == 0 {
@@ -222,17 +253,24 @@ async fn write_events(db: &mut toasty::Db, batch: &[Queued], spool: Option<&Mute
     }
 }
 
-/// Tries of a log request before it's refused, so the SDK sends it again later.
-const LOG_ATTEMPTS: u32 = 3;
+/// Tries of a job before it's refused, so the SDK sends it again later.
+const JOB_ATTEMPTS: u32 = 3;
 
-async fn store_logs(db: &mut toasty::Db, rows: Vec<LogRecord>) -> Result<(), QueueFull> {
+async fn write_job(db: &mut toasty::Db, write: &Write) -> Result<(), QueueFull> {
     let mut delay = Duration::from_millis(100);
-    for attempt in 1..=LOG_ATTEMPTS {
-        match crate::logs::store(db, &rows).await {
+    for attempt in 1..=JOB_ATTEMPTS {
+        let result = match write {
+            Write::Logs(rows) => crate::logs::store(db, rows).await,
+            Write::Recording(snapshot) => crate::replay::store(db, snapshot).await,
+            Write::DeleteRecordings(project, sessions) => {
+                crate::replay::delete(db, *project, sessions).await
+            }
+        };
+        match result {
             Ok(()) => return Ok(()),
             Err(error) => {
-                tracing::error!(%error, attempt, count = rows.len(), "storing logs failed");
-                if attempt < LOG_ATTEMPTS {
+                tracing::error!(%error, attempt, "storing logs or a recording failed");
+                if attempt < JOB_ATTEMPTS {
                     tokio::time::sleep(delay).await;
                     delay *= 2;
                 }

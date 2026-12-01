@@ -1,4 +1,7 @@
-# Oxtrail
+| `GET`, `POST /api/projects/`, `GET`, `PATCH .../:id/` | List, create and change projects (name, session replay) || `.../session_recordings/`, `.../:id/`, `snapshots/`, `console_logs/`, `bulk_delete/` | Session recordings ([docs/compat/replay.md](docs/compat/replay.md)) |
+| `/s/` | Session recordings from posthog-js and the mobile SDKs |
+| `/flags/`, `/decide/` | Feature flags: always none for now |
+| `/array/<token>/config`, `/config.js` | Remote config: session recording as the project sets it; no flags or surveys |# Oxtrail
 
 A self-hosted backend for PostHog's official SDKs: product and web analytics,
 error tracking and logs in one Rust binary, on an embedded
@@ -9,9 +12,9 @@ PostHog's MCP server or Convex's PostHog log streams at Oxtrail's address,
 and they work unchanged.
 
 > **Status:** early development. Events, persons, trends, funnels, retention,
-> dashboards, web analytics, error issues and logs work, in the dashboard and
-> through PostHog's API. Session replay, feature flags and surveys are not yet
-> there.
+> dashboards, web analytics, error issues, logs and web session replay work, in
+> the dashboard and through PostHog's API. Feature flags and surveys are not yet
+> there, and mobile replays are taken in but not yet checked on devices.
 
 Oxtrail is not affiliated with PostHog. It implements the API that PostHog's
 open-source SDKs speak; "PostHog" is a trademark of PostHog Inc.
@@ -104,8 +107,9 @@ from PostHog's own capture and flags services. Persons (`$identify`, aliases,
 [`docs/compat/persons.md`](docs/compat/persons.md). `$exception` events and
 Sentry errors are grouped into issues as PostHog groups them
 ([`docs/compat/errors.md`](docs/compat/errors.md)), and logs are kept as PostHog's
-logs intake keeps them ([`docs/compat/logs.md`](docs/compat/logs.md)). Not yet:
-session replay.
+logs intake keeps them ([`docs/compat/logs.md`](docs/compat/logs.md)).
+Recordings are summed per session as PostHog's replay ingestion sums them
+([`docs/compat/replay.md`](docs/compat/replay.md)).
 
 ## Dashboard API
 
@@ -128,7 +132,7 @@ need a session.
 | `.../insights/`, `.../dashboards/` and their items | Saved insights and dashboards ([docs/compat/insights.md](docs/compat/insights.md)) |
 | `.../error_tracking/query/issues/`, `.../issue/`, `.../issue_events/`, `.../error_tracking/issues/:id/` | Error issues ([docs/compat/errors.md](docs/compat/errors.md)) |
 | `.../logs/query/`, `count/`, `count-ranges/`, `sparkline/`, `attributes/`, `values/`, `has_logs/` | Logs ([docs/compat/logs.md](docs/compat/logs.md)) |
-| `POST /api/projects/:id/query/` | PostHog's typed queries: trends, funnels, retention and web analytics ([docs/compat/query.md](docs/compat/query.md)) |
+| `POST /api/projects/:id/query/` | PostHog's typed queries: trends, funnels, retention, web analytics and recordings ([docs/compat/query.md](docs/compat/query.md)) |
 
 ## Examples
 

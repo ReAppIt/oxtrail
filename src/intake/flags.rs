@@ -12,6 +12,7 @@ use super::decode::{self, DecodeError};
 use super::token;
 use crate::clock::now_ms;
 use crate::http::AppState;
+use crate::models::Project;
 
 /// Request bodies larger than this are refused before decoding.
 pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -35,8 +36,32 @@ enum Shape {
     DecideEnabled,
 }
 
-/// The remote config of a project with no flags, no surveys and session recording off.
-pub fn remote_config() -> Value {
+/// The remote config of a project with no flags or surveys; session recording as `project` sets it.
+pub fn remote_config(project: Option<&Project>) -> Value {
+    let recording = project
+        .filter(|project| project.session_recording_opt_in == Some(true))
+        .map_or(Value::Bool(false), |project| {
+            json!({
+                "endpoint": "/s/",
+                "consoleLogRecordingEnabled": project.capture_console_log_opt_in.unwrap_or(true),
+                "recorderVersion": "v2",
+                "version": 1,
+                "sampleRate": null,
+                "minimumDurationMilliseconds": null,
+                "linkedFlag": null,
+                "networkPayloadCapture": null,
+                "masking": null,
+                "urlTriggers": [],
+                "urlBlocklist": [],
+                "eventTriggers": [],
+                "triggerMatchType": null,
+                "scriptConfig": null,
+                "domains": [],
+                "recordCanvas": false,
+                "canvasFps": null,
+                "canvasQuality": null,
+            })
+        });
     json!({
         "supportedCompression": ["gzip", "gzip-js"],
         "hasFeatureFlags": false,
@@ -47,7 +72,7 @@ pub fn remote_config() -> Value {
         "captureDeadClicks": false,
         "capturePerformance": false,
         "heatmaps": false,
-        "sessionRecording": false,
+        "sessionRecording": recording,
         "surveys": false,
         "productTours": false,
         "conversations": false,
@@ -77,9 +102,9 @@ pub async fn flags(
         }
         Method::HEAD => return StatusCode::OK.into_response(),
         Method::GET => {
-            let mut body = flags_body(Shape::V2, false);
+            let mut body = flags_body(Shape::V2, None);
             if let Value::Object(object) = &mut body {
-                let config = remote_config();
+                let config = remote_config(None);
                 for key in ["supportedCompression", "sessionRecording"] {
                     object.insert(key.into(), config[key].clone());
                 }
@@ -127,19 +152,19 @@ pub async fn flags(
     let Some(token) = token else {
         return not_authenticated("not_authenticated", "No API token provided.");
     };
-    let known = match token::validate(token) {
-        Err(_) => false,
-        Ok(()) => match state.tokens.project_id(token).await {
-            Ok(project) => project.is_some(),
+    let project = match token::validate(token) {
+        Err(_) => None,
+        Ok(()) => match state.tokens.project(token).await {
+            Ok(project) => project,
             Err(error) => {
                 tracing::error!(%error, "project lookup failed");
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
         },
     };
-    if !known {
+    let Some(project) = project else {
         return not_authenticated("authentication_failed", "Project API key invalid.");
-    }
+    };
     let flags_disabled = request.get("disable_flags") == Some(&Value::Bool(true));
     let has_distinct_id = ["distinct_id", "$distinct_id"]
         .iter()
@@ -153,7 +178,8 @@ pub async fn flags(
     }
 
     let (shape, include_config) = shape(route, version, config);
-    Json(flags_body(shape, include_config)).into_response()
+    let config = include_config.then_some(&project);
+    Json(flags_body(shape, config)).into_response()
 }
 
 pub async fn config(
@@ -181,16 +207,16 @@ pub async fn config(
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    match state.tokens.project_id(&token).await {
-        Ok(Some(_)) => {}
+    let project = match state.tokens.project(&token).await {
+        Ok(Some(project)) => project,
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(error) => {
             tracing::error!(%error, "project lookup failed");
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
-    }
+    };
 
-    let config = remote_config();
+    let config = remote_config(Some(&project));
     let mut response = if file == "config" {
         Json(config).into_response()
     } else {
@@ -230,7 +256,8 @@ fn shape(route: Route, version: Option<&str>, config: Option<bool>) -> (Shape, b
     }
 }
 
-fn flags_body(shape: Shape, include_config: bool) -> Value {
+/// The flags answer; with `config`, that project's remote config is merged in.
+fn flags_body(shape: Shape, config: Option<&Project>) -> Value {
     let mut body = Map::new();
     body.insert("errorsWhileComputingFlags".into(), json!(false));
     match shape {
@@ -250,7 +277,9 @@ fn flags_body(shape: Shape, include_config: bool) -> Value {
     }
     body.insert("requestId".into(), json!(uuid::Uuid::now_v7().to_string()));
     body.insert("evaluatedAt".into(), json!(now_ms()));
-    if include_config && let Value::Object(config) = remote_config() {
+    if let Some(project) = config
+        && let Value::Object(config) = remote_config(Some(project))
+    {
         for (key, value) in config {
             body.entry(key).or_insert(value);
         }
@@ -352,7 +381,7 @@ mod tests {
 
     #[test]
     fn v2_body_without_config() {
-        let body = flags_body(Shape::V2, false);
+        let body = flags_body(Shape::V2, None);
         assert_eq!(body["flags"], json!({}));
         assert_eq!(body["errorsWhileComputingFlags"], json!(false));
         assert!(body.get("hasFeatureFlags").is_none());

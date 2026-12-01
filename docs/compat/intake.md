@@ -300,8 +300,8 @@ top-level value winning (`nodejs/src/common/utils/event.ts`, `sanitizeEvent`). W
 **Replay (`$snapshot`) never comes through capture.** Browser and mobile send it to `POST /s/` (or
 `sessionRecording.endpoint`): a gzipped JSON array of `$snapshot` events (`$snapshot_data`, `$session_id`,
 `$window_id`; token in `properties.token` from the browser, `api_key` per event from mobile). The SDKs record only
-when config `sessionRecording` is an object, so `false` keeps them off. Answer a stray `/s/` with 404: the browser
-drops every 4xx, mobile drops all but 408, 413, 429, 3xx and 5xx.
+when config `sessionRecording` is an object, so `false` keeps them off. Oxtrail takes them as replay.md says: the
+browser drops every 4xx, mobile drops all but 408, 413, 429, 3xx and 5xx.
 
 Sources: `rust/capture/src/v0_request.rs` (`DataType`, `events()`), `rust/capture/src/events/analytics.rs`, `rust/capture/src/router.rs` (`/s`), `rust/capture/src/payload/recordings.rs`;
 posthog-js `packages/browser/src/posthog-core.ts`, `packages/browser/src/extensions/replay/external/lazy-loaded-session-recorder.ts`, `packages/node/src/client.ts`; posthog-android `PostHog.kt`; posthog-ios `PostHog/PostHogSDK.swift`.

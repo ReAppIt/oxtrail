@@ -55,7 +55,33 @@ export type Project = {
   created_at: string;
   /** The project's number in Sentry DSNs. */
   sentry_number: number | null;
+  /** Session replay on: SDKs record when this is true. */
+  session_recording_opt_in: boolean;
+  /** Recordings keep browser console logs. */
+  capture_console_log_opt_in: boolean;
 };
+
+export type Recording = {
+  id: string;
+  distinct_id: string;
+  viewed: boolean;
+  recording_duration: number;
+  active_seconds: number;
+  start_time: string;
+  end_time: string;
+  click_count: number;
+  keypress_count: number;
+  console_error_count: number;
+  start_url: string | null;
+  snapshot_source: string;
+  snapshot_library: string | null;
+  ongoing: boolean;
+  person: { id: string | null; name: string | null; distinct_ids: string[] };
+};
+
+export type RecordingPage = { results: Recording[]; has_next: boolean; next_cursor?: string };
+
+export type ConsoleLog = { timestamp: string; level: "info" | "warn" | "error"; message: string };
 
 export type Page<T> = { results: T[]; next: string | null };
 
@@ -236,6 +262,40 @@ export const api = {
   projects: () => request<Page<Project>>("GET", "/api/projects/"),
   project: (id: string) => request<Project>("GET", `/api/projects/${id}/`),
   createProject: (name: string) => request<Project>("POST", "/api/projects/", { name }),
+  updateProject: (
+    id: string,
+    changes: Partial<
+      Pick<Project, "name" | "session_recording_opt_in" | "capture_console_log_opt_in">
+    >,
+  ) => request<Project>("PATCH", `/api/projects/${id}/`, changes),
+  recordings: (project: string, filters: { date_from?: string; limit?: string; after?: string }) =>
+    request<RecordingPage>("GET", `/api/projects/${project}/session_recordings/${query(filters)}`),
+  recording: (project: string, id: string) =>
+    request<Recording>("GET", `/api/projects/${project}/session_recordings/${id}/`),
+  markViewed: (project: string, id: string) =>
+    request<{ success: boolean }>("PATCH", `/api/projects/${project}/session_recordings/${id}/`, {
+      viewed: true,
+    }),
+  snapshotSources: (project: string, id: string) =>
+    request<{ sources: { blob_key: string }[] }>(
+      "GET",
+      `/api/projects/${project}/session_recordings/${id}/snapshots/`,
+    ),
+  /** Blocks `start..=end` as JSON lines of `[windowId, event]`. */
+  snapshotBlocks: async (project: string, id: string, start: number, end: number) => {
+    const response = await fetch(
+      `/api/projects/${project}/session_recordings/${id}/snapshots/${query({ source: "blob_v2", start_blob_key: String(start), end_blob_key: String(end) })}`,
+      { credentials: "same-origin" },
+    );
+    if (!response.ok)
+      throw new ApiError(response.status, "unknown", "The recording can't be loaded.");
+    return response.text();
+  },
+  consoleLogs: (project: string, id: string) =>
+    request<{ results: ConsoleLog[] }>(
+      "GET",
+      `/api/projects/${project}/session_recordings/${id}/console_logs/?limit=500`,
+    ),
   events: (project: string, filters: { event?: string; person_id?: string }) =>
     request<Page<EventRow>>("GET", `/api/projects/${project}/events/${query(filters)}`),
   persons: (project: string, filters: { search?: string }) =>

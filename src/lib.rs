@@ -14,4 +14,5 @@ pub mod organization;
 pub mod persons;
 pub mod projects;
 pub mod query;
+pub mod replay;
 pub mod ui;

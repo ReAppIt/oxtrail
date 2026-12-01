@@ -17,6 +17,7 @@ export function App({ configured }: { configured: boolean }) {
     try {
       chargeCard();
     } catch (error) {
+      console.error("Payment failed", error);
       posthog.captureException(error);
       Sentry.captureException(error);
       posthog.captureLog({
