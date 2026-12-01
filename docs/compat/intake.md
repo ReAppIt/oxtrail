@@ -318,8 +318,10 @@ posthog-js `packages/browser/src/posthog-core.ts`, `packages/browser/src/extensi
 ## 7. Where Oxtrail differs (2026-12-01)
 
 - Capture V1 accepts `Content-Encoding` `gzip` and `deflate` only; `br` and `zstd` get 415. No SDK sends them.
-- Accepted events are queued, then written in batches; a full queue answers 503 (V1: with `Retry-After: 1`).
-  A failed batch write is logged and its events are lost until the disk spool exists.
+- Accepted events go to a disk spool (`<data dir>/spool`) and a queue, then are written in batches; a full
+  queue, or a spool that can't be written, answers 503 (V1: with `Retry-After: 1`). A failed batch write is
+  retried with backoff, never dropped; after 10 tries it's written one event at a time, and only an event that
+  still fails is lost (logged). On startup, events a crash left in the spool are stored, skipping stored ones.
 - Properties over 1 MiB: legacy capture answers 413 for the request; Capture V1 stores the event with `{}`.
 - No feature flags yet: `/flags` and `/decide` always answer "no flags", and remote config says `hasFeatureFlags: false`.
 - No 408 for stalled bodies and no quota or rate limits.

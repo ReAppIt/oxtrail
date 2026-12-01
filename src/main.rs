@@ -1,7 +1,7 @@
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use oxtrail::config::Config;
-use oxtrail::intake::writer::EventWriter;
+use oxtrail::intake::writer::{self, EventWriter};
 use oxtrail::{db, http, projects};
 use tracing_subscriber::EnvFilter;
 
@@ -75,7 +75,15 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn serve(config: Config, db: toasty::Db) -> anyhow::Result<()> {
-    let (events, writer) = EventWriter::start(db.clone(), QUEUE_CAPACITY);
+    let spool = config.data_dir.join("spool");
+    let recovered = writer::recover(&mut db.clone(), &spool).await?;
+    if recovered > 0 {
+        tracing::info!(
+            recovered,
+            "stored the events a previous run left in the spool"
+        );
+    }
+    let (events, writer) = EventWriter::start_spooled(db.clone(), QUEUE_CAPACITY, &spool)?;
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(listen = %config.listen, "oxtrail started");
     let mut state = http::AppState::new(db, events);

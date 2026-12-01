@@ -64,7 +64,7 @@ at a time.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `OXTRAIL_LISTEN` | `0.0.0.0:8000` | Address to listen on |
-| `OXTRAIL_DATA_DIR` | `data` | Directory of the database file |
+| `OXTRAIL_DATA_DIR` | `data` | Directory of the database file and the spool of accepted events not yet stored |
 | `OXTRAIL_ALLOW_REGISTRATION` | `false` | `true`: anyone may sign up, not only the first user |
 | `RUST_LOG` | `info` | Log filter |
 
