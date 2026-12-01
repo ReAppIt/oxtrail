@@ -1,0 +1,15 @@
+# The shop on a device, tapped through as a person would: CI's devices workflow runs it.
+appId: com.oxtrail.shop
+---
+- launchApp:
+    clearState: true
+- tapOn: "Add to cart"
+- tapOn: "Add to cart"
+- tapOn:
+    id: "email"
+- inputText: "android-device@example.com"
+- hideKeyboard
+- tapOn: "Sign in"
+- waitForAnimationToEnd
+# In the background, posthog-android sends what it has queued.
+- pressKey: Home

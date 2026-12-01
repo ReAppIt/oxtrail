@@ -204,6 +204,12 @@ docker compose -f compose.yaml -f tests/e2e/compose.ci.yaml down --volumes
 vp run build && cargo build && vp -C tests/e2e exec playwright test
 ```
 
+The device check (`15-android-replay.spec.ts`) runs only in the Devices
+workflow, nightly, on request, and on pull requests that touch replay or the
+Android example: an emulator runs `examples/android` with posthog-android's
+session replay on, Maestro taps through it (`examples/android/maestro/shop.yaml`),
+and the portal plays the screenshots back. Elsewhere it is skipped.
+
 ## Schema changes
 
 Tables are [Toasty](https://github.com/tokio-rs/toasty) models in

@@ -7,10 +7,12 @@ import com.posthog.android.PostHogAndroidConfig
 
 /** What the shop sends to Oxtrail, through posthog-android as any app would use it. */
 object Shop {
-    fun start(context: Context, host: String, token: String, debug: Boolean = false) {
+    /** With `replay`, posthog-android records screenshots when the project's remote config asks it to. */
+    fun start(context: Context, host: String, token: String, debug: Boolean = false, replay: Boolean = false) {
         val config = PostHogAndroidConfig(projectToken = token, host = host)
         config.flushAt = 1
         config.debug = debug
+        config.sessionReplay = replay
         config.logs.serviceName = "android-shop"
         config.logs.flushAt = 1
         PostHogAndroid.setup(context, config)
