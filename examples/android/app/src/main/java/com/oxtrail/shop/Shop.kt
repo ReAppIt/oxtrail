@@ -1,0 +1,28 @@
+package com.oxtrail.shop
+
+import android.content.Context
+import com.posthog.PostHog
+import com.posthog.android.PostHogAndroid
+import com.posthog.android.PostHogAndroidConfig
+
+/** What the shop sends to Oxtrail, through posthog-android as any app would use it. */
+object Shop {
+    fun start(context: Context, host: String, token: String, debug: Boolean = false) {
+        val config = PostHogAndroidConfig(projectToken = token, host = host)
+        config.flushAt = 1
+        config.debug = debug
+        PostHogAndroid.setup(context, config)
+    }
+
+    fun addToCart() {
+        PostHog.capture("add_to_cart", properties = mapOf("product" to "Oxtrail mug", "price" to 12))
+    }
+
+    fun signIn(email: String) {
+        PostHog.identify(email, userProperties = mapOf("email" to email))
+    }
+
+    fun flush() {
+        PostHog.flush()
+    }
+}

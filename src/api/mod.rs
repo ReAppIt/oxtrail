@@ -108,6 +108,10 @@ struct EventFilters {
     event: Option<String>,
     distinct_id: Option<String>,
     person_id: Option<uuid::Uuid>,
+    /// Only events after this time (exclusive), as PostHog takes it: RFC 3339 or a UTC date-time.
+    after: Option<String>,
+    /// Only events before this time (exclusive).
+    before: Option<String>,
     cursor: Option<String>,
     limit: Option<usize>,
 }
@@ -124,6 +128,24 @@ async fn list_events(
         Err(response) => return response,
     };
     let limit = filters.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let mut range = [None, None];
+    for (slot, (name, value)) in range
+        .iter_mut()
+        .zip([("after", &filters.after), ("before", &filters.before)])
+    {
+        if let Some(value) = value {
+            match crate::intake::time::parse_lenient(value) {
+                Some(ms) => *slot = Some(ms),
+                None => {
+                    return problem(
+                        StatusCode::BAD_REQUEST,
+                        &format!("invalid_{name}"),
+                        &format!("`{name}` must be a date and time, such as 2026-12-01T10:00:00Z."),
+                    );
+                }
+            }
+        }
+    }
     let mut sql = String::from(
         "SELECT e.uuid, e.event, e.distinct_id, e.timestamp_ms, e.properties, \
          p.id, p.properties, p.is_identified \
@@ -141,6 +163,12 @@ async fn list_events(
     }
     if let Some(person) = filters.person_id {
         sql += &format!(" AND d.person_id = {}", binds.uuid(person));
+    }
+    if let [Some(after), _] = range {
+        sql += &format!(" AND e.timestamp_ms > {}", binds.int(after));
+    }
+    if let [_, Some(before)] = range {
+        sql += &format!(" AND e.timestamp_ms < {}", binds.int(before));
     }
     if let Some((ms, id)) = filters.cursor.as_deref().and_then(cursor_after) {
         let (ms, id) = (binds.int(ms), binds.uuid(id));
@@ -165,6 +193,8 @@ async fn list_events(
         for (key, value) in [
             ("event", &filters.event),
             ("distinct_id", &filters.distinct_id),
+            ("after", &filters.after),
+            ("before", &filters.before),
         ] {
             if let Some(value) = value {
                 query.append_pair(key, value);

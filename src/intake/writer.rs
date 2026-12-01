@@ -1,5 +1,12 @@
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+
+use super::spool::{self, Spool};
 
 use crate::models::Event;
 use crate::persons::PersonStep;
@@ -9,7 +16,7 @@ use crate::persons::store::{self, EventRef};
 const MAX_BATCH: usize = 1_000;
 
 /// An event accepted by intake, waiting to be written.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct NewEvent {
     pub uuid: uuid::Uuid,
     pub project_id: uuid::Uuid,
@@ -22,21 +29,49 @@ pub struct NewEvent {
     pub person: PersonStep,
 }
 
-/// The queue is full: the caller should answer 503 so the SDK retries later.
+/// Intake can't take the events now (queue full, or the spool unwritable): answer 503 so the SDK retries.
 #[derive(Debug, PartialEq, Eq)]
 pub struct QueueFull;
 
 /// Hands events to the one task that writes them, in batches.
 #[derive(Clone)]
 pub struct EventWriter {
-    sender: mpsc::Sender<NewEvent>,
+    sender: mpsc::Sender<Queued>,
+    spool: Option<Arc<Mutex<Spool>>>,
+}
+
+/// An event and the spool segment holding it.
+struct Queued {
+    event: NewEvent,
+    segment: Option<u64>,
 }
 
 impl EventWriter {
-    /// Starts the writer task. It ends once every `EventWriter` clone is dropped and the queue is empty.
+    /// Starts the writer task with the queue in memory only. It ends once every `EventWriter`
+    /// clone is dropped and the queue is empty.
     pub fn start(db: toasty::Db, capacity: usize) -> (Self, JoinHandle<()>) {
+        Self::spawn(db, capacity, None)
+    }
+
+    /// Starts the writer task with every accepted event spooled in `dir` until stored.
+    /// Store what a previous run left there with [`recover`] first.
+    pub fn start_spooled(
+        db: toasty::Db,
+        capacity: usize,
+        dir: &Path,
+    ) -> std::io::Result<(Self, JoinHandle<()>)> {
+        let spool = Arc::new(Mutex::new(Spool::open(dir)?));
+        Ok(Self::spawn(db, capacity, Some(spool)))
+    }
+
+    fn spawn(
+        db: toasty::Db,
+        capacity: usize,
+        spool: Option<Arc<Mutex<Spool>>>,
+    ) -> (Self, JoinHandle<()>) {
         let (sender, receiver) = mpsc::channel(capacity);
-        (Self { sender }, tokio::spawn(run(db, receiver)))
+        let task = tokio::spawn(run(db, receiver, spool.clone()));
+        (Self { sender, spool }, task)
     }
 
     /// Queues all of `events` or none of them.
@@ -44,30 +79,121 @@ impl EventWriter {
         if events.is_empty() {
             return Ok(());
         }
+        // One lock over spooling and queueing, so the queue keeps the spool's order.
+        let mut spool = self.spool.as_ref().map(|spool| lock(spool));
         let permits = self
             .sender
             .try_reserve_many(events.len())
             .map_err(|_| QueueFull)?;
+        let segment = match spool.as_deref_mut().map(|spool| spool.append(&events)) {
+            Some(Ok(id)) => Some(id),
+            Some(Err(error)) => {
+                tracing::error!(%error, "cannot write the spool; refusing events");
+                return Err(QueueFull);
+            }
+            None => None,
+        };
         for (permit, event) in permits.zip(events) {
-            permit.send(event);
+            permit.send(Queued { event, segment });
         }
         Ok(())
     }
 }
 
-async fn run(mut db: toasty::Db, mut receiver: mpsc::Receiver<NewEvent>) {
+fn lock(spool: &Mutex<Spool>) -> std::sync::MutexGuard<'_, Spool> {
+    spool.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Stores the events a previous run spooled but may not have written, then deletes its segments.
+/// Events already stored are skipped, so their person changes don't apply twice.
+pub async fn recover(db: &mut toasty::Db, dir: &Path) -> anyhow::Result<usize> {
+    let (events, files) = spool::leftovers(dir)?;
+    let mut seen = HashSet::new();
+    let mut fresh = Vec::new();
+    for event in events {
+        if seen.insert(event.uuid)
+            && Event::filter_by_uuid(event.uuid)
+                .first()
+                .exec(db)
+                .await?
+                .is_none()
+        {
+            fresh.push(Queued {
+                event,
+                segment: None,
+            });
+        }
+    }
+    for chunk in fresh.chunks(MAX_BATCH) {
+        write(db, chunk).await?;
+    }
+    for file in files {
+        std::fs::remove_file(file)?;
+    }
+    Ok(fresh.len())
+}
+
+/// Writes batches in order. A failed batch is retried with backoff, never dropped, so a full
+/// queue makes intake answer 503 meanwhile; after [`ATTEMPTS`] it's written one event at a time.
+async fn run(
+    mut db: toasty::Db,
+    mut receiver: mpsc::Receiver<Queued>,
+    spool: Option<Arc<Mutex<Spool>>>,
+) {
     let mut batch = Vec::with_capacity(MAX_BATCH);
     while receiver.recv_many(&mut batch, MAX_BATCH).await > 0 {
-        if let Err(error) = write(&mut db, &batch).await {
-            tracing::error!(%error, count = batch.len(), "events lost: batch write failed");
+        if let Some(spool) = &spool
+            && let Err(error) = lock(spool).sync()
+        {
+            tracing::warn!(%error, "could not flush the spool");
+        }
+        write_with_retries(&mut db, &batch).await;
+        if let Some(spool) = &spool {
+            let mut stored: HashMap<u64, u64> = HashMap::new();
+            for queued in &batch {
+                if let Some(segment) = queued.segment {
+                    *stored.entry(segment).or_default() += 1;
+                }
+            }
+            let mut spool = lock(spool);
+            for (segment, count) in stored {
+                spool.stored(segment, count);
+            }
         }
         batch.clear();
     }
+    if let Some(spool) = &spool
+        && let Err(error) = lock(spool).close_current()
+    {
+        tracing::warn!(%error, "could not close the spool");
+    }
 }
 
-async fn write(db: &mut toasty::Db, batch: &[NewEvent]) -> toasty::Result<()> {
+/// Tries of a whole batch before it's written event by event.
+const ATTEMPTS: u32 = 10;
+
+async fn write_with_retries(db: &mut toasty::Db, batch: &[Queued]) {
+    let mut delay = Duration::from_millis(100);
+    for attempt in 1..=ATTEMPTS {
+        match write(db, batch).await {
+            Ok(()) => return,
+            Err(error) => {
+                tracing::error!(%error, attempt, count = batch.len(), "batch write failed; retrying");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(30));
+            }
+        }
+    }
+    for queued in batch {
+        if let Err(error) = write(db, std::slice::from_ref(queued)).await {
+            tracing::error!(%error, uuid = %queued.event.uuid, "event lost: it can't be written");
+        }
+    }
+}
+
+async fn write(db: &mut toasty::Db, batch: &[Queued]) -> toasty::Result<()> {
     let mut tx = db.transaction().await?;
-    for event in batch {
+    for Queued { event, .. } in batch {
         match &event.person {
             PersonStep::Drop => continue,
             PersonStep::Personless => {}

@@ -3,10 +3,11 @@
 
 pub mod store;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// What an event asks of persons.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PersonStep {
     /// Stored without a person (`$process_person_profile: false`).
     Personless,
@@ -17,7 +18,7 @@ pub enum PersonStep {
 }
 
 /// The person changes one event states, before looking at the person.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct PersonOps {
     pub set: Map<String, Value>,
     /// `$set_once` keys that `$set` doesn't also name.
@@ -31,7 +32,7 @@ pub struct PersonOps {
 }
 
 /// The other distinct ID an `$identify`, `$create_alias` or `$merge_dangerously` names.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Merge {
     pub other_distinct_id: String,
     /// `$merge_dangerously` also merges a person who is already identified.

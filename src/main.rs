@@ -1,7 +1,7 @@
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use oxtrail::config::Config;
-use oxtrail::intake::writer::EventWriter;
+use oxtrail::intake::writer::{self, EventWriter};
 use oxtrail::{db, http, projects};
 use tracing_subscriber::EnvFilter;
 
@@ -37,8 +37,10 @@ enum ProjectCommand {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
-        // Plain text in containers: log viewers show colour codes as noise.
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
+        // On stderr, so command output (a new project's token) stays clean on stdout. Plain text in
+        // containers: log viewers show colour codes as noise.
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
@@ -75,7 +77,15 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn serve(config: Config, db: toasty::Db) -> anyhow::Result<()> {
-    let (events, writer) = EventWriter::start(db.clone(), QUEUE_CAPACITY);
+    let spool = config.data_dir.join("spool");
+    let recovered = writer::recover(&mut db.clone(), &spool).await?;
+    if recovered > 0 {
+        tracing::info!(
+            recovered,
+            "stored the events a previous run left in the spool"
+        );
+    }
+    let (events, writer) = EventWriter::start_spooled(db.clone(), QUEUE_CAPACITY, &spool)?;
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(listen = %config.listen, "oxtrail started");
     let mut state = http::AppState::new(db, events);

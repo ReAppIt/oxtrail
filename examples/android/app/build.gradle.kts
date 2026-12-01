@@ -1,0 +1,47 @@
+plugins {
+    id("com.android.application")
+}
+
+android {
+    namespace = "com.oxtrail.shop"
+    compileSdk = 36
+
+    defaultConfig {
+        applicationId = "com.oxtrail.shop"
+        minSdk = 24
+        targetSdk = 36
+        versionCode = 1
+        versionName = "1.0"
+        // `./gradlew installDebug -PoxtrailHost=… -PoxtrailToken=phc_…` points the app at your server.
+        val host = providers.gradleProperty("oxtrailHost").getOrElse("http://10.0.2.2:8000")
+        val token = providers.gradleProperty("oxtrailToken").getOrElse("")
+        buildConfigField("String", "OXTRAIL_HOST", "\"$host\"")
+        buildConfigField("String", "OXTRAIL_TOKEN", "\"$token\"")
+    }
+
+    buildFeatures {
+        buildConfig = true
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+        unitTests.all { test ->
+            // The runner sends events to whatever OXTRAIL_HOST is, so it never counts as up to date.
+            test.outputs.upToDateWhen { false }
+            test.testLogging { events("failed"); showStandardStreams = true }
+        }
+    }
+}
+
+dependencies {
+    implementation("com.posthog:posthog-android:4.2.2")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("androidx.test:core:1.7.0")
+    testImplementation("org.robolectric:robolectric:4.18.1")
+}

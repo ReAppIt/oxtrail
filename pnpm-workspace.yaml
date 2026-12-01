@@ -22,13 +22,24 @@ catalog:
 overrides:
   vite: npm:@voidzero-dev/vite-plus-core@8.3.8001
 
-# core-js (from posthog-js) only prints a banner on install.
+# core-js (from posthog-js) only prints a banner on install; @parcel/watcher (from Expo's CLI) ships prebuilt binaries.
 allowBuilds:
+  "@parcel/watcher": false
   core-js: false
 
+# posthog-react-native imports react and react-native without declaring them, which would hand it
+# the workspace's other React.
+packageExtensions:
+  posthog-react-native:
+    peerDependencies:
+      react: "*"
+      react-native: "*"
+
 minimumReleaseAgeExclude:
-  - "@posthog/core@1.69.4"
+  - "@posthog/core@1.69.4 || 1.69.6"
   - posthog-js@1.456.2
+  - "@testing-library/react-native@14.1.1"
+  - posthog-react-native@4.88.2
 
 permissions:
   "@tanstack/react-router":

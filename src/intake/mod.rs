@@ -3,6 +3,7 @@
 pub mod decode;
 pub mod flags;
 pub mod scripts;
+pub mod spool;
 pub mod time;
 pub mod token;
 pub mod v0;

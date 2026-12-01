@@ -64,7 +64,7 @@ at a time.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `OXTRAIL_LISTEN` | `0.0.0.0:8000` | Address to listen on |
-| `OXTRAIL_DATA_DIR` | `data` | Directory of the database file |
+| `OXTRAIL_DATA_DIR` | `data` | Directory of the database file and the spool of accepted events not yet stored |
 | `OXTRAIL_ALLOW_REGISTRATION` | `false` | `true`: anyone may sign up, not only the first user |
 | `RUST_LOG` | `info` | Log filter |
 
@@ -114,7 +114,7 @@ need a session.
 | `GET`, `POST /api/invites/`, `DELETE /api/invites/:id/` | Invitations (admins) |
 | `GET`, `POST /api/personal_api_keys/`, `DELETE .../:id/` | Your personal API keys |
 | `GET`, `POST /api/projects/` | List and create projects |
-| `GET /api/projects/:id/events/` | Events, newest first; `event`, `distinct_id`, `person_id` filters |
+| `GET /api/projects/:id/events/` | Events, newest first; `event`, `distinct_id`, `person_id`, `after` and `before` filters |
 | `GET /api/projects/:id/persons/`, `.../persons/:id/` | Persons, newest first, with `search` |
 
 ## Examples
@@ -127,7 +127,27 @@ apps would:
 OXTRAIL_HOST=http://localhost:8000 OXTRAIL_TOKEN=phc_... vp -C examples/node run start
 # posthog-js in a React page, on port 5174
 VITE_OXTRAIL_HOST=http://localhost:8000 VITE_OXTRAIL_TOKEN=phc_... vp -C examples/react dev
+# posthog-ios, built for macOS (no simulator): the shop's features run once
+OXTRAIL_HOST=http://localhost:8000 OXTRAIL_TOKEN=phc_... swift run --package-path examples/ios shop-runner
+# posthog-android: the app's screen tapped through on the JVM by Robolectric (no emulator)
+cd examples/android && OXTRAIL_HOST=http://localhost:8000 OXTRAIL_TOKEN=phc_... ./gradlew :app:testDebugUnitTest
+# posthog-react-native: the Expo app's screen tapped through in Node by Jest (no emulator)
+OXTRAIL_HOST=http://localhost:8000 OXTRAIL_TOKEN=phc_... vp -C examples/react-native run runner
+# posthog_flutter: the app's screen tapped through by flutter test (no device), with the
+# Dart client posthog_flutter uses on Linux and Windows
+cd examples/flutter && OXTRAIL_HOST=http://localhost:8000 OXTRAIL_TOKEN=phc_... flutter test
 ```
+
+The mobile examples keep what the app does in shared code (`ShopFeatures` for
+iOS, `Shop` for Android, `src/shop.ts` for React Native), so a headless runner
+drives it today and the app itself on a simulator or emulator later, for
+session replay. On macOS, iOS and Android posthog_flutter wraps posthog-ios and
+posthog-android, which their own examples cover; the Flutter runner checks the
+Dart client. The React Native app starts with `vp -C examples/react-native
+run start`, reading `EXPO_PUBLIC_OXTRAIL_HOST` and `EXPO_PUBLIC_OXTRAIL_TOKEN`. The Android
+example needs JDK 21 and the Android SDK (`ANDROID_HOME`, or `sdk.dir` in
+`examples/android/local.properties`); on an emulator it reaches Oxtrail at
+`http://10.0.2.2:8000`, or wherever `-PoxtrailHost=` says.
 
 The portal checks run each example and then find what it sent in the
 dashboard.
@@ -155,7 +175,8 @@ its dashboard in Chromium with Playwright, starting with the first sign-up. CI
 builds the image and starts it from `compose.yaml` (with
 `tests/e2e/compose.ci.yaml` on top), then points them at it through
 `OXTRAIL_E2E_URL`. Without that variable they start the binary in
-`target/debug`:
+`target/debug`. The iOS check runs on macOS only, the Android one where the
+Android SDK is, and the Flutter one where `flutter` is on the PATH:
 
 ```bash
 docker build --tag oxtrail:ci .
