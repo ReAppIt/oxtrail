@@ -13,8 +13,12 @@ import { Route as AppRouteImport } from './routes/_app'
 import { Route as LoginRouteImport } from './routes/login'
 import { Route as SignupRouteImport } from './routes/signup'
 import { Route as AppIndexRouteImport } from './routes/_app/index'
+import { Route as AppSettingsRouteImport } from './routes/_app/settings'
 import { Route as AppProjectProjectIdRouteImport } from './routes/_app/project/$projectId'
 import { Route as AppProjectsNewRouteImport } from './routes/_app/projects/new'
+import { Route as AppSettingsIndexRouteImport } from './routes/_app/settings/index'
+import { Route as AppSettingsApiKeysRouteImport } from './routes/_app/settings/api-keys'
+import { Route as AppSettingsTeamRouteImport } from './routes/_app/settings/team'
 import { Route as AppProjectProjectIdIndexRouteImport } from './routes/_app/project/$projectId/index'
 import { Route as AppProjectProjectIdEventsRouteImport } from './routes/_app/project/$projectId/events'
 import { Route as AppProjectProjectIdSettingsRouteImport } from './routes/_app/project/$projectId/settings'
@@ -40,6 +44,11 @@ const AppIndexRoute = AppIndexRouteImport.update({
   path: '/',
   getParentRoute: () => AppRoute,
 } as any)
+const AppSettingsRoute = AppSettingsRouteImport.update({
+  id: '/settings',
+  path: '/settings',
+  getParentRoute: () => AppRoute,
+} as any)
 const AppProjectProjectIdRoute = AppProjectProjectIdRouteImport.update({
   id: '/project/$projectId',
   path: '/project/$projectId',
@@ -49,6 +58,21 @@ const AppProjectsNewRoute = AppProjectsNewRouteImport.update({
   id: '/projects/new',
   path: '/projects/new',
   getParentRoute: () => AppRoute,
+} as any)
+const AppSettingsIndexRoute = AppSettingsIndexRouteImport.update({
+  id: '/',
+  path: '/',
+  getParentRoute: () => AppSettingsRoute,
+} as any)
+const AppSettingsApiKeysRoute = AppSettingsApiKeysRouteImport.update({
+  id: '/api-keys',
+  path: '/api-keys',
+  getParentRoute: () => AppSettingsRoute,
+} as any)
+const AppSettingsTeamRoute = AppSettingsTeamRouteImport.update({
+  id: '/team',
+  path: '/team',
+  getParentRoute: () => AppSettingsRoute,
 } as any)
 const AppProjectProjectIdIndexRoute =
   AppProjectProjectIdIndexRouteImport.update({
@@ -85,8 +109,12 @@ export interface FileRoutesByFullPath {
   '/': typeof AppIndexRoute
   '/login': typeof LoginRoute
   '/signup': typeof SignupRoute
+  '/settings': typeof AppSettingsRouteWithChildren
   '/project/$projectId': typeof AppProjectProjectIdRouteWithChildren
   '/projects/new': typeof AppProjectsNewRoute
+  '/settings/api-keys': typeof AppSettingsApiKeysRoute
+  '/settings/team': typeof AppSettingsTeamRoute
+  '/settings/': typeof AppSettingsIndexRoute
   '/project/$projectId/events': typeof AppProjectProjectIdEventsRoute
   '/project/$projectId/settings': typeof AppProjectProjectIdSettingsRoute
   '/project/$projectId/': typeof AppProjectProjectIdIndexRoute
@@ -98,6 +126,9 @@ export interface FileRoutesByTo {
   '/signup': typeof SignupRoute
   '/': typeof AppIndexRoute
   '/projects/new': typeof AppProjectsNewRoute
+  '/settings/api-keys': typeof AppSettingsApiKeysRoute
+  '/settings/team': typeof AppSettingsTeamRoute
+  '/settings': typeof AppSettingsIndexRoute
   '/project/$projectId/events': typeof AppProjectProjectIdEventsRoute
   '/project/$projectId/settings': typeof AppProjectProjectIdSettingsRoute
   '/project/$projectId': typeof AppProjectProjectIdIndexRoute
@@ -109,9 +140,13 @@ export interface FileRoutesById {
   '/_app': typeof AppRouteWithChildren
   '/login': typeof LoginRoute
   '/signup': typeof SignupRoute
+  '/_app/settings': typeof AppSettingsRouteWithChildren
   '/_app/': typeof AppIndexRoute
   '/_app/project/$projectId': typeof AppProjectProjectIdRouteWithChildren
   '/_app/projects/new': typeof AppProjectsNewRoute
+  '/_app/settings/api-keys': typeof AppSettingsApiKeysRoute
+  '/_app/settings/team': typeof AppSettingsTeamRoute
+  '/_app/settings/': typeof AppSettingsIndexRoute
   '/_app/project/$projectId/events': typeof AppProjectProjectIdEventsRoute
   '/_app/project/$projectId/settings': typeof AppProjectProjectIdSettingsRoute
   '/_app/project/$projectId/': typeof AppProjectProjectIdIndexRoute
@@ -124,8 +159,12 @@ export interface FileRouteTypes {
     | '/'
     | '/login'
     | '/signup'
+    | '/settings'
     | '/project/$projectId'
     | '/projects/new'
+    | '/settings/api-keys'
+    | '/settings/team'
+    | '/settings/'
     | '/project/$projectId/events'
     | '/project/$projectId/settings'
     | '/project/$projectId/'
@@ -137,6 +176,9 @@ export interface FileRouteTypes {
     | '/signup'
     | '/'
     | '/projects/new'
+    | '/settings/api-keys'
+    | '/settings/team'
+    | '/settings'
     | '/project/$projectId/events'
     | '/project/$projectId/settings'
     | '/project/$projectId'
@@ -147,9 +189,13 @@ export interface FileRouteTypes {
     | '/_app'
     | '/login'
     | '/signup'
+    | '/_app/settings'
     | '/_app/'
     | '/_app/project/$projectId'
     | '/_app/projects/new'
+    | '/_app/settings/api-keys'
+    | '/_app/settings/team'
+    | '/_app/settings/'
     | '/_app/project/$projectId/events'
     | '/_app/project/$projectId/settings'
     | '/_app/project/$projectId/'
@@ -193,6 +239,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppIndexRouteImport
       parentRoute: typeof AppRoute
     }
+    '/_app/settings': {
+      id: '/_app/settings'
+      path: '/settings'
+      fullPath: '/settings'
+      preLoaderRoute: typeof AppSettingsRouteImport
+      parentRoute: typeof AppRoute
+    }
     '/_app/project/$projectId': {
       id: '/_app/project/$projectId'
       path: '/project/$projectId'
@@ -206,6 +259,27 @@ declare module '@tanstack/react-router' {
       fullPath: '/projects/new'
       preLoaderRoute: typeof AppProjectsNewRouteImport
       parentRoute: typeof AppRoute
+    }
+    '/_app/settings/': {
+      id: '/_app/settings/'
+      path: '/'
+      fullPath: '/settings/'
+      preLoaderRoute: typeof AppSettingsIndexRouteImport
+      parentRoute: typeof AppSettingsRoute
+    }
+    '/_app/settings/api-keys': {
+      id: '/_app/settings/api-keys'
+      path: '/api-keys'
+      fullPath: '/settings/api-keys'
+      preLoaderRoute: typeof AppSettingsApiKeysRouteImport
+      parentRoute: typeof AppSettingsRoute
+    }
+    '/_app/settings/team': {
+      id: '/_app/settings/team'
+      path: '/team'
+      fullPath: '/settings/team'
+      preLoaderRoute: typeof AppSettingsTeamRouteImport
+      parentRoute: typeof AppSettingsRoute
     }
     '/_app/project/$projectId/': {
       id: '/_app/project/$projectId/'
@@ -245,6 +319,22 @@ declare module '@tanstack/react-router' {
   }
 }
 
+interface AppSettingsRouteChildren {
+  AppSettingsApiKeysRoute: typeof AppSettingsApiKeysRoute
+  AppSettingsTeamRoute: typeof AppSettingsTeamRoute
+  AppSettingsIndexRoute: typeof AppSettingsIndexRoute
+}
+
+const AppSettingsRouteChildren: AppSettingsRouteChildren = {
+  AppSettingsApiKeysRoute: AppSettingsApiKeysRoute,
+  AppSettingsTeamRoute: AppSettingsTeamRoute,
+  AppSettingsIndexRoute: AppSettingsIndexRoute,
+}
+
+const AppSettingsRouteWithChildren = AppSettingsRoute._addFileChildren(
+  AppSettingsRouteChildren,
+)
+
 interface AppProjectProjectIdRouteChildren {
   AppProjectProjectIdEventsRoute: typeof AppProjectProjectIdEventsRoute
   AppProjectProjectIdSettingsRoute: typeof AppProjectProjectIdSettingsRoute
@@ -266,12 +356,14 @@ const AppProjectProjectIdRouteWithChildren =
   AppProjectProjectIdRoute._addFileChildren(AppProjectProjectIdRouteChildren)
 
 interface AppRouteChildren {
+  AppSettingsRoute: typeof AppSettingsRouteWithChildren
   AppIndexRoute: typeof AppIndexRoute
   AppProjectProjectIdRoute: typeof AppProjectProjectIdRouteWithChildren
   AppProjectsNewRoute: typeof AppProjectsNewRoute
 }
 
 const AppRouteChildren: AppRouteChildren = {
+  AppSettingsRoute: AppSettingsRouteWithChildren,
   AppIndexRoute: AppIndexRoute,
   AppProjectProjectIdRoute: AppProjectProjectIdRouteWithChildren,
   AppProjectsNewRoute: AppProjectsNewRoute,

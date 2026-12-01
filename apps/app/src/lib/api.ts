@@ -31,6 +31,23 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   return (response.status === 204 ? undefined : await response.json()) as T;
 }
 
+export type Invite = {
+  id: string;
+  email: string;
+  created_at: string;
+  expires_at: string;
+  url?: string;
+};
+
+export type ApiKey = {
+  id: string;
+  label: string;
+  mask_value: string;
+  created_at: string;
+  last_used_at: string | null;
+  value?: string;
+};
+
 export type Project = { id: string; name: string; api_token: string; created_at: string };
 
 export type Page<T> = { results: T[]; next: string | null };
@@ -64,8 +81,17 @@ function query(params: Record<string, string | undefined>) {
 
 export const api = {
   authState: () => request<AuthState>("GET", "/api/auth/state"),
-  signUp: (body: { name: string; email: string; password: string }) =>
+  signUp: (body: { name: string; email: string; password: string; invite?: string }) =>
     request<User>("POST", "/api/signup", body),
+  checkInvite: (token: string) =>
+    request<{ email: string }>("GET", `/api/invites/check${query({ token })}`),
+  users: () => request<Page<User>>("GET", "/api/users/"),
+  invites: () => request<Page<Invite>>("GET", "/api/invites/"),
+  invite: (email: string) => request<Invite>("POST", "/api/invites/", { email }),
+  revokeInvite: (id: string) => request<void>("DELETE", `/api/invites/${id}/`),
+  apiKeys: () => request<Page<ApiKey>>("GET", "/api/personal_api_keys/"),
+  createApiKey: (label: string) => request<ApiKey>("POST", "/api/personal_api_keys/", { label }),
+  deleteApiKey: (id: string) => request<void>("DELETE", `/api/personal_api_keys/${id}/`),
   logIn: (body: { email: string; password: string }) => request<User>("POST", "/api/login", body),
   logOut: () => request<void>("POST", "/api/logout"),
   projects: () => request<Page<Project>>("GET", "/api/projects/"),

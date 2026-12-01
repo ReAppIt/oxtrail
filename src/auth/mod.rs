@@ -1,6 +1,8 @@
 //! Dashboard sign-in: the first person to sign up becomes the admin, then sign-up closes
 //! unless `OXTRAIL_ALLOW_REGISTRATION` is set.
 
+pub mod invites;
+pub mod keys;
 pub mod password;
 pub mod session;
 
@@ -25,9 +27,12 @@ pub fn routes() -> Router<AppState> {
         .route("/api/logout", post(log_out))
         .route("/api/users/@me", get(me))
         .route("/api/users/@me/", get(me))
+        .route("/api/users/", get(list_users))
+        .merge(invites::routes())
+        .merge(keys::routes())
 }
 
-/// The signed-in user of a request; otherwise the request is answered with 401.
+/// The user a request signs in as, by personal API key or session cookie; otherwise 401.
 pub struct CurrentUser(pub User);
 
 impl FromRequestParts<AppState> for CurrentUser {
@@ -35,7 +40,11 @@ impl FromRequestParts<AppState> for CurrentUser {
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Response> {
         let mut db = state.db.clone();
-        match session::user(&mut db, &parts.headers).await {
+        let user = match keys::user(&mut db, &parts.headers).await {
+            Ok(None) => session::user(&mut db, &parts.headers).await,
+            found => found,
+        };
+        match user {
             Ok(Some(user)) => Ok(Self(user)),
             Ok(None) => Err(problem(
                 StatusCode::UNAUTHORIZED,
@@ -96,6 +105,8 @@ struct SignUp {
     name: String,
     email: String,
     password: String,
+    /// The token of an invitation link, which lets its email in while sign-up is closed.
+    invite: Option<String>,
 }
 
 async fn sign_up(
@@ -143,7 +154,28 @@ async fn sign_up(
         Ok(first) => first.is_some(),
         Err(error) => return unavailable(error),
     };
-    if has_users && !state.allow_registration {
+    let invite = match body.invite.as_deref() {
+        Some(token) => match invites::find(&mut db, token).await {
+            Ok(Some(invite)) if invite.email == email => Some(invite),
+            Ok(Some(_)) => {
+                return problem(
+                    StatusCode::BAD_REQUEST,
+                    "invite_email",
+                    "This invitation is for another email address.",
+                );
+            }
+            Ok(None) => {
+                return problem(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_invite",
+                    "This invitation has expired or was already used. Ask an admin for a new one.",
+                );
+            }
+            Err(error) => return unavailable(error),
+        },
+        None => None,
+    };
+    if has_users && !state.allow_registration && invite.is_none() {
         return problem(
             StatusCode::FORBIDDEN,
             "registration_closed",
@@ -180,7 +212,25 @@ async fn sign_up(
         Ok(user) => user,
         Err(error) => return unavailable(error),
     };
+    if let Some(invite) = invite
+        && let Err(error) = invite.delete().exec(&mut db).await
+    {
+        return unavailable(error);
+    }
     signed_in(&mut db, &headers, &user, StatusCode::CREATED).await
+}
+
+/// Everyone who can sign in, oldest first.
+async fn list_users(_: CurrentUser, State(state): State<AppState>) -> Response {
+    let mut db = state.db.clone();
+    match User::all().exec(&mut db).await {
+        Ok(mut users) => {
+            users.sort_by_key(|user| user.created_at_ms);
+            let results: Vec<_> = users.iter().map(UserJson::from).collect();
+            Json(json!({ "results": results, "next": null })).into_response()
+        }
+        Err(error) => unavailable(error),
+    }
 }
 
 #[derive(Deserialize)]
@@ -254,7 +304,7 @@ async fn signed_in(
 }
 
 /// Trimmed and lowercased; `None` unless it looks like `name@domain`.
-fn normalize_email(email: &str) -> Option<String> {
+pub(crate) fn normalize_email(email: &str) -> Option<String> {
     let email = email.trim().to_lowercase();
     let (local, domain) = email.split_once('@')?;
     let valid = !local.is_empty()
@@ -271,7 +321,7 @@ pub fn problem(status: StatusCode, code: &str, detail: &str) -> Response {
     (status, Json(json!({ "code": code, "detail": detail }))).into_response()
 }
 
-fn unavailable(error: impl std::fmt::Display) -> Response {
+pub(crate) fn unavailable(error: impl std::fmt::Display) -> Response {
     tracing::error!(%error, "auth request failed");
     problem(
         StatusCode::SERVICE_UNAVAILABLE,

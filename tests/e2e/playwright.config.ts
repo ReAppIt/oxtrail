@@ -16,15 +16,21 @@ export default defineConfig({
   reporter: process.env.CI ? "github" : "list",
   use: { baseURL: url ?? `http://127.0.0.1:${port}`, trace: "retain-on-failure" },
   projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"] } }],
-  webServer: url
-    ? undefined
-    : {
-        command: "../../target/debug/oxtrail",
-        url: `http://127.0.0.1:${port}/_health`,
-        env: {
-          OXTRAIL_LISTEN: `127.0.0.1:${port}`,
-          OXTRAIL_DATA_DIR: process.env.OXTRAIL_E2E_DATA,
-          RUST_LOG: "warn",
-        },
-      },
+  webServer: [
+    ...(url
+      ? []
+      : [
+          {
+            command: "../../target/debug/oxtrail",
+            url: `http://127.0.0.1:${port}/_health`,
+            env: {
+              OXTRAIL_LISTEN: `127.0.0.1:${port}`,
+              OXTRAIL_DATA_DIR: process.env.OXTRAIL_E2E_DATA,
+              RUST_LOG: "warn",
+            },
+          },
+        ]),
+    // examples/react, which the tests point at Oxtrail through ?host= and ?token=.
+    { command: "vp -C ../../examples/react dev", url: "http://127.0.0.1:5174" },
+  ],
 });

@@ -20,6 +20,9 @@ export default function Header({ user }: { user: User }) {
       </Link>
       <div className="flex items-center gap-2">
         <span className="truncate text-sm text-muted-foreground">{user.name}</span>
+        <Link to="/settings" className="text-sm underline-offset-4 hover:underline">
+          Account
+        </Link>
         <Button variant="outline" onClick={signOut}>
           Sign out
         </Button>
