@@ -32,6 +32,8 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = { version = "1.29.3", features = ["serde", "v4", "v5", "v7"] }
 regex = "1.13.2"
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "logs", "with-serde"] }
+prost = "0.14.6"
 
 [dev-dependencies]
 http-body-util = "0.1.5"

@@ -195,6 +195,20 @@ export type IssueEvent = {
   properties: Record<string, unknown>;
 };
 
+/** One log line, as PostHog's logs API returns it. */
+export type LogRow = {
+  uuid: string;
+  body: string;
+  timestamp: string;
+  severity_text: string;
+  attributes: Record<string, string>;
+  resource_attributes: Record<string, string>;
+  instrumentation_scope: string;
+  trace_id: string;
+};
+
+export type LogsPage = { results: LogRow[]; hasMore: boolean; nextCursor: string | null };
+
 function query(params: Record<string, string | undefined>) {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
@@ -290,6 +304,18 @@ export const api = {
     ),
   updateIssue: (project: string, id: string, body: Record<string, unknown>) =>
     request<ErrorIssue>("PATCH", `/api/projects/${project}/error_tracking/issues/${id}/`, body),
+  logs: (project: string, body: Record<string, unknown>) =>
+    request<LogsPage>("POST", `/api/projects/${project}/logs/query/`, { query: body }),
+  /** The services that sent logs lately, most active first. */
+  logServices: (project: string) =>
+    request<{ results: { name: string; count: number }[] }>(
+      "GET",
+      `/api/projects/${project}/logs/values/${query({
+        key: "service.name",
+        attribute_type: "resource",
+        dateRange: JSON.stringify({ date_from: "-7d" }),
+      })}`,
+    ),
   /** The page after this one: `next` from a list answer. */
   next: <T>(next: string) => request<Page<T>>("GET", next),
 };

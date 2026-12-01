@@ -8,6 +8,7 @@ const TABS = [
   { to: "/project/$projectId/insights", label: "Insights" },
   { to: "/project/$projectId/dashboards", label: "Dashboards" },
   { to: "/project/$projectId/errors", label: "Errors" },
+  { to: "/project/$projectId/logs", label: "Logs" },
   { to: "/project/$projectId/persons", label: "Persons" },
   { to: "/project/$projectId/settings", label: "Settings" },
 ] as const;

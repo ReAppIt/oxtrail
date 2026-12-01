@@ -1,0 +1,712 @@
+//! The logs REST endpoints the dashboard and PostHog's MCP server call, at `/api/projects/:id/logs/<action>/`
+//! (docs/compat/logs.md §3). Times are UTC; ranges are exact, not rounded.
+
+use std::collections::{BTreeMap, HashMap};
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::Engine;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use toasty::stmt::Type;
+
+use super::Refusal;
+use crate::api::rows::Row;
+use crate::api::{find_project, unavailable};
+use crate::auth::CurrentUser;
+use crate::http::AppState;
+use crate::query::dates::{DateRangeInput, Interval, Range};
+use crate::query::filters::{OTHER_VALUE, Sql};
+
+const DEFAULT_LIMIT: i64 = 1_000;
+const MAX_LIMIT: i64 = 2_000;
+/// Where PostHog's SDKs put the session id.
+const SESSION_KEYS: &[&str] = &[
+    "session.id",
+    "session_id",
+    "sessionId",
+    "sessionID",
+    "$session_id",
+    "posthogSessionId",
+    "posthogSessionID",
+    "posthog_session_id",
+    "posthog.session.id",
+    "posthog.session_id",
+];
+/// Bucket widths in seconds, as PostHog picks them for counts over time.
+const WIDTHS: &[i64] = &[
+    1, 5, 10, 60, 120, 300, 600, 900, 1_800, 3_600, 7_200, 14_400, 21_600, 43_200, 86_400,
+];
+
+pub fn routes() -> Router<AppState> {
+    let mut router = Router::new();
+    for prefix in ["projects", "environments"] {
+        let base = format!("/api/{prefix}/{{project}}/logs");
+        router = router
+            .route(&format!("{base}/query/"), post(query))
+            .route(&format!("{base}/count/"), post(count))
+            .route(&format!("{base}/count-ranges/"), post(count_ranges))
+            .route(&format!("{base}/sparkline/"), post(sparkline))
+            .route(&format!("{base}/attributes/"), get(attributes))
+            .route(&format!("{base}/values/"), get(values))
+            .route(&format!("{base}/has_logs/"), get(has_logs));
+    }
+    router
+}
+
+fn bad_request(message: impl Into<String>) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": message.into() })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Filters {
+    date_range: Option<DateRangeInput>,
+    severity_levels: Option<Vec<String>>,
+    service_names: Option<Vec<String>>,
+    search_term: Option<String>,
+    filter_group: Option<Value>,
+    order_by: Option<String>,
+    limit: Option<i64>,
+    after: Option<String>,
+    exclude_attributes: Option<bool>,
+    session_id: Option<String>,
+    resource_fingerprint: Option<String>,
+    target_buckets: Option<usize>,
+    sparkline_breakdown_by: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Body {
+    query: Option<Value>,
+}
+
+fn filters(body: Body) -> Result<Filters, Refusal> {
+    let query = body
+        .query
+        .ok_or_else(|| Refusal(StatusCode::BAD_REQUEST, "No query provided".to_owned()))?;
+    serde_json::from_value(query).map_err(|problem| {
+        Refusal(
+            StatusCode::BAD_REQUEST,
+            format!("The query isn't valid: {problem}"),
+        )
+    })
+}
+
+/// `[from, to]` in microseconds: exact, with `date_from` defaulting to `default_from`.
+fn bounds(range: Option<&DateRangeInput>, default_from: &str) -> (i64, i64) {
+    let mut input = range.cloned().unwrap_or_default();
+    if input.date_from.is_none() {
+        input.date_from = Some(default_from.to_owned());
+    }
+    input.explicit_date = Some(true);
+    let now = jiff::ZonedDateTime::now().with_time_zone(jiff::tz::TimeZone::UTC);
+    let range = Range::new(&input, Interval::Minute, &now, None);
+    (
+        range.from.timestamp().as_microsecond(),
+        range.to.timestamp().as_microsecond(),
+    )
+}
+
+/// `WHERE …` for the filters, over `log_records l`.
+fn conditions(
+    sql: &mut Sql,
+    filters: &Filters,
+    (from, to): (i64, i64),
+    half_open: bool,
+) -> Result<String, Refusal> {
+    let mut parts = vec![
+        "l.project_id = ?1".to_owned(),
+        format!("l.timestamp_us >= {}", sql.binds.int(from)),
+        format!(
+            "l.timestamp_us {} {}",
+            if half_open { "<" } else { "<=" },
+            sql.binds.int(to)
+        ),
+    ];
+    let list = |sql: &mut Sql, values: &[String]| {
+        values
+            .iter()
+            .map(|value| sql.binds.text(value))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if let Some(levels) = filters
+        .severity_levels
+        .as_ref()
+        .filter(|levels| !levels.is_empty())
+    {
+        let lowered: Vec<String> = levels.iter().map(|level| level.to_lowercase()).collect();
+        parts.push(format!("l.severity_text IN ({})", list(sql, &lowered)));
+    }
+    if let Some(services) = filters
+        .service_names
+        .as_ref()
+        .filter(|services| !services.is_empty())
+    {
+        parts.push(format!("l.service_name IN ({})", list(sql, services)));
+    }
+    if let Some(term) = filters
+        .search_term
+        .as_deref()
+        .filter(|term| !term.is_empty())
+    {
+        parts.push(format!(
+            "instr(lower(l.body), lower({})) > 0",
+            sql.binds.text(term)
+        ));
+    }
+    if let Some(group) = &filters.filter_group
+        && let Some(condition) = sql
+            .condition(group)
+            .map_err(|problem| Refusal(StatusCode::BAD_REQUEST, problem.0))?
+    {
+        parts.push(format!("({condition})"));
+    }
+    if let Some(session) = &filters.session_id {
+        let value = sql.binds.text(session);
+        let matches: Vec<String> = SESSION_KEYS
+            .iter()
+            .flat_map(|key| {
+                ["l.attributes", "l.resource_attributes"]
+                    .map(|json| format!("json_extract({json}, '$.\"{key}\"') = {value}"))
+            })
+            .collect();
+        parts.push(format!("({})", matches.join(" OR ")));
+    }
+    if let Some(fingerprint) = &filters.resource_fingerprint {
+        parts.push(format!(
+            "l.resource_fingerprint = {}",
+            sql.binds.text(fingerprint)
+        ));
+    }
+    Ok(parts.join(" AND "))
+}
+
+fn iso(us: i64) -> String {
+    jiff::Timestamp::from_microsecond(us)
+        .map(|time| time.strftime("%Y-%m-%dT%H:%M:%S.%6fZ").to_string())
+        .unwrap_or_default()
+}
+
+fn upper_hex(text: &str, size: usize) -> String {
+    if text.is_empty() {
+        "0".repeat(size * 2)
+    } else {
+        text.to_uppercase()
+    }
+}
+
+const COLUMNS: &str = "l.uuid, CAST(l.timestamp_us AS INTEGER), CAST(l.observed_us AS INTEGER), l.body, l.severity_text, \
+     CAST(l.severity_number AS INTEGER), l.attributes, l.resource_attributes, l.resource_fingerprint, \
+     l.instrumentation_scope, l.event_name, l.trace_id, l.span_id";
+
+fn row_json(row: &Row, exclude_attributes: bool, checkpoint: &str) -> Value {
+    let object = |index: usize| {
+        if exclude_attributes {
+            json!({})
+        } else {
+            Value::Object(row.object(index))
+        }
+    };
+    json!({
+        "uuid": row.uuid(0),
+        "trace_id": upper_hex(&row.text(11), 16),
+        "span_id": upper_hex(&row.text(12), 8),
+        "body": row.text(3),
+        "attributes": object(6),
+        "timestamp": iso(row.int(1)),
+        "observed_timestamp": iso(row.int(2)),
+        "severity_text": row.text(4),
+        "severity_number": row.int(5),
+        "level": row.text(4),
+        "resource_attributes": object(7),
+        "resource_fingerprint": row.text(8),
+        "instrumentation_scope": row.text(9),
+        "event_name": row.text(10),
+        "live_logs_checkpoint": checkpoint,
+    })
+}
+
+async fn query(
+    _: CurrentUser,
+    State(state): State<AppState>,
+    Path(project): Path<String>,
+    Json(body): Json<Body>,
+) -> Response {
+    let project = match find_project(&state, &project).await {
+        Ok(project) => project,
+        Err(response) => return response,
+    };
+    let echo = body.query.clone();
+    let filters = match filters(body) {
+        Ok(filters) => filters,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let Some(range) = filters.date_range.as_ref() else {
+        return bad_request("dateRange is required");
+    };
+    let limit = filters.limit.unwrap_or(DEFAULT_LIMIT);
+    if limit < 1 {
+        return bad_request("limit must be at least 1");
+    }
+    let limit = limit.min(MAX_LIMIT);
+    let ascending = filters.order_by.as_deref() == Some("earliest");
+    let mut sql = Sql::new(project.id);
+    let mut condition = match conditions(&mut sql, &filters, bounds(Some(range), "-1h"), false) {
+        Ok(condition) => condition,
+        Err(refusal) => return refusal.into_response(),
+    };
+    if let Some(cursor) = &filters.after {
+        let Some((at, uuid)) = decode_cursor(cursor) else {
+            return bad_request("The cursor isn't valid.");
+        };
+        let (at, uuid) = (sql.binds.int(at), sql.binds.uuid(uuid));
+        let sign = if ascending { ">" } else { "<" };
+        condition += &format!(
+            " AND (l.timestamp_us {sign} {at} OR (l.timestamp_us = {at} AND l.uuid {sign} {uuid}))"
+        );
+    }
+    let direction = if ascending { "ASC" } else { "DESC" };
+    let statement = format!(
+        "SELECT {COLUMNS} FROM log_records l WHERE {condition} ORDER BY l.timestamp_us {direction}, l.uuid {direction} LIMIT {}",
+        limit + 1
+    );
+    let types = [
+        Type::Bytes,
+        Type::I64,
+        Type::I64,
+        Type::String,
+        Type::String,
+        Type::I64,
+        Type::String,
+        Type::String,
+        Type::String,
+        Type::String,
+        Type::String,
+        Type::String,
+        Type::String,
+    ];
+    let rows = match sql.binds.query(&state.db, &statement, &types).await {
+        Ok(rows) => rows,
+        Err(problem) => return unavailable(problem),
+    };
+    let has_more = rows.len() as i64 > limit;
+    let shown: Vec<&Row> = rows.iter().take(limit as usize).collect();
+    let checkpoint = iso(jiff::Timestamp::now().as_microsecond());
+    let exclude = filters.exclude_attributes == Some(true);
+    let next = has_more
+        .then(|| {
+            shown
+                .last()
+                .map(|row| encode_cursor(row.int(1), row.uuid(0)))
+        })
+        .flatten();
+    Json(json!({
+        "query": echo,
+        "results": shown.iter().map(|row| row_json(row, exclude, &checkpoint)).collect::<Vec<_>>(),
+        "hasMore": has_more,
+        "nextCursor": next,
+        "maxExportableLogs": 10_000,
+        "columns": null,
+    }))
+    .into_response()
+}
+
+/// base64 of `{"timestamp": "<iso>", "uuid": "<uuid>"}`, the row after which the next page starts.
+fn encode_cursor(at: i64, uuid: uuid::Uuid) -> String {
+    let timestamp = jiff::Timestamp::from_microsecond(at)
+        .map(|time| time.strftime("%Y-%m-%dT%H:%M:%S.%6f+00:00").to_string())
+        .unwrap_or_default();
+    base64::engine::general_purpose::STANDARD
+        .encode(json!({ "timestamp": timestamp, "uuid": uuid }).to_string())
+}
+
+fn decode_cursor(cursor: &str) -> Option<(i64, uuid::Uuid)> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(cursor)
+        .ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    let at = value
+        .get("timestamp")?
+        .as_str()?
+        .parse::<jiff::Timestamp>()
+        .ok()?
+        .as_microsecond();
+    Some((
+        at,
+        uuid::Uuid::parse_str(value.get("uuid")?.as_str()?).ok()?,
+    ))
+}
+
+async fn count(
+    _: CurrentUser,
+    State(state): State<AppState>,
+    Path(project): Path<String>,
+    Json(body): Json<Body>,
+) -> Response {
+    let project = match find_project(&state, &project).await {
+        Ok(project) => project,
+        Err(response) => return response,
+    };
+    let filters = match filters(body) {
+        Ok(filters) => filters,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let mut sql = Sql::new(project.id);
+    let condition = match conditions(
+        &mut sql,
+        &filters,
+        bounds(filters.date_range.as_ref(), "-1h"),
+        true,
+    ) {
+        Ok(condition) => condition,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let statement =
+        format!("SELECT CAST(count(*) AS INTEGER) FROM log_records l WHERE {condition}");
+    match sql.binds.query(&state.db, &statement, &[Type::I64]).await {
+        Ok(rows) => {
+            Json(json!({ "count": rows.first().map_or(0, |row| row.int(0)) })).into_response()
+        }
+        Err(problem) => unavailable(problem),
+    }
+}
+
+/// The width nearest to the range over `target` buckets, and its name (`5m`, `1h`, `10s`, `1d`).
+fn width((from, to): (i64, i64), target: usize) -> (i64, String) {
+    let wanted = (to - from) as f64 / 1_000_000.0 / target.max(1) as f64;
+    let seconds = *WIDTHS
+        .iter()
+        .min_by(|a, b| {
+            ((**a as f64) - wanted)
+                .abs()
+                .total_cmp(&((**b as f64) - wanted).abs())
+        })
+        .expect("widths");
+    let name = match seconds {
+        s if s % 86_400 == 0 => format!("{}d", s / 86_400),
+        s if s % 3_600 == 0 => format!("{}h", s / 3_600),
+        s if s % 60 == 0 => format!("{}m", s / 60),
+        s => format!("{s}s"),
+    };
+    (seconds, name)
+}
+
+async fn count_ranges(
+    _: CurrentUser,
+    State(state): State<AppState>,
+    Path(project): Path<String>,
+    Json(body): Json<Body>,
+) -> Response {
+    let project = match find_project(&state, &project).await {
+        Ok(project) => project,
+        Err(response) => return response,
+    };
+    let filters = match filters(body) {
+        Ok(filters) => filters,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let span = bounds(filters.date_range.as_ref(), "-1h");
+    let (seconds, name) = width(span, filters.target_buckets.unwrap_or(10).clamp(1, 100));
+    let mut sql = Sql::new(project.id);
+    let condition = match conditions(&mut sql, &filters, span, true) {
+        Ok(condition) => condition,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let width_us = seconds * 1_000_000;
+    let statement = format!(
+        "SELECT CAST(l.timestamp_us / {width_us} AS INTEGER), CAST(count(*) AS INTEGER) FROM log_records l \
+         WHERE {condition} GROUP BY 1 ORDER BY 1"
+    );
+    match sql
+        .binds
+        .query(&state.db, &statement, &[Type::I64, Type::I64])
+        .await
+    {
+        Ok(rows) => {
+            let ranges: Vec<Value> = rows
+                .iter()
+                .map(|row| {
+                    let start = row.int(0) * width_us;
+                    json!({ "date_from": seconds_iso(start), "date_to": seconds_iso(start + width_us), "count": row.int(1) })
+                })
+                .collect();
+            Json(json!({ "ranges": ranges, "interval": name })).into_response()
+        }
+        Err(problem) => unavailable(problem),
+    }
+}
+
+fn seconds_iso(us: i64) -> String {
+    jiff::Timestamp::from_microsecond(us)
+        .map(|time| time.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .unwrap_or_default()
+}
+
+/// Counts over ~50 buckets by severity (or service): the top 10 values, the rest as Other.
+async fn sparkline(
+    _: CurrentUser,
+    State(state): State<AppState>,
+    Path(project): Path<String>,
+    Json(body): Json<Body>,
+) -> Response {
+    let project = match find_project(&state, &project).await {
+        Ok(project) => project,
+        Err(response) => return response,
+    };
+    let filters = match filters(body) {
+        Ok(filters) => filters,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let (column, key) = match filters.sparkline_breakdown_by.as_deref() {
+        Some("service") => ("l.service_name", "service"),
+        _ => ("l.severity_text", "severity"),
+    };
+    let span = bounds(filters.date_range.as_ref(), "-1h");
+    let (seconds, _) = width(span, 50);
+    let width_us = seconds * 1_000_000;
+    let mut sql = Sql::new(project.id);
+    let condition = match conditions(&mut sql, &filters, span, true) {
+        Ok(condition) => condition,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let statement = format!(
+        "SELECT CAST(l.timestamp_us / {width_us} AS INTEGER), {column}, CAST(count(*) AS INTEGER) \
+         FROM log_records l WHERE {condition} GROUP BY 1, 2"
+    );
+    let rows = match sql
+        .binds
+        .query(&state.db, &statement, &[Type::I64, Type::String, Type::I64])
+        .await
+    {
+        Ok(rows) => rows,
+        Err(problem) => return unavailable(problem),
+    };
+    let mut totals: HashMap<String, i64> = HashMap::new();
+    for row in &rows {
+        *totals.entry(row.text(1)).or_default() += row.int(2);
+    }
+    let mut ranked: Vec<(String, i64)> = totals.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let top: Vec<String> = ranked
+        .iter()
+        .take(10)
+        .map(|(value, _)| value.clone())
+        .collect();
+    let mut cells: BTreeMap<(i64, String), i64> = BTreeMap::new();
+    for row in &rows {
+        let value = row.text(1);
+        let value = if top.contains(&value) {
+            value
+        } else {
+            OTHER_VALUE.to_owned()
+        };
+        *cells.entry((row.int(0), value)).or_default() += row.int(2);
+    }
+    let first = span.0 / width_us;
+    let last = span.1 / width_us;
+    let mut points = Vec::new();
+    for bucket in first..=last {
+        let found: Vec<(&String, &i64)> = cells
+            .range((bucket, String::new())..(bucket + 1, String::new()))
+            .map(|((_, value), count)| (value, count))
+            .collect();
+        if found.is_empty() {
+            points.push(
+                json!({ "time": seconds_iso(bucket * width_us), key: "(no value)", "count": 0 }),
+            );
+        }
+        for (value, count) in found {
+            points.push(
+                json!({ "time": seconds_iso(bucket * width_us), key: value, "count": count }),
+            );
+        }
+    }
+    Json(Value::Array(points)).into_response()
+}
+
+#[derive(Deserialize)]
+struct ListParams {
+    attribute_type: Option<String>,
+    search: Option<String>,
+    key: Option<String>,
+    value: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    #[serde(rename = "dateRange")]
+    date_range: Option<String>,
+    date_from: Option<String>,
+    date_to: Option<String>,
+    #[serde(rename = "serviceNames")]
+    service_names: Option<String>,
+}
+
+impl ListParams {
+    /// Filters from query parameters, where objects and lists come as JSON text.
+    fn filters(&self) -> Filters {
+        let range = self
+            .date_range
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<DateRangeInput>(text).ok())
+            .or_else(|| {
+                self.date_from.as_ref().map(|from| DateRangeInput {
+                    date_from: Some(from.clone()),
+                    date_to: self.date_to.clone(),
+                    ..DateRangeInput::default()
+                })
+            });
+        Filters {
+            date_range: range,
+            service_names: self
+                .service_names
+                .as_deref()
+                .and_then(|text| serde_json::from_str(text).ok()),
+            ..Filters::default()
+        }
+    }
+
+    fn column(&self) -> (&'static str, &'static str) {
+        match self.attribute_type.as_deref() {
+            Some("resource") => ("l.resource_attributes", "log_resource_attribute"),
+            _ => ("l.attributes", "log_attribute"),
+        }
+    }
+}
+
+/// Attribute names seen in the range, `?search=` narrowing them.
+async fn attributes(
+    _: CurrentUser,
+    State(state): State<AppState>,
+    Path(project): Path<String>,
+    Query(params): Query<ListParams>,
+) -> Response {
+    let project = match find_project(&state, &project).await {
+        Ok(project) => project,
+        Err(response) => return response,
+    };
+    let filters = params.filters();
+    let (column, kind) = params.column();
+    let mut sql = Sql::new(project.id);
+    let mut condition = match conditions(
+        &mut sql,
+        &filters,
+        bounds(filters.date_range.as_ref(), "-1h"),
+        true,
+    ) {
+        Ok(condition) => condition,
+        Err(refusal) => return refusal.into_response(),
+    };
+    if let Some(search) = params.search.as_deref().filter(|search| !search.is_empty()) {
+        condition += &format!(
+            " AND instr(lower(j.key), lower({})) > 0",
+            sql.binds.text(search)
+        );
+    }
+    let limit = params.limit.unwrap_or(100).clamp(1, 1_000);
+    let offset = params.offset.unwrap_or(0);
+    let statement = format!(
+        "SELECT DISTINCT j.key FROM log_records l, json_each({column}) j WHERE {condition} ORDER BY 1"
+    );
+    match sql
+        .binds
+        .query(&state.db, &statement, &[Type::String])
+        .await
+    {
+        Ok(rows) => {
+            let results: Vec<Value> = rows
+                .iter()
+                .skip(offset)
+                .take(limit)
+                .map(|row| json!({ "name": row.text(0), "propertyFilterType": kind, "matchedOn": "key" }))
+                .collect();
+            Json(json!({ "results": results, "count": rows.len() })).into_response()
+        }
+        Err(problem) => unavailable(problem),
+    }
+}
+
+/// An attribute's values in the range, most frequent first, `?value=` narrowing them.
+async fn values(
+    _: CurrentUser,
+    State(state): State<AppState>,
+    Path(project): Path<String>,
+    Query(params): Query<ListParams>,
+) -> Response {
+    let project = match find_project(&state, &project).await {
+        Ok(project) => project,
+        Err(response) => return response,
+    };
+    let Some(key) = params.key.clone() else {
+        return bad_request("key is required");
+    };
+    let filters = params.filters();
+    let (_, kind) = params.column();
+    let mut sql = Sql::new(project.id);
+    let property = match sql.property(kind, &key) {
+        Ok(property) => property,
+        Err(problem) => return bad_request(problem.0),
+    };
+    let text = property.text();
+    let mut condition = match conditions(
+        &mut sql,
+        &filters,
+        bounds(filters.date_range.as_ref(), "-1h"),
+        true,
+    ) {
+        Ok(condition) => condition,
+        Err(refusal) => return refusal.into_response(),
+    };
+    condition += &format!(" AND {text} IS NOT NULL");
+    if let Some(value) = params.value.as_deref().filter(|value| !value.is_empty()) {
+        condition += &format!(
+            " AND instr(lower({text}), lower({})) > 0",
+            sql.binds.text(value)
+        );
+    }
+    let limit = params.limit.unwrap_or(100).clamp(1, 1_000);
+    let offset = params.offset.unwrap_or(0);
+    let statement = format!(
+        "SELECT {text}, CAST(count(*) AS INTEGER) FROM log_records l WHERE {condition} GROUP BY 1 \
+         ORDER BY 2 DESC, 1 LIMIT {limit} OFFSET {offset}"
+    );
+    match sql
+        .binds
+        .query(&state.db, &statement, &[Type::String, Type::I64])
+        .await
+    {
+        Ok(rows) => {
+            let results: Vec<Value> = rows
+                .iter()
+                .map(|row| json!({ "id": row.text(0), "name": row.text(0), "count": row.int(1) }))
+                .collect();
+            Json(json!({ "results": results, "refreshing": false })).into_response()
+        }
+        Err(problem) => unavailable(problem),
+    }
+}
+
+async fn has_logs(
+    _: CurrentUser,
+    State(state): State<AppState>,
+    Path(project): Path<String>,
+) -> Response {
+    let project = match find_project(&state, &project).await {
+        Ok(project) => project,
+        Err(response) => return response,
+    };
+    let sql = Sql::new(project.id);
+    let statement = "SELECT CAST(count(*) AS INTEGER) FROM (SELECT 1 FROM log_records l WHERE l.project_id = ?1 LIMIT 1)";
+    match sql.binds.query(&state.db, statement, &[Type::I64]).await {
+        Ok(rows) => Json(json!({ "hasLogs": rows.first().is_some_and(|row| row.int(0) > 0) }))
+            .into_response(),
+        Err(problem) => unavailable(problem),
+    }
+}

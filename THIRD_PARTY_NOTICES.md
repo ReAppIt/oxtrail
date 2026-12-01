@@ -13,8 +13,9 @@ license text, and each copied file starts with a line naming its source.
 property-update logic, and the person UUID namespace. `src/errors/mod.rs`
 adapts cymbal (`rust/cymbal`, "Copyright (c) 2023 PostHog"): frame resolution
 without symbol files, the V2 fingerprint and the properties written back on
-exceptions. Nothing comes from PostHog's `ee/` directory, which is not under
-this license.
+exceptions. `src/logs/mod.rs` adapts capture-logs (`rust/capture-logs`, same
+notice): token rules, body decoding and the log row. Nothing comes from
+PostHog's `ee/` directory, which is not under this license.
 
 ```text
 Copyright (c) 2020-2026 PostHog Inc.

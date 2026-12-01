@@ -2,9 +2,9 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "@playwright/test";
 
-import { createProject, signIn, waitForEvent } from "./admin.ts";
+import { createProject, signIn, waitForEvent, waitForLog } from "./admin.ts";
 
-test("posthog-react-native: events and the identified person show in the dashboard", async ({
+test("posthog-react-native: events, the identified person and a log show in the dashboard", async ({
   page,
   baseURL,
 }) => {
@@ -30,4 +30,6 @@ test("posthog-react-native: events and the identified person show in the dashboa
   await page.getByRole("link", { name: email }).first().click();
   await expect(page.getByRole("heading", { name: email })).toBeVisible();
   await expect(page.getByText("Identified")).toBeVisible();
+
+  await waitForLog(page, "Added to cart", "react-native-shop");
 });

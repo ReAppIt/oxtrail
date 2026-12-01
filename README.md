@@ -8,8 +8,10 @@ Point `posthog-js`, `posthog-flutter`, `posthog-ios`, `posthog-android`,
 PostHog's MCP server or Convex's PostHog log streams at Oxtrail's address,
 and they work unchanged.
 
-> **Status:** early development. The SDKs can send events and Oxtrail stores
-> them; the UI is a start page so far, and there is no query API yet.
+> **Status:** early development. Events, persons, trends, funnels, retention,
+> dashboards, web analytics, error issues and logs work, in the dashboard and
+> through PostHog's API. Session replay, feature flags and surveys are not yet
+> there.
 
 Oxtrail is not affiliated with PostHog. It implements the API that PostHog's
 open-source SDKs speak; "PostHog" is a trademark of PostHog Inc.
@@ -89,6 +91,7 @@ cookie is marked `Secure`.
 | `/e/`, `/i/v0/e/`, `/batch/`, `/capture/`, `/track/`, `/engage/` | Events from posthog-js and older SDKs |
 | `/i/v1/analytics/events` | Events from posthog-node 6, posthog-android 4 and posthog-ios 4 |
 | `/api/<number>/envelope/`, `/api/<number>/store/` | Errors from Sentry's SDKs, by DSN (other Sentry data is accepted and dropped) |
+| `/i/v1/logs`, `/v1/logs` | Logs over OTLP (protobuf or JSON): posthog-js and the native SDKs' `captureLog`, Convex's log stream, OpenTelemetry exporters |
 | `/flags/`, `/decide/` | Feature flags: always none for now |
 | `/array/<token>/config`, `/config.js` | Remote config: no flags, surveys or session recording |
 | `/static/…` | posthog-js's lazy-loaded scripts: redirected to the same files on npm (jsDelivr), not hosted |
@@ -100,8 +103,9 @@ from PostHog's own capture and flags services. Persons (`$identify`, aliases,
 `$set`, merges) follow PostHog's ingestion rules, written down in
 [`docs/compat/persons.md`](docs/compat/persons.md). `$exception` events and
 Sentry errors are grouped into issues as PostHog groups them
-([`docs/compat/errors.md`](docs/compat/errors.md)). Not yet: session replay and
-logs.
+([`docs/compat/errors.md`](docs/compat/errors.md)), and logs are kept as PostHog's
+logs intake keeps them ([`docs/compat/logs.md`](docs/compat/logs.md)). Not yet:
+session replay.
 
 ## Dashboard API
 
@@ -123,6 +127,7 @@ need a session.
 | `GET /api/projects/:id/event_definitions/`, `.../property_definitions/` | Event and property names seen |
 | `.../insights/`, `.../dashboards/` and their items | Saved insights and dashboards ([docs/compat/insights.md](docs/compat/insights.md)) |
 | `.../error_tracking/query/issues/`, `.../issue/`, `.../issue_events/`, `.../error_tracking/issues/:id/` | Error issues ([docs/compat/errors.md](docs/compat/errors.md)) |
+| `.../logs/query/`, `count/`, `count-ranges/`, `sparkline/`, `attributes/`, `values/`, `has_logs/` | Logs ([docs/compat/logs.md](docs/compat/logs.md)) |
 | `POST /api/projects/:id/query/` | PostHog's typed queries: trends, funnels, retention and web analytics ([docs/compat/query.md](docs/compat/query.md)) |
 
 ## Examples
@@ -151,7 +156,7 @@ iOS, `Shop` for Android, `src/shop.ts` for React Native), so a headless runner
 drives it today and the app itself on a simulator or emulator later, for
 session replay. On macOS, iOS and Android posthog_flutter wraps posthog-ios and
 posthog-android, which their own examples cover; the Flutter runner checks the
-Dart client. The React Native app starts with `vp -C examples/react-native
+Dart client, which has no logs, so Flutter's `captureLog` waits for the device tests. The React Native app starts with `vp -C examples/react-native
 run start`, reading `EXPO_PUBLIC_OXTRAIL_HOST` and `EXPO_PUBLIC_OXTRAIL_TOKEN`. The Android
 example needs JDK 21 and the Android SDK (`ANDROID_HOME`, or `sdk.dir` in
 `examples/android/local.properties`); on an emulator it reaches Oxtrail at

@@ -35,3 +35,19 @@ export async function waitForEvent(page: Page, event: string) {
     });
   }).toPass({ timeout: 20_000 });
 }
+
+/** Opens the Logs tab and reloads until `body` shows from `service`: SDKs send logs in batches. */
+export async function waitForLog(page: Page, body: string, service: string) {
+  await page
+    .getByRole("navigation", { name: "Project" })
+    .getByRole("link", { name: "Logs" })
+    .click();
+  const row = page
+    .getByRole("list", { name: "Logs" })
+    .getByRole("listitem")
+    .filter({ hasText: body });
+  await expect(async () => {
+    await page.reload();
+    await expect(row).toContainText(service, { timeout: 1_000 });
+  }).toPass({ timeout: 20_000 });
+}

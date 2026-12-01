@@ -19,6 +19,11 @@ export function App({ configured }: { configured: boolean }) {
     } catch (error) {
       posthog.captureException(error);
       Sentry.captureException(error);
+      posthog.captureLog({
+        body: "Payment failed",
+        level: "error",
+        attributes: { step: "checkout" },
+      });
       setFailed(true);
     }
   }

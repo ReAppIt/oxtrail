@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "@playwright/test";
 
-import { createProject, signIn, waitForEvent } from "./admin.ts";
+import { createProject, signIn, waitForEvent, waitForLog } from "./admin.ts";
 
 const project = fileURLToPath(new URL("../../examples/android/", import.meta.url));
 
@@ -12,7 +12,7 @@ test.skip(
   "needs the Android SDK: set ANDROID_HOME",
 );
 
-test("posthog-android: events and the identified person show in the dashboard", async ({
+test("posthog-android: events, the identified person and a log show in the dashboard", async ({
   page,
   baseURL,
 }) => {
@@ -45,4 +45,6 @@ test("posthog-android: events and the identified person show in the dashboard", 
   await page.getByRole("link", { name: email }).first().click();
   await expect(page.getByRole("heading", { name: email })).toBeVisible();
   await expect(page.getByText("Identified")).toBeVisible();
+
+  await waitForLog(page, "Added to cart", "android-shop");
 });

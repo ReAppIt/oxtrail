@@ -11,11 +11,14 @@ object Shop {
         val config = PostHogAndroidConfig(projectToken = token, host = host)
         config.flushAt = 1
         config.debug = debug
+        config.logs.serviceName = "android-shop"
+        config.logs.flushAt = 1
         PostHogAndroid.setup(context, config)
     }
 
     fun addToCart() {
         PostHog.capture("add_to_cart", properties = mapOf("product" to "Oxtrail mug", "price" to 12))
+        PostHog.logger.info("Added to cart", mapOf("product" to "Oxtrail mug"))
     }
 
     fun signIn(email: String) {
