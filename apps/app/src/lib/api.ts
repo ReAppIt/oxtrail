@@ -55,12 +55,12 @@ export type ApiKey = {
 };
 
 export type Project = {
-  id: string;
+  /** The project's number: its id in PostHog's API, the dashboard's links and Sentry DSNs. */
+  id: number;
+  uuid: string;
   name: string;
   api_token: string;
   created_at: string;
-  /** The project's number in Sentry DSNs. */
-  sentry_number: number | null;
   /** Session replay on: SDKs record when this is true. */
   session_recording_opt_in: boolean;
   /** Recordings keep browser console logs. */
@@ -115,12 +115,12 @@ export type Person = {
   created_at: string;
 };
 
-/** An event or property name seen in the project. */
+/** An event or property name of the project, seen or defined ahead. */
 export type Definition = {
   id: string;
   name: string;
-  volume_30_day?: number;
-  property_type?: string;
+  description: string | null;
+  property_type?: string | null;
 };
 
 /** PostHog's offset-paged lists, such as `event_definitions`. */
@@ -278,12 +278,12 @@ export const api = {
   logIn: (body: { email: string; password: string }) => request<User>("POST", "/api/login", body),
   logOut: () => request<void>("POST", "/api/logout"),
   projects: () => request<Page<Project>>("GET", "/api/projects/"),
-  project: (id: string) => request<Project>("GET", `/api/projects/${id}/`),
+  project: (id: string | number) => request<Project>("GET", `/api/projects/${id}/`),
   createProject: (name: string) => request<Project>("POST", "/api/projects/", { name }),
   /** A new project token; the old one stops working at once. */
-  resetToken: (id: string) => request<Project>("PATCH", `/api/projects/${id}/reset_token/`),
+  resetToken: (id: number) => request<Project>("PATCH", `/api/projects/${id}/reset_token/`),
   updateProject: (
-    id: string,
+    id: number,
     changes: Partial<
       Pick<
         Project,
@@ -332,12 +332,12 @@ export const api = {
   eventDefinitions: (project: string) =>
     request<OffsetPage<Definition>>(
       "GET",
-      `/api/projects/${project}/event_definitions/${query({ limit: "500" })}`,
+      `/api/projects/${project}/event_definitions/${query({ limit: "500", exclude_hidden: "true" })}`,
     ),
   propertyDefinitions: (project: string, type: "event" | "person") =>
     request<OffsetPage<Definition>>(
       "GET",
-      `/api/projects/${project}/property_definitions/${query({ type, limit: "500" })}`,
+      `/api/projects/${project}/property_definitions/${query({ type, limit: "500", exclude_hidden: "true" })}`,
     ),
   /** Runs one of PostHog's typed queries, such as a `TrendsQuery`. */
   query: <T>(project: string, body: Record<string, unknown>) =>

@@ -8,6 +8,6 @@ export const Route = createFileRoute("/_app/")({
     const { results } = await api.projects();
     const first = results[0];
     if (!first) throw redirect({ to: "/projects/new" });
-    throw redirect({ to: "/project/$projectId/events", params: { projectId: first.id } });
+    throw redirect({ to: "/project/$projectId/events", params: { projectId: String(first.id) } });
   },
 });

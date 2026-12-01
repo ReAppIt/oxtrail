@@ -6,6 +6,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use tower::ServiceExt;
 use tower_http::catch_panic::CatchPanicLayer;
 
 use crate::auth::password::Gate;
@@ -76,12 +77,40 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             security_headers,
         ));
-    Router::new()
+    let app = Router::new()
         .route("/_health", get(health))
         .merge(intake)
         .merge(dashboard)
         .layer(catch_panics())
-        .with_state(state)
+        .with_state(state);
+    Router::new().fallback_service(app.map_request(api_path))
+}
+
+/// `/api/` paths as the routes are written: with a trailing slash, which PostHog's CLI leaves out,
+/// and `environments` read as `projects`, as PostHog serves its project routes under both.
+fn api_path(mut request: Request) -> Request {
+    let path = request.uri().path();
+    if !path.starts_with("/api/") {
+        return request;
+    }
+    let mut normal = match path.strip_prefix("/api/environments/") {
+        Some(rest) => format!("/api/projects/{rest}"),
+        None => path.to_owned(),
+    };
+    if !normal.ends_with('/') {
+        normal.push('/');
+    }
+    if normal != path {
+        let query = request.uri().query().map(|query| format!("?{query}"));
+        let mut parts = request.uri().clone().into_parts();
+        if let Ok(path_and_query) = format!("{normal}{}", query.unwrap_or_default()).parse() {
+            parts.path_and_query = Some(path_and_query);
+            if let Ok(uri) = axum::http::Uri::from_parts(parts) {
+                *request.uri_mut() = uri;
+            }
+        }
+    }
+    request
 }
 
 /// What the dashboard may load. Recordings replay in an `about:blank` frame that inherits it, so it

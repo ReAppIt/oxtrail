@@ -68,8 +68,8 @@ impl Setup {
     /// A new project holding `events`; returns its id.
     async fn project(&self, events: &[Fixture<'_>]) -> String {
         let (_, project) = self.post("/api/projects/", json!({ "name": "Shop" })).await;
-        let id = project["id"].as_str().unwrap().to_owned();
-        let project_id = uuid::Uuid::parse_str(&id).unwrap();
+        let id = project["id"].to_string();
+        let project_id = uuid::Uuid::parse_str(project["uuid"].as_str().unwrap()).unwrap();
         let (writer, task) = EventWriter::start(self.db.clone(), 1_000);
         let batch = events
             .iter()

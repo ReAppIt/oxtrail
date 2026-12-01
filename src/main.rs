@@ -86,6 +86,14 @@ async fn serve(config: Config, db: toasty::Db) -> anyhow::Result<()> {
         );
     }
     let (events, writer) = EventWriter::start_spooled(db.clone(), QUEUE_CAPACITY, &spool)?;
+    let fill = tokio::spawn({
+        let events = events.clone();
+        async move {
+            if events.fill_definitions().await.is_err() {
+                tracing::error!("the definitions backfill stopped; it resumes at the next start");
+            }
+        }
+    });
     let retention = retention::start(db.clone(), events.clone());
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(
@@ -107,6 +115,8 @@ async fn serve(config: Config, db: toasty::Db) -> anyhow::Result<()> {
     .await?;
     retention.abort();
     let _ = retention.await;
+    fill.abort();
+    let _ = fill.await;
     // No writer handle is left now, so the writer drains its queue, jobs included, and stops.
     writer.await?;
     Ok(())

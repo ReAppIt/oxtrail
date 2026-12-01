@@ -14,7 +14,7 @@ function NewProject() {
   let created = "";
   const { pending, onSubmit, errorSummary, fieldError } = useAuthSubmit(
     async (form) => {
-      created = (await api.createProject(text(form, "name"))).id;
+      created = String((await api.createProject(text(form, "name"))).id);
     },
     () => navigate({ to: "/project/$projectId/settings", params: { projectId: created } }),
   );

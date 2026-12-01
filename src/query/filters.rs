@@ -9,6 +9,8 @@ use crate::api::rows::{Binds, escape_like};
 pub struct Sql {
     pub binds: Binds,
     pub person: bool,
+    /// Why event properties can't be read, when the statement has no `events e`.
+    pub no_events: Option<&'static str>,
 }
 
 impl Sql {
@@ -16,13 +18,17 @@ impl Sql {
         Self {
             binds: Binds::new(project),
             person: false,
+            no_events: None,
         }
     }
 
     /// A property of the event (`"event"`) or of its person (`"person"`).
     pub fn property(&mut self, kind: &str, key: &str) -> Result<Property, QueryError> {
         let json = match kind {
-            "event" => "e.properties",
+            "event" => match self.no_events {
+                Some(why) => return Err(QueryError::new(why)),
+                None => "e.properties",
+            },
             "person" => {
                 self.person = true;
                 "p.properties"

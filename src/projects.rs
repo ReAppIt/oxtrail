@@ -4,13 +4,15 @@ use crate::models::Project;
 const TOKEN_ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const TOKEN_LENGTH: usize = 43;
 
-/// Creates a project with a new random API token and the next Sentry number.
+/// Creates a project with a new random API token and the next number.
 pub async fn create(db: &mut toasty::Db, name: &str) -> anyhow::Result<Project> {
+    // One transaction holds the write turn, so two creations can't take the same number.
+    let mut tx = db.transaction().await?;
     let next = Project::all()
-        .exec(db)
+        .exec(&mut tx)
         .await?
         .iter()
-        .filter_map(|project| project.sentry_number)
+        .map(|project| project.number)
         .max()
         .unwrap_or(0)
         + 1;
@@ -18,33 +20,18 @@ pub async fn create(db: &mut toasty::Db, name: &str) -> anyhow::Result<Project> 
         name,
         api_token: new_api_token()?,
         created_at_ms: now_ms(),
-        sentry_number: Some(next),
+        number: next,
     })
-    .exec(db)
+    .exec(&mut tx)
     .await?;
+    tx.commit().await?;
     Ok(project)
 }
 
-/// Every project, oldest first. Projects made before Sentry numbers get theirs here.
+/// Every project, oldest first.
 pub async fn list(db: &mut toasty::Db) -> anyhow::Result<Vec<Project>> {
     let mut projects = Project::all().exec(db).await?;
-    projects.sort_by_key(|project| project.created_at_ms);
-    let mut next = projects
-        .iter()
-        .filter_map(|project| project.sentry_number)
-        .max()
-        .unwrap_or(0);
-    for project in projects
-        .iter_mut()
-        .filter(|project| project.sentry_number.is_none())
-    {
-        next += 1;
-        toasty::update!(project {
-            sentry_number: Some(next)
-        })
-        .exec(db)
-        .await?;
-    }
+    projects.sort_by_key(|project| (project.created_at_ms, project.number));
     Ok(projects)
 }
 

@@ -38,24 +38,28 @@ const MAX_CONSOLE_MESSAGE_CHARS: usize = 3000;
 const MISSING_PERSON_NAMESPACE: uuid::Uuid = uuid::uuid!("932979b4-65c3-4424-8467-0b66ec27bc22");
 
 pub fn routes() -> Router<AppState> {
-    let mut router = Router::new();
-    for prefix in ["projects", "environments"] {
-        let base = format!("/api/{prefix}/{{project}}/session_recordings");
-        router = router
-            .route(&format!("{base}/"), get(list))
-            .route(&format!("{base}/bulk_delete/"), post(bulk_delete))
-            .route(
-                &format!("{base}/{{session}}/"),
-                get(retrieve).patch(update).delete(delete),
-            )
-            .route(&format!("{base}/{{session}}/snapshots/"), get(snapshots))
-            .route(
-                &format!("{base}/{{session}}/console_logs/"),
-                get(console_logs),
-            )
-            .route(&format!("{base}/{{session}}/viewed/"), get(viewed));
-    }
-    router
+    Router::new()
+        .route("/api/projects/{project}/session_recordings/", get(list))
+        .route(
+            "/api/projects/{project}/session_recordings/bulk_delete/",
+            post(bulk_delete),
+        )
+        .route(
+            "/api/projects/{project}/session_recordings/{session}/",
+            get(retrieve).patch(update).delete(delete),
+        )
+        .route(
+            "/api/projects/{project}/session_recordings/{session}/snapshots/",
+            get(snapshots),
+        )
+        .route(
+            "/api/projects/{project}/session_recordings/{session}/console_logs/",
+            get(console_logs),
+        )
+        .route(
+            "/api/projects/{project}/session_recordings/{session}/viewed/",
+            get(viewed),
+        )
 }
 
 fn not_found() -> Response {
@@ -261,6 +265,9 @@ pub async fn run(
 
     let now = now_ms();
     let mut sql = Sql::new(project.id);
+    sql.no_events = Some(
+        "Oxtrail doesn't filter recordings by event properties yet: use recording or person properties.",
+    );
     let mut conditions = vec![
         "r.project_id = ?1".to_owned(),
         format!(

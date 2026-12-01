@@ -8,6 +8,7 @@ use tokio::task::JoinHandle;
 
 use super::spool::{self, Spool};
 
+use crate::definitions::{Known, Sightings};
 use crate::errors::ExceptionStep;
 use crate::errors::store::Linked;
 use crate::models::Event;
@@ -89,6 +90,8 @@ enum Write {
         default_days: i64,
         now_ms: i64,
     },
+    /// The next events of the definitions backfill.
+    FillDefinitions,
 }
 
 /// A write, the request waiting to hear it was stored and how many rows it deleted, and its share
@@ -241,6 +244,12 @@ impl EventWriter {
         .await
     }
 
+    /// Adds the definitions of events stored before Oxtrail kept them, a few thousand events at a
+    /// time between event batches, resuming where a previous run stopped. Waits for room in the queue.
+    pub async fn fill_definitions(&self) -> Result<u64, QueueFull> {
+        self.queued_job(Write::FillDefinitions).await
+    }
+
     async fn job(
         &self,
         write: Write,
@@ -317,7 +326,7 @@ async fn store_fresh(db: &mut toasty::Db, chunk: Vec<NewEvent>) -> anyhow::Resul
         }
     }
     if !fresh.is_empty() {
-        write(db, &fresh).await?;
+        write(db, &fresh, &mut Known::default()).await?;
     }
     Ok(fresh.len())
 }
@@ -332,6 +341,7 @@ async fn run(
     spool: Option<Arc<Mutex<Spool>>>,
 ) {
     let mut batch = Vec::with_capacity(MAX_BATCH);
+    let mut known = Known::default();
     loop {
         tokio::select! {
             biased;
@@ -340,10 +350,14 @@ async fn run(
                 let result = loop {
                     match write_step(&mut db, &mut write).await {
                         Ok(Some(count)) => break Ok(count),
+                        // The backfill stops with its caller, so shutting down doesn't wait for it.
+                        Ok(None) if matches!(write, Write::FillDefinitions) && stored.is_closed() => {
+                            break Err(QueueFull);
+                        }
                         Ok(None) => {
                             take_waiting(&mut receiver, &mut batch);
                             if !batch.is_empty() {
-                                write_events(&mut db, &batch, spool.as_deref()).await;
+                                write_events(&mut db, &batch, spool.as_deref(), &mut known).await;
                                 batch.clear();
                             }
                         }
@@ -353,7 +367,7 @@ async fn run(
                 let _ = stored.send(result);
                 take_waiting(&mut receiver, &mut batch);
                 if !batch.is_empty() {
-                    write_events(&mut db, &batch, spool.as_deref()).await;
+                    write_events(&mut db, &batch, spool.as_deref(), &mut known).await;
                     batch.clear();
                 }
             }
@@ -361,7 +375,7 @@ async fn run(
                 if count == 0 {
                     break;
                 }
-                write_events(&mut db, &batch, spool.as_deref()).await;
+                write_events(&mut db, &batch, spool.as_deref(), &mut known).await;
                 batch.clear();
             }
         }
@@ -382,7 +396,12 @@ fn take_waiting(receiver: &mut mpsc::Receiver<Queued>, batch: &mut Vec<Queued>) 
     }
 }
 
-async fn write_events(db: &mut toasty::Db, batch: &[Queued], spool: Option<&Mutex<Spool>>) {
+async fn write_events(
+    db: &mut toasty::Db,
+    batch: &[Queued],
+    spool: Option<&Mutex<Spool>>,
+    known: &mut Known,
+) {
     if let Some(spool) = spool
         && let Err(error) = lock(spool).sync()
     {
@@ -400,7 +419,7 @@ async fn write_events(db: &mut toasty::Db, batch: &[Queued], spool: Option<&Mute
             .count()
             .max(1);
         let (transaction, after) = rest.split_at(size);
-        write_with_retries(db, transaction).await;
+        write_with_retries(db, transaction, known).await;
         rest = after;
     }
     if let Some(spool) = spool {
@@ -455,6 +474,7 @@ async fn write_step(db: &mut toasty::Db, write: &mut Write) -> Result<Option<u64
             )
             .await
             .map(Some),
+            Write::FillDefinitions => crate::definitions::fill_step(db).await,
         };
         match result {
             Ok(done) => return Ok(done),
@@ -473,10 +493,10 @@ async fn write_step(db: &mut toasty::Db, write: &mut Write) -> Result<Option<u64
 /// Tries of a whole batch before it's written event by event.
 const ATTEMPTS: u32 = 10;
 
-async fn write_with_retries(db: &mut toasty::Db, batch: &[Queued]) {
+async fn write_with_retries(db: &mut toasty::Db, batch: &[Queued], known: &mut Known) {
     let mut delay = Duration::from_millis(100);
     for attempt in 1..=ATTEMPTS {
-        match write(db, batch).await {
+        match write(db, batch, known).await {
             Ok(()) => return,
             Err(error) => {
                 tracing::error!(%error, attempt, count = batch.len(), "batch write failed; retrying");
@@ -486,14 +506,16 @@ async fn write_with_retries(db: &mut toasty::Db, batch: &[Queued]) {
         }
     }
     for queued in batch {
-        if let Err(error) = write(db, std::slice::from_ref(queued)).await {
+        if let Err(error) = write(db, std::slice::from_ref(queued), known).await {
             tracing::error!(%error, uuid = %queued.event.uuid, "event lost: it can't be written");
         }
     }
 }
 
-async fn write(db: &mut toasty::Db, batch: &[Queued]) -> toasty::Result<()> {
+/// Writes `batch` and what it adds to the definitions in one transaction.
+async fn write(db: &mut toasty::Db, batch: &[Queued], known: &mut Known) -> toasty::Result<()> {
     let mut tx = db.transaction().await?;
+    let mut sightings = Sightings::default();
     for Queued { event, .. } in batch {
         match &event.person {
             PersonStep::Drop => continue,
@@ -554,8 +576,34 @@ async fn write(db: &mut toasty::Db, batch: &[Queued]) -> toasty::Result<()> {
             .or_ignore()
             .exec(&mut tx)
             .await?;
+        sightings.add(
+            event.project_id,
+            &event.event,
+            &properties,
+            event.received_at_ms,
+        );
     }
-    tx.commit().await
+    let unknown = known.unknown(sightings);
+    let mut stored = false;
+    if !unknown.is_empty() {
+        // A savepoint, so a failed definitions update never costs the events.
+        let mut savepoint = tx.transaction().await?;
+        match crate::definitions::store(&mut savepoint, &unknown).await {
+            Ok(()) => {
+                savepoint.commit().await?;
+                stored = true;
+            }
+            Err(error) => {
+                tracing::error!(%error, "storing event and property definitions failed");
+                savepoint.rollback().await?;
+            }
+        }
+    }
+    tx.commit().await?;
+    if stored {
+        known.remember(&unknown);
+    }
+    Ok(())
 }
 
 /// The event's properties with `$exception_issue_id` set, as cymbal writes it back.
@@ -698,6 +746,7 @@ mod tests {
             name: "Shop".to_owned(),
             api_token: "phc_shop".to_owned(),
             created_at_ms: 0,
+            number: 1,
         })
         .exec(&mut db.clone())
         .await

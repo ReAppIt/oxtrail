@@ -2,7 +2,7 @@ import { expect } from "@playwright/test";
 
 import { admin, signIn, test } from "./admin.ts";
 
-test("an address that keeps guessing is locked out, and others are not", async ({
+test("an address that keeps guessing is locked out, and the account it guessed is not", async ({
   browser,
   page,
 }) => {
@@ -12,7 +12,7 @@ test("an address that keeps guessing is locked out, and others are not", async (
   });
   for (let attempt = 0; attempt < 29; attempt++) {
     const answer = await guesser.request.post("/api/login", {
-      data: { email: `guess${attempt}@example.com`, password: "not the password" },
+      data: { email: admin.email, password: `not the password ${attempt}` },
     });
     expect(answer.status()).toBe(401);
   }
@@ -30,5 +30,6 @@ test("an address that keeps guessing is locked out, and others are not", async (
   await expect(form.getByRole("alert")).toHaveText(lockedOut);
   await guesser.close();
 
+  // Oxtrail locks addresses only, as PostHog does, so the owner still signs in from elsewhere.
   await signIn(page);
 });

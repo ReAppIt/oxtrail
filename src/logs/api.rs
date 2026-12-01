@@ -53,19 +53,17 @@ const WIDTHS: &[i64] = &[
 ];
 
 pub fn routes() -> Router<AppState> {
-    let mut router = Router::new();
-    for prefix in ["projects", "environments"] {
-        let base = format!("/api/{prefix}/{{project}}/logs");
-        router = router
-            .route(&format!("{base}/query/"), post(query))
-            .route(&format!("{base}/count/"), post(count))
-            .route(&format!("{base}/count-ranges/"), post(count_ranges))
-            .route(&format!("{base}/sparkline/"), post(sparkline))
-            .route(&format!("{base}/attributes/"), get(attributes))
-            .route(&format!("{base}/values/"), get(values))
-            .route(&format!("{base}/has_logs/"), get(has_logs));
-    }
-    router
+    Router::new()
+        .route("/api/projects/{project}/logs/query/", post(query))
+        .route("/api/projects/{project}/logs/count/", post(count))
+        .route(
+            "/api/projects/{project}/logs/count-ranges/",
+            post(count_ranges),
+        )
+        .route("/api/projects/{project}/logs/sparkline/", post(sparkline))
+        .route("/api/projects/{project}/logs/attributes/", get(attributes))
+        .route("/api/projects/{project}/logs/values/", get(values))
+        .route("/api/projects/{project}/logs/has_logs/", get(has_logs))
 }
 
 fn bad_request(message: impl Into<String>) -> Response {

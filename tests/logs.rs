@@ -48,7 +48,7 @@ impl Setup {
                 Some(json!({ "name": "Shop" })),
             )
             .await;
-        setup.project = project["id"].as_str().unwrap().to_owned();
+        setup.project = project["id"].to_string();
         setup.token = project["api_token"].as_str().unwrap().to_owned();
         setup
     }

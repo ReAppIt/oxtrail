@@ -21,27 +21,23 @@ use crate::query::dates::{DateRangeInput, Interval, Range};
 use crate::query::filters::{ACTOR, Sql};
 
 pub fn routes() -> Router<AppState> {
-    let mut router = Router::new();
-    for prefix in ["projects", "environments"] {
-        router = router
-            .route(
-                &format!("/api/{prefix}/{{project}}/error_tracking/query/issues/"),
-                post(list_issues),
-            )
-            .route(
-                &format!("/api/{prefix}/{{project}}/error_tracking/query/issue/"),
-                post(one_issue),
-            )
-            .route(
-                &format!("/api/{prefix}/{{project}}/error_tracking/query/issue_events/"),
-                post(issue_events),
-            )
-            .route(
-                &format!("/api/{prefix}/{{project}}/error_tracking/issues/{{issue}}/"),
-                get(get_issue).patch(update_issue).put(update_issue),
-            );
-    }
-    router
+    Router::new()
+        .route(
+            "/api/projects/{project}/error_tracking/query/issues/",
+            post(list_issues),
+        )
+        .route(
+            "/api/projects/{project}/error_tracking/query/issue/",
+            post(one_issue),
+        )
+        .route(
+            "/api/projects/{project}/error_tracking/query/issue_events/",
+            post(issue_events),
+        )
+        .route(
+            "/api/projects/{project}/error_tracking/issues/{issue}/",
+            get(get_issue).patch(update_issue).put(update_issue),
+        )
 }
 
 fn invalid(detail: &str) -> Response {

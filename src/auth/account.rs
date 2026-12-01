@@ -18,7 +18,6 @@ use crate::models::{PersonalApiKey, Session, User};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/api/users/@me", get(me).patch(update_me))
         .route("/api/users/@me/", get(me).patch(update_me))
         .route(
             "/api/organizations/{organization}/members/{user}/",

@@ -269,7 +269,7 @@ async fn resetting_a_project_token_stops_the_old_one_at_once() {
     let (bob, _) = sign_up(&app, "bob@example.com").await;
     let body = json!({ "name": "Shop" });
     let (_, _, project) = call(&app, Method::POST, "/api/projects/", Some(&ann), Some(body)).await;
-    let id = project["id"].as_str().unwrap();
+    let id = project["id"].as_i64().unwrap();
     let old = project["api_token"].as_str().unwrap().to_owned();
 
     let flags = |token: String| {
@@ -294,7 +294,7 @@ async fn resetting_a_project_token_stops_the_old_one_at_once() {
     assert_eq!(status, StatusCode::OK);
     let new = project["api_token"].as_str().unwrap().to_owned();
     assert!(new.starts_with("phc_") && new != old, "{new}");
-    assert_eq!(project["id"].as_str(), Some(id));
+    assert_eq!(project["id"].as_i64(), Some(id));
 
     assert_eq!(flags(old).await, StatusCode::UNAUTHORIZED);
     assert_eq!(flags(new.clone()).await, StatusCode::OK);

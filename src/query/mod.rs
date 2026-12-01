@@ -26,12 +26,6 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/projects/{project}/query/", post(query))
         .route("/api/projects/{project}/query/{kind}/", post(query_kind))
-        // PostHog's MCP server still calls the older `environments` paths.
-        .route("/api/environments/{project}/query/", post(query))
-        .route(
-            "/api/environments/{project}/query/{kind}/",
-            post(query_kind),
-        )
 }
 
 /// A query PostHog would also refuse, or one Oxtrail can't run yet: 400 in PostHog's shape.

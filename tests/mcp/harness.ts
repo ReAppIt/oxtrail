@@ -21,7 +21,9 @@ export type Exchange = {
 export type Seed = {
   key: string;
   organization: string;
-  project: string;
+  /** The seeded projects' numbers: "Shop" holds the data, "Blog" is empty. */
+  project: number;
+  blog: number;
   insight: { id: number; short_id: string };
   dashboard: number;
   issue: string;
@@ -136,6 +138,7 @@ async function seed(oxtrail: string): Promise<Seed> {
   });
   const auth = { authorization: `Bearer ${personalKey.value}` };
   const { json: project } = await api(`${oxtrail}/api/projects/`, auth, "POST", { name: "Shop" });
+  const { json: blog } = await api(`${oxtrail}/api/projects/`, auth, "POST", { name: "Blog" });
   const at = (path: string) => `${oxtrail}/api/projects/${project.id}/${path}`;
   const token: string = project.api_token;
   const now = Date.now();
@@ -278,6 +281,7 @@ async function seed(oxtrail: string): Promise<Seed> {
     key: personalKey.value,
     organization: organizations.results[0].id,
     project: project.id,
+    blog: blog.id,
     insight: { id: insight.id, short_id: insight.short_id },
     dashboard: dashboard.id,
     issue,

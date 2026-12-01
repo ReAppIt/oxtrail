@@ -50,20 +50,18 @@ function Settings() {
         </pre>
       </section>
       <Switches project={current} />
-      {current.sentry_number ? (
-        <section aria-labelledby="sentry">
-          <h2 id="sentry" className="text-lg font-semibold">
-            Sentry DSN
-          </h2>
-          <p className="mt-1 text-sm text-muted-foreground">
-            Sentry's SDKs send their errors here with this DSN; they join PostHog's in the same
-            issues. Their other data is accepted and dropped.
-          </p>
-          <code className="mt-3 block rounded-md border bg-muted px-3 py-2 text-xs break-all">
-            {dsn(host, current.api_token, current.sentry_number)}
-          </code>
-        </section>
-      ) : null}
+      <section aria-labelledby="sentry">
+        <h2 id="sentry" className="text-lg font-semibold">
+          Sentry DSN
+        </h2>
+        <p className="mt-1 text-sm text-muted-foreground">
+          Sentry's SDKs send their errors here with this DSN; they join PostHog's in the same
+          issues. Their other data is accepted and dropped.
+        </p>
+        <code className="mt-3 block rounded-md border bg-muted px-3 py-2 text-xs break-all">
+          {dsn(host, current.api_token, current.id)}
+        </code>
+      </section>
     </div>
   );
 }

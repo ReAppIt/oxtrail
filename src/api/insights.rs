@@ -139,7 +139,7 @@ fn page(base: &str, params: &ListParams, all: Vec<Value>) -> Json<Value> {
 }
 
 /// PostHog's `UserBasic`.
-fn user_basic(users: &HashMap<uuid::Uuid, User>, id: Option<uuid::Uuid>) -> Value {
+pub(super) fn user_basic(users: &HashMap<uuid::Uuid, User>, id: Option<uuid::Uuid>) -> Value {
     match id.and_then(|id| users.get(&id)) {
         Some(user) => json!({
             "id": user.id,
@@ -156,7 +156,7 @@ fn user_basic(users: &HashMap<uuid::Uuid, User>, id: Option<uuid::Uuid>) -> Valu
     }
 }
 
-async fn users(db: &mut toasty::Db) -> toasty::Result<HashMap<uuid::Uuid, User>> {
+pub(super) async fn users(db: &mut toasty::Db) -> toasty::Result<HashMap<uuid::Uuid, User>> {
     Ok(User::all()
         .exec(db)
         .await?
@@ -454,7 +454,7 @@ async fn list_insights(
         rows.push(insight_json(&state, insight, &context, compute).await);
     }
     page(
-        &format!("/api/projects/{}/insights/", project.id),
+        &format!("/api/projects/{}/insights/", project.number),
         &params,
         rows,
     )
@@ -754,7 +754,7 @@ fn ordered_tiles<'a>(
     tiles
 }
 
-fn dashboard_basic(dashboard: &Dashboard, context: &Context) -> Value {
+fn dashboard_basic(project: &Project, dashboard: &Dashboard, context: &Context) -> Value {
     json!({
         "id": dashboard.id,
         "name": dashboard.name,
@@ -770,29 +770,23 @@ fn dashboard_basic(dashboard: &Dashboard, context: &Context) -> Value {
         "tags": json_or(&dashboard.tags, json!([])),
         "user_access_level": "editor",
         "last_refresh": null,
-        "team_id": dashboard.project_id,
+        "team_id": project.number,
         "folder": null,
         "file_system_id": null,
         "file_system_path": null,
     })
 }
 
-async fn dashboard_json(state: &AppState, dashboard: &Dashboard, compute: bool) -> Response {
+async fn dashboard_json(
+    state: &AppState,
+    project: &Project,
+    dashboard: &Dashboard,
+    compute: bool,
+) -> Response {
     let mut db = state.db.clone();
-    let project = Project {
-        id: dashboard.project_id,
-        name: String::new(),
-        api_token: String::new(),
-        created_at_ms: 0,
-        sentry_number: None,
-        session_recording_opt_in: None,
-        capture_console_log_opt_in: None,
-        session_recording_retention_period: None,
-        logs_retention_days: None,
-    };
     let (context, insights) = match (
-        context(&mut db, &project).await,
-        project_insights(&mut db, &project).await,
+        context(&mut db, project).await,
+        project_insights(&mut db, project).await,
     ) {
         (Ok(context), Ok(insights)) => (context, insights),
         (Err(error), _) | (_, Err(error)) => return unavailable(error),
@@ -819,7 +813,7 @@ async fn dashboard_json(state: &AppState, dashboard: &Dashboard, compute: bool) 
             "insight": insight,
             "text": tile.text.as_ref().map(|body| json!({
                 "id": tile.id, "body": body, "agent_context": null, "created_by": null,
-                "last_modified_by": null, "last_modified_at": null, "team": dashboard.project_id, "dashboard_tiles": [],
+                "last_modified_by": null, "last_modified_at": null, "team": project.number, "dashboard_tiles": [],
             })),
             "button_tile": null,
             "widget": null,
@@ -835,7 +829,7 @@ async fn dashboard_json(state: &AppState, dashboard: &Dashboard, compute: bool) 
             "is_cached": false,
         }));
     }
-    let mut body = dashboard_basic(dashboard, &context);
+    let mut body = dashboard_basic(project, dashboard, &context);
     let object = body.as_object_mut().expect("built as an object");
     let persisted = (filters
         .as_object()
@@ -901,10 +895,10 @@ async fn list_dashboards(
     });
     let rows = dashboards
         .iter()
-        .map(|dashboard| dashboard_basic(dashboard, &context))
+        .map(|dashboard| dashboard_basic(&project, dashboard, &context))
         .collect();
     page(
-        &format!("/api/projects/{}/dashboards/", project.id),
+        &format!("/api/projects/{}/dashboards/", project.number),
         &params,
         rows,
     )
@@ -924,7 +918,13 @@ async fn get_dashboard(
     let mut db = state.db.clone();
     match find_dashboard(&mut db, &project, &id).await {
         Ok(dashboard) => {
-            dashboard_json(&state, &dashboard, wants_results(params.refresh.as_deref())).await
+            dashboard_json(
+                &state,
+                &project,
+                &dashboard,
+                wants_results(params.refresh.as_deref()),
+            )
+            .await
         }
         Err(response) => response,
     }
@@ -973,7 +973,7 @@ async fn create_dashboard(
     .await;
     match created {
         Ok(dashboard) => {
-            let response = dashboard_json(&state, &dashboard, false).await;
+            let response = dashboard_json(&state, &project, &dashboard, false).await;
             (StatusCode::CREATED, response).into_response()
         }
         Err(error) => unavailable(error),
@@ -1024,7 +1024,7 @@ async fn update_dashboard(
     if body.deleted == Some(true) {
         return Json(json!({ "id": dashboard.id, "deleted": true })).into_response();
     }
-    dashboard_json(&state, &dashboard, false).await
+    dashboard_json(&state, &project, &dashboard, false).await
 }
 
 /// One `tiles` item of a dashboard PATCH: edits a tile's layout, colour or text, removes it, or adds a text tile.
@@ -1211,7 +1211,7 @@ async fn create_text_tile(
             Json(json!({
                 "id": tile.id,
                 "insight": null,
-                "text": { "id": tile.id, "body": tile.text, "agent_context": null, "team": dashboard.project_id },
+                "text": { "id": tile.id, "body": tile.text, "agent_context": null, "team": project.number },
                 "layouts": json_or(&tile.layouts, json!({})),
                 "color": tile.color,
                 "order": null,
