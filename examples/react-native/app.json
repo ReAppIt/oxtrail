@@ -3,6 +3,12 @@
     "name": "Oxtrail shop",
     "slug": "oxtrail-shop",
     "android": { "package": "com.oxtrail.shop.rn" },
-    "ios": { "bundleIdentifier": "com.oxtrail.shop.rn" }
+    "ios": { "bundleIdentifier": "com.oxtrail.shop.rn" },
+    "plugins": [
+      [
+        "expo-build-properties",
+        { "android": { "usesCleartextTraffic": true, "enableMinifyInReleaseBuilds": false } }
+      ]
+    ]
   }
 }

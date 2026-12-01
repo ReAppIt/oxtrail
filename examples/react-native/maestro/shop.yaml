@@ -1,0 +1,24 @@
+# The React Native shop on a device, tapped through as a person would: CI's devices workflow runs it.
+appId: com.oxtrail.shop.rn
+---
+- launchApp:
+    clearState: true
+# The first start on an emulator without a GPU is slow.
+- extendedWaitUntil:
+    visible: "Your cart is empty."
+    timeout: 60000
+# Android shows a Button's title in capitals, so buttons are tapped by their testID.
+- tapOn:
+    id: "add-to-cart"
+- assertVisible: "1 in your cart."
+- tapOn:
+    id: "add-to-cart"
+- assertVisible: "2 in your cart."
+- tapOn:
+    id: "email"
+- inputText: "react-native-device@example.com"
+- tapOn:
+    id: "sign-in"
+- assertVisible: "Signed in as react-native-device@example.com."
+# In the background, posthog-react-native and posthog-android send what they have queued.
+- pressKey: Home

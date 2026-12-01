@@ -7,6 +7,7 @@ import { connect } from "./src/shop";
 const client = connect(
   process.env.EXPO_PUBLIC_OXTRAIL_HOST ?? "http://10.0.2.2:8000",
   process.env.EXPO_PUBLIC_OXTRAIL_TOKEN ?? "",
+  { replay: true },
 );
 
 registerRootComponent(() => <App client={client} />);
