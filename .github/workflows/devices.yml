@@ -48,6 +48,32 @@ jobs:
           distribution: temurin
           java-version: 21
       - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      # Maven Central rate-limits runners (429) and one failing repository fails Gradle's whole lookup, so every build here uses Google's mirror instead.
+      - &maven-central-mirror
+        name: Send every Gradle build to Google's mirror of Maven Central
+        run: |
+          mkdir -p "$GRADLE_USER_HOME/init.d"
+          cat > "$GRADLE_USER_HOME/init.d/maven-central-mirror.gradle" <<'EOF'
+          def mirrorUrl = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          def hostOf = { r -> r instanceof MavenArtifactRepository ? r.url?.host : null }
+          def mirrored = { RepositoryHandler repos ->
+            repos.configureEach { if (hostOf(it) in ['repo.maven.apache.org', 'repo1.maven.org']) it.url = mirrorUrl }
+            repos.whenObjectAdded { repo ->
+              if (hostOf(repo) == 'plugins.gradle.org' && !repos.any { hostOf(it) == URI.create(mirrorUrl).host }) {
+                def mirror = repos.maven { name = 'MavenCentralMirror'; url = mirrorUrl }
+                repos.remove(mirror)
+                repos.add(repos.indexOf(repo), mirror)
+              }
+            }
+          }
+          beforeSettings { settings ->
+            [settings.buildscript.repositories, settings.pluginManagement.repositories, settings.dependencyResolutionManagement.repositories].each(mirrored)
+          }
+          settingsEvaluated { settings ->
+            if (settings.pluginManagement.repositories.isEmpty()) settings.pluginManagement.repositories.gradlePluginPortal()
+          }
+          beforeProject { project -> [project.buildscript.repositories, project.repositories].each(mirrored) }
+          EOF
       - name: Build the Android example
         run: ./gradlew --quiet :app:assembleDebug
         working-directory: examples/android
@@ -107,6 +133,7 @@ jobs:
           distribution: temurin
           java-version: 21
       - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - *maven-central-mirror
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
           channel: stable
