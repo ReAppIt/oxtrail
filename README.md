@@ -8,8 +8,10 @@ Point `posthog-js`, `posthog-flutter`, `posthog-ios`, `posthog-android`,
 PostHog's MCP server or Convex's PostHog log streams at Oxtrail's address,
 and they work unchanged.
 
-> **Status:** early development. The SDKs can send events and Oxtrail stores
-> them; the UI is a start page so far, and there is no query API yet.
+> **Status:** early development. Events, persons, trends, funnels, retention,
+> dashboards, web analytics, error issues and logs work, in the dashboard and
+> through PostHog's API. Session replay, feature flags and surveys are not yet
+> there.
 
 Oxtrail is not affiliated with PostHog. It implements the API that PostHog's
 open-source SDKs speak; "PostHog" is a trademark of PostHog Inc.

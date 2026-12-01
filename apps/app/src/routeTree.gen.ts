@@ -22,6 +22,7 @@ import { Route as AppSettingsTeamRouteImport } from './routes/_app/settings/team
 import { Route as AppProjectProjectIdIndexRouteImport } from './routes/_app/project/$projectId/index'
 import { Route as AppProjectProjectIdEventsRouteImport } from './routes/_app/project/$projectId/events'
 import { Route as AppProjectProjectIdInsightsRouteImport } from './routes/_app/project/$projectId/insights'
+import { Route as AppProjectProjectIdLogsRouteImport } from './routes/_app/project/$projectId/logs'
 import { Route as AppProjectProjectIdSettingsRouteImport } from './routes/_app/project/$projectId/settings'
 import { Route as AppProjectProjectIdWebRouteImport } from './routes/_app/project/$projectId/web'
 import { Route as AppProjectProjectIdDashboardsIndexRouteImport } from './routes/_app/project/$projectId/dashboards/index'
@@ -103,6 +104,11 @@ const AppProjectProjectIdInsightsRoute =
     path: '/insights',
     getParentRoute: () => AppProjectProjectIdRoute,
   } as any)
+const AppProjectProjectIdLogsRoute = AppProjectProjectIdLogsRouteImport.update({
+  id: '/logs',
+  path: '/logs',
+  getParentRoute: () => AppProjectProjectIdRoute,
+} as any)
 const AppProjectProjectIdSettingsRoute =
   AppProjectProjectIdSettingsRouteImport.update({
     id: '/settings',
@@ -193,6 +199,7 @@ export interface FileRoutesByFullPath {
   '/settings/': typeof AppSettingsIndexRoute
   '/project/$projectId/events': typeof AppProjectProjectIdEventsRoute
   '/project/$projectId/insights': typeof AppProjectProjectIdInsightsRouteWithChildren
+  '/project/$projectId/logs': typeof AppProjectProjectIdLogsRoute
   '/project/$projectId/settings': typeof AppProjectProjectIdSettingsRoute
   '/project/$projectId/web': typeof AppProjectProjectIdWebRoute
   '/project/$projectId/': typeof AppProjectProjectIdIndexRoute
@@ -217,6 +224,7 @@ export interface FileRoutesByTo {
   '/settings/team': typeof AppSettingsTeamRoute
   '/settings': typeof AppSettingsIndexRoute
   '/project/$projectId/events': typeof AppProjectProjectIdEventsRoute
+  '/project/$projectId/logs': typeof AppProjectProjectIdLogsRoute
   '/project/$projectId/settings': typeof AppProjectProjectIdSettingsRoute
   '/project/$projectId/web': typeof AppProjectProjectIdWebRoute
   '/project/$projectId': typeof AppProjectProjectIdIndexRoute
@@ -246,6 +254,7 @@ export interface FileRoutesById {
   '/_app/settings/': typeof AppSettingsIndexRoute
   '/_app/project/$projectId/events': typeof AppProjectProjectIdEventsRoute
   '/_app/project/$projectId/insights': typeof AppProjectProjectIdInsightsRouteWithChildren
+  '/_app/project/$projectId/logs': typeof AppProjectProjectIdLogsRoute
   '/_app/project/$projectId/settings': typeof AppProjectProjectIdSettingsRoute
   '/_app/project/$projectId/web': typeof AppProjectProjectIdWebRoute
   '/_app/project/$projectId/': typeof AppProjectProjectIdIndexRoute
@@ -275,6 +284,7 @@ export interface FileRouteTypes {
     | '/settings/'
     | '/project/$projectId/events'
     | '/project/$projectId/insights'
+    | '/project/$projectId/logs'
     | '/project/$projectId/settings'
     | '/project/$projectId/web'
     | '/project/$projectId/'
@@ -299,6 +309,7 @@ export interface FileRouteTypes {
     | '/settings/team'
     | '/settings'
     | '/project/$projectId/events'
+    | '/project/$projectId/logs'
     | '/project/$projectId/settings'
     | '/project/$projectId/web'
     | '/project/$projectId'
@@ -327,6 +338,7 @@ export interface FileRouteTypes {
     | '/_app/settings/'
     | '/_app/project/$projectId/events'
     | '/_app/project/$projectId/insights'
+    | '/_app/project/$projectId/logs'
     | '/_app/project/$projectId/settings'
     | '/_app/project/$projectId/web'
     | '/_app/project/$projectId/'
@@ -440,6 +452,13 @@ declare module '@tanstack/react-router' {
       path: '/insights'
       fullPath: '/project/$projectId/insights'
       preLoaderRoute: typeof AppProjectProjectIdInsightsRouteImport
+      parentRoute: typeof AppProjectProjectIdRoute
+    }
+    '/_app/project/$projectId/logs': {
+      id: '/_app/project/$projectId/logs'
+      path: '/logs'
+      fullPath: '/project/$projectId/logs'
+      preLoaderRoute: typeof AppProjectProjectIdLogsRouteImport
       parentRoute: typeof AppProjectProjectIdRoute
     }
     '/_app/project/$projectId/settings': {
@@ -582,6 +601,7 @@ const AppProjectProjectIdInsightsRouteWithChildren =
 interface AppProjectProjectIdRouteChildren {
   AppProjectProjectIdEventsRoute: typeof AppProjectProjectIdEventsRoute
   AppProjectProjectIdInsightsRoute: typeof AppProjectProjectIdInsightsRouteWithChildren
+  AppProjectProjectIdLogsRoute: typeof AppProjectProjectIdLogsRoute
   AppProjectProjectIdSettingsRoute: typeof AppProjectProjectIdSettingsRoute
   AppProjectProjectIdWebRoute: typeof AppProjectProjectIdWebRoute
   AppProjectProjectIdIndexRoute: typeof AppProjectProjectIdIndexRoute
@@ -597,6 +617,7 @@ const AppProjectProjectIdRouteChildren: AppProjectProjectIdRouteChildren = {
   AppProjectProjectIdEventsRoute: AppProjectProjectIdEventsRoute,
   AppProjectProjectIdInsightsRoute:
     AppProjectProjectIdInsightsRouteWithChildren,
+  AppProjectProjectIdLogsRoute: AppProjectProjectIdLogsRoute,
   AppProjectProjectIdSettingsRoute: AppProjectProjectIdSettingsRoute,
   AppProjectProjectIdWebRoute: AppProjectProjectIdWebRoute,
   AppProjectProjectIdIndexRoute: AppProjectProjectIdIndexRoute,
