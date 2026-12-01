@@ -10,4 +10,5 @@ pub mod intake;
 pub mod models;
 pub mod persons;
 pub mod projects;
+pub mod query;
 pub mod ui;

@@ -8,7 +8,7 @@ use axum::routing::get;
 use crate::intake::token::ProjectTokens;
 use crate::intake::writer::EventWriter;
 use crate::ui;
-use crate::{api, auth, intake};
+use crate::{api, auth, intake, query};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -38,6 +38,7 @@ pub fn router(state: AppState) -> Router {
         .merge(intake::routes())
         .merge(auth::routes())
         .merge(api::routes())
+        .merge(query::routes())
         .fallback(ui::serve)
         .with_state(state)
 }

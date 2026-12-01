@@ -116,6 +116,7 @@ need a session.
 | `GET`, `POST /api/projects/` | List and create projects |
 | `GET /api/projects/:id/events/` | Events, newest first; `event`, `distinct_id`, `person_id`, `after` and `before` filters |
 | `GET /api/projects/:id/persons/`, `.../persons/:id/` | Persons, newest first, with `search` |
+| `POST /api/projects/:id/query/` | PostHog's typed queries; `TrendsQuery` for now ([docs/compat/query.md](docs/compat/query.md)) |
 
 ## Examples
 

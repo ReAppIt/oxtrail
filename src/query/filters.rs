@@ -1,0 +1,246 @@
+//! Property filters and property reads as SQL over `events e` and `people p` (docs/compat/query.md §1.2).
+
+use serde_json::Value;
+
+use super::QueryError;
+use crate::api::rows::{Binds, escape_like};
+
+/// One statement under construction: its parameters, and whether it reads person properties.
+pub struct Sql {
+    pub binds: Binds,
+    pub person: bool,
+}
+
+impl Sql {
+    pub fn new(project: uuid::Uuid) -> Self {
+        Self {
+            binds: Binds::new(project),
+            person: false,
+        }
+    }
+
+    /// A property of the event (`"event"`) or of its person (`"person"`).
+    pub fn property(&mut self, kind: &str, key: &str) -> Result<Property, QueryError> {
+        let json = match kind {
+            "event" => "e.properties",
+            "person" => {
+                self.person = true;
+                "p.properties"
+            }
+            other => {
+                return Err(QueryError::new(format!(
+                    "{other} properties aren't supported yet: use event or person properties."
+                )));
+            }
+        };
+        if key.contains('"') {
+            return Err(QueryError::new(format!(
+                "The property name {key:?} can't contain a double quote."
+            )));
+        }
+        let path = self.binds.text(&format!("$.\"{key}\""));
+        Ok(Property { json, path })
+    }
+
+    /// `properties`: a list (all must match), or `{"type": "AND"|"OR", "values": [...]}` groups.
+    pub fn condition(&mut self, filters: &Value) -> Result<Option<String>, QueryError> {
+        match filters {
+            Value::Null => Ok(None),
+            Value::Array(items) => self.combine(items, " AND "),
+            Value::Object(object) => match object.get("type").and_then(Value::as_str) {
+                Some(kind @ ("AND" | "OR")) => {
+                    let items = object
+                        .get("values")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default();
+                    self.combine(items, if kind == "AND" { " AND " } else { " OR " })
+                }
+                _ => self.leaf(filters).map(Some),
+            },
+            _ => Err(QueryError::new(
+                "`properties` must be a list or a group of filters.",
+            )),
+        }
+    }
+
+    fn combine(&mut self, items: &[Value], join: &str) -> Result<Option<String>, QueryError> {
+        let mut parts = Vec::new();
+        for item in items {
+            if let Some(part) = self.condition(item)? {
+                parts.push(format!("({part})"));
+            }
+        }
+        Ok((!parts.is_empty()).then(|| parts.join(join)))
+    }
+
+    fn leaf(&mut self, filter: &Value) -> Result<String, QueryError> {
+        let kind = filter
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("event");
+        let key = filter
+            .get("key")
+            .and_then(Value::as_str)
+            .ok_or_else(|| QueryError::new("Every property filter needs a `key`."))?;
+        let operator = filter
+            .get("operator")
+            .and_then(Value::as_str)
+            .unwrap_or("exact");
+        let values: Vec<&Value> = match filter.get("value") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => items.iter().collect(),
+            Some(value) => vec![value],
+        };
+        let property = self.property(kind, key)?;
+        let text = property.text();
+        let json_type = property.json_type();
+        let texts: Vec<String> = values
+            .iter()
+            .filter_map(|value| scalar_text(value))
+            .collect();
+
+        let condition = match operator {
+            "exact" | "in" if texts.is_empty() => format!("{text} IS NULL"),
+            "exact" | "in" => format!("{text} IN ({})", self.list(&texts)),
+            "is_not" | "not_in" if texts.is_empty() => format!("{text} IS NOT NULL"),
+            "is_not" | "not_in" => {
+                format!("({text} IS NULL OR {text} NOT IN ({}))", self.list(&texts))
+            }
+            "icontains" => self.each(&texts, " OR ", |binds, value| {
+                format!("instr(lower({text}), lower({})) > 0", binds.text(value))
+            }),
+            "not_icontains" => self.each(&texts, " AND ", |binds, value| {
+                format!(
+                    "({text} IS NULL OR instr(lower({text}), lower({})) = 0)",
+                    binds.text(value)
+                )
+            }),
+            "regex" => self.each(&texts, " OR ", |binds, value| {
+                format!("{text} REGEXP {}", binds.text(value))
+            }),
+            "not_regex" => self.each(&texts, " AND ", |binds, value| {
+                format!(
+                    "({text} IS NULL OR NOT ({text} REGEXP {}))",
+                    binds.text(value)
+                )
+            }),
+            "starts_with" => self.each(&texts, " OR ", |binds, value| {
+                format!(
+                    "{text} LIKE {} ESCAPE '\\'",
+                    binds.text(&format!("{}%", escape_like(value)))
+                )
+            }),
+            "ends_with" => self.each(&texts, " OR ", |binds, value| {
+                format!(
+                    "{text} LIKE {} ESCAPE '\\'",
+                    binds.text(&format!("%{}", escape_like(value)))
+                )
+            }),
+            "gt" | "gte" | "lt" | "lte" => {
+                let number = texts
+                    .first()
+                    .and_then(|text| text.trim().parse::<f64>().ok())
+                    .ok_or_else(|| {
+                        QueryError::new(format!("The {operator} filter on {key:?} needs a number."))
+                    })?;
+                let sign = match operator {
+                    "gt" => ">",
+                    "gte" => ">=",
+                    "lt" => "<",
+                    _ => "<=",
+                };
+                format!("{} {sign} {}", property.number(), self.binds.real(number))
+            }
+            "is_set" => format!("({json_type} IS NOT NULL AND {json_type} <> 'null')"),
+            "is_not_set" => format!("({json_type} IS NULL OR {json_type} = 'null')"),
+            other => {
+                return Err(QueryError::new(format!(
+                    "The {other:?} operator isn't supported yet."
+                )));
+            }
+        };
+        Ok(condition)
+    }
+
+    fn list(&mut self, texts: &[String]) -> String {
+        texts
+            .iter()
+            .map(|text| self.binds.text(text))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn each(
+        &mut self,
+        texts: &[String],
+        join: &str,
+        mut part: impl FnMut(&mut Binds, &str) -> String,
+    ) -> String {
+        if texts.is_empty() {
+            return "1".to_owned();
+        }
+        let parts: Vec<String> = texts
+            .iter()
+            .map(|text| part(&mut self.binds, text))
+            .collect();
+        format!("({})", parts.join(join))
+    }
+}
+
+/// A filter value as the text it's compared with: `true`, `12`, `Chrome`.
+fn scalar_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Bool(flag) => Some(flag.to_string()),
+        _ => None,
+    }
+}
+
+/// A JSON property read: the column and the bound path.
+pub struct Property {
+    json: &'static str,
+    path: String,
+}
+
+impl Property {
+    pub fn json_type(&self) -> String {
+        format!("json_type({}, {})", self.json, self.path)
+    }
+
+    /// The value as text, booleans as `true`/`false`; NULL when missing or JSON null.
+    pub fn text(&self) -> String {
+        let (json, path) = (self.json, &self.path);
+        format!(
+            "(CASE json_type({json}, {path}) WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' \
+             ELSE CAST(json_extract({json}, {path}) AS TEXT) END)"
+        )
+    }
+
+    /// The value as a number: JSON numbers, and text that holds only a number; NULL otherwise.
+    pub fn number(&self) -> String {
+        let (json, path) = (self.json, &self.path);
+        format!(
+            "(CASE json_type({json}, {path}) \
+             WHEN 'integer' THEN CAST(json_extract({json}, {path}) AS REAL) \
+             WHEN 'real' THEN CAST(json_extract({json}, {path}) AS REAL) \
+             WHEN 'text' THEN (CASE WHEN trim(json_extract({json}, {path})) <> '' \
+               AND trim(json_extract({json}, {path})) NOT GLOB '*[^0-9.eE+-]*' \
+               THEN CAST(trim(json_extract({json}, {path})) AS REAL) END) END)"
+        )
+    }
+
+    /// A breakdown value: text cut to 400 characters, with PostHog's sentinel for missing or empty.
+    pub fn breakdown(&self) -> String {
+        format!(
+            "COALESCE(NULLIF(substr({}, 1, 400), ''), '{NULL_VALUE}')",
+            self.text()
+        )
+    }
+}
+
+/// PostHog's breakdown value for "no value".
+pub const NULL_VALUE: &str = "$$_posthog_breakdown_null_$$";
+/// PostHog's breakdown value for the values past `breakdown_limit`.
+pub const OTHER_VALUE: &str = "$$_posthog_breakdown_other_$$";

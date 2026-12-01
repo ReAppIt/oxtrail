@@ -85,7 +85,7 @@ async fn get_project(
     }
 }
 
-async fn find_project(state: &AppState, id: &str) -> Result<Project, Response> {
+pub(crate) async fn find_project(state: &AppState, id: &str) -> Result<Project, Response> {
     let not_found = || {
         problem(
             StatusCode::NOT_FOUND,

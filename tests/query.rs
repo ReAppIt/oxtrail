@@ -1,0 +1,395 @@
+//! `POST /api/projects/:id/query/` with `TrendsQuery`, on real events, in PostHog's response shapes.
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use http_body_util::BodyExt;
+use oxtrail::http::{AppState, router};
+use oxtrail::intake::writer::{EventWriter, NewEvent};
+use oxtrail::persons;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+/// 2026-01-01T00:00:00Z.
+const T0: i64 = 1_767_225_600_000;
+const DAY: i64 = 86_400_000;
+
+struct Setup {
+    app: Router,
+    cookie: String,
+    project: String,
+}
+
+impl Setup {
+    /// Ann signed in, with one project holding the events below.
+    async fn new() -> Self {
+        let db = oxtrail::db::open("turso::memory:").await.unwrap();
+        let (events, _writer) = EventWriter::start(db.clone(), 10);
+        let app = router(AppState::new(db.clone(), events));
+        let request = Request::post("/api/signup")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "name": "Ann", "email": "ann@example.com", "password": "correct horse battery" })
+                    .to_string(),
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
+        let mut setup = Self {
+            app,
+            cookie: cookie.split(';').next().unwrap().to_owned(),
+            project: String::new(),
+        };
+        let (_, project) = setup
+            .call("/api/projects/", json!({ "name": "Shop" }))
+            .await;
+        setup.project = project["id"].as_str().unwrap().to_owned();
+        let id = uuid::Uuid::parse_str(&setup.project).unwrap();
+
+        // (event, distinct_id, properties, day, minute)
+        let events: &[(&str, &str, Value, i64, i64)] = &[
+            (
+                "$pageview",
+                "user-2",
+                json!({ "$browser": "Safari" }),
+                -4,
+                0,
+            ),
+            (
+                "$pageview",
+                "anon-1",
+                json!({ "$browser": "Chrome", "price": 10 }),
+                0,
+                1,
+            ),
+            (
+                "$identify",
+                "user-1",
+                json!({ "$anon_distinct_id": "anon-1", "$set": { "email": "ann@shop.example" } }),
+                0,
+                2,
+            ),
+            (
+                "$pageview",
+                "user-1",
+                json!({ "$browser": "Chrome", "price": "20" }),
+                0,
+                3,
+            ),
+            ("$pageview", "user-2", json!({ "$browser": "Safari" }), 1, 0),
+            ("signed_up", "user-1", json!({ "plan": "pro" }), 1, 5),
+            (
+                "$pageview",
+                "user-3",
+                json!({ "$browser": "Firefox", "$session_id": "s1" }),
+                3,
+                0,
+            ),
+            (
+                "$pageview",
+                "user-3",
+                json!({ "$browser": "Firefox", "$session_id": "s1" }),
+                3,
+                1,
+            ),
+            ("$pageview", "user-1", json!({}), 3, 2),
+            ("$pageview", "user-1", json!({ "$browser": "Chrome" }), 9, 0),
+        ];
+        let (writer, task) = EventWriter::start(db.clone(), 1_000);
+        let batch = events
+            .iter()
+            .map(|(event, distinct_id, properties, day, minute)| {
+                let mut properties = properties.as_object().unwrap().clone();
+                let person = persons::prepare(event, &mut properties);
+                let at = T0 + day * DAY + minute * 60_000;
+                NewEvent {
+                    uuid: uuid::Uuid::now_v7(),
+                    project_id: id,
+                    event: (*event).to_owned(),
+                    distinct_id: (*distinct_id).to_owned(),
+                    timestamp_ms: at,
+                    received_at_ms: at,
+                    properties: Value::Object(properties).to_string(),
+                    ip: None,
+                    person,
+                }
+            })
+            .collect();
+        writer.try_send_all(batch).unwrap();
+        drop(writer);
+        task.await.unwrap();
+        setup
+    }
+
+    async fn call(&self, path: &str, body: Value) -> (StatusCode, Value) {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header(header::COOKIE, &self.cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = self.app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    /// A trends query over 2026-01-01..07, merged with `extra`; returns the whole response.
+    async fn trends(&self, series: Value, extra: Value) -> Value {
+        let mut query = json!({
+            "kind": "TrendsQuery",
+            "series": series,
+            "dateRange": { "date_from": "2026-01-01", "date_to": "2026-01-07" },
+        });
+        query
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let path = format!("/api/projects/{}/query/", self.project);
+        let (status, body) = self.call(&path, json!({ "query": query })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
+}
+
+fn pageviews(math: &str) -> Value {
+    json!([{ "kind": "EventsNode", "event": "$pageview", "name": "$pageview", "math": math }])
+}
+
+#[tokio::test]
+async fn counts_per_day_in_posthogs_shape() {
+    let setup = Setup::new().await;
+    let body = setup.trends(pageviews("total"), json!({})).await;
+    let row = &body["results"][0];
+    assert_eq!(row["data"], json!([2, 1, 0, 3, 0, 0, 0]));
+    assert_eq!(row["count"], json!(6.0));
+    assert_eq!(row["labels"][0], "1-Jan-2026");
+    assert_eq!(row["days"][6], "2026-01-07");
+    assert_eq!(row["label"], "$pageview");
+    assert_eq!(row["order"], 0);
+    assert_eq!(row["custom_name"], Value::Null);
+    assert_eq!(body["results"].as_array().unwrap().len(), 1);
+    assert_eq!(body["timezone"], "UTC");
+    assert_eq!(body["is_cached"], false);
+    assert_eq!(body["hasMore"], false);
+    assert_eq!(
+        body["resolved_date_range"],
+        json!({ "date_from": "2026-01-01T00:00:00Z", "date_to": "2026-01-07T23:59:59.999999Z", "read_from": null })
+    );
+
+    // Unique users: anon-1 became user-1, so day one has one person.
+    let dau = setup.trends(pageviews("dau"), json!({})).await;
+    assert_eq!(dau["results"][0]["data"], json!([1, 1, 0, 2, 0, 0, 0]));
+
+    // Weekly actives: the 7 days ending each day; user-2's Dec 28 visit counts until Jan 3.
+    let wau = setup.trends(pageviews("weekly_active"), json!({})).await;
+    assert_eq!(wau["results"][0]["data"], json!([2, 2, 2, 3, 3, 3, 3]));
+
+    let sessions = setup.trends(pageviews("unique_session"), json!({})).await;
+    assert_eq!(sessions["results"][0]["data"], json!([0, 0, 0, 1, 0, 0, 0]));
+
+    // A property sum is a float, and text holding a number counts.
+    let revenue = setup
+        .trends(
+            json!([{ "kind": "EventsNode", "event": "$pageview", "math": "sum", "math_property": "price" }]),
+            json!({}),
+        )
+        .await;
+    assert_eq!(
+        revenue["results"][0]["data"],
+        json!([30.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    );
+
+    // Two series: each is labelled by its event, a custom name kept apart.
+    let both = setup
+        .trends(
+            json!([
+                { "kind": "EventsNode", "event": "$pageview" },
+                { "kind": "EventsNode", "event": "signed_up", "custom_name": "Sign-ups" }
+            ]),
+            json!({ "interval": "week" }),
+        )
+        .await;
+    let rows = both["results"].as_array().unwrap();
+    assert_eq!(rows[1]["label"], "signed_up");
+    assert_eq!(rows[1]["custom_name"], "Sign-ups");
+    assert_eq!(rows[1]["order"], 1);
+    // 2026-01-01 is a Thursday: two weeks, starting on Sundays.
+    assert_eq!(rows[0]["days"], json!(["2025-12-28", "2026-01-04"]));
+    assert_eq!(rows[0]["labels"], json!(["1–3 Jan", "4–7 Jan"]));
+    assert_eq!(rows[0]["data"], json!([3, 3]));
+}
+
+#[tokio::test]
+async fn breakdowns_rank_values_and_fold_the_rest_into_other() {
+    let setup = Setup::new().await;
+    let body = setup
+        .trends(
+            pageviews("total"),
+            json!({ "breakdownFilter": { "breakdown": "$browser", "breakdown_type": "event", "breakdown_limit": 2 } }),
+        )
+        .await;
+    let rows = body["results"].as_array().unwrap();
+    let values: Vec<&Value> = rows.iter().map(|row| &row["breakdown_value"]).collect();
+    assert_eq!(
+        values,
+        [
+            &json!("Chrome"),
+            &json!("Firefox"),
+            &json!("$$_posthog_breakdown_other_$$")
+        ]
+    );
+    assert_eq!(rows[0]["label"], "Chrome");
+    // Other holds Safari (Jan 2) and the visit without a browser (Jan 4).
+    assert_eq!(rows[2]["data"], json!([0, 1, 0, 1, 0, 0, 0]));
+    assert_eq!(body["hasMore"], true);
+
+    // The list form, which PostHog's MCP server sends, answers arrays; no value is its own row.
+    let body = setup
+        .trends(
+            pageviews("total"),
+            json!({ "breakdownFilter": { "breakdowns": [{ "property": "$browser", "type": "event" }] } }),
+        )
+        .await;
+    let values: Vec<&Value> = body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| &row["breakdown_value"])
+        .collect();
+    assert_eq!(
+        values,
+        [
+            &json!(["Chrome"]),
+            &json!(["Firefox"]),
+            &json!(["Safari"]),
+            &json!(["$$_posthog_breakdown_null_$$"])
+        ]
+    );
+    assert_eq!(body["hasMore"], false);
+}
+
+#[tokio::test]
+async fn filters_compare_and_totals() {
+    let setup = Setup::new().await;
+    let chrome = setup
+        .trends(
+            pageviews("total"),
+            json!({ "properties": [{ "key": "$browser", "value": ["Chrome"], "operator": "exact", "type": "event" }] }),
+        )
+        .await;
+    assert_eq!(chrome["results"][0]["data"], json!([2, 0, 0, 0, 0, 0, 0]));
+
+    // A person filter follows merges: anon-1's visit belongs to Ann's person.
+    let ann = setup
+        .trends(
+            pageviews("total"),
+            json!({ "properties": [{ "key": "email", "value": "ann@shop.example", "operator": "exact", "type": "person" }] }),
+        )
+        .await;
+    assert_eq!(ann["results"][0]["data"], json!([2, 0, 0, 1, 0, 0, 0]));
+
+    let grouped = setup
+        .trends(
+            pageviews("total"),
+            json!({ "properties": { "type": "OR", "values": [{ "type": "AND", "values": [
+                { "key": "$browser", "operator": "icontains", "value": "fire", "type": "event" },
+                { "key": "$session_id", "operator": "is_set", "type": "event" }
+            ] }] } }),
+        )
+        .await;
+    assert_eq!(grouped["results"][0]["data"], json!([0, 0, 0, 2, 0, 0, 0]));
+
+    let compared = setup
+        .trends(
+            pageviews("total"),
+            json!({ "compareFilter": { "compare": true } }),
+        )
+        .await;
+    let rows = compared["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["compare_label"], "current");
+    assert_eq!(rows[1]["compare_label"], "previous");
+    assert_eq!(rows[1]["days"][0], "2025-12-25");
+    assert_eq!(rows[1]["data"], json!([0, 0, 0, 1, 0, 0, 0]));
+    assert_eq!(
+        compared["resolved_compare_date_range"]["date_to"],
+        "2025-12-31T23:59:59.999999Z"
+    );
+
+    let total = setup
+        .trends(
+            pageviews("dau"),
+            json!({ "trendsFilter": { "display": "BoldNumber" } }),
+        )
+        .await;
+    let row = &total["results"][0];
+    assert_eq!(row["aggregated_value"], 3);
+    assert_eq!(row["data"], json!([]));
+    assert!(row.get("labels").is_none());
+
+    let cumulative = setup
+        .trends(
+            pageviews("total"),
+            json!({ "trendsFilter": { "display": "ActionsLineGraphCumulative" } }),
+        )
+        .await;
+    assert_eq!(
+        cumulative["results"][0]["data"],
+        json!([2, 3, 3, 6, 6, 6, 6])
+    );
+    assert_eq!(cumulative["results"][0]["count"], json!(6.0));
+}
+
+#[tokio::test]
+async fn the_mcp_paths_and_errors() {
+    let setup = Setup::new().await;
+    let query = json!({ "kind": "TrendsQuery", "series": [{ "kind": "EventsNode", "event": "$pageview" }],
+        "dateRange": { "date_from": "2026-01-01", "date_to": "2026-01-07" } });
+    let (status, body) = setup
+        .call(
+            &format!("/api/environments/{}/query/", setup.project),
+            json!({ "query": { "kind": "InsightVizNode", "source": query } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["results"][0]["count"], json!(6.0));
+
+    for (path, query, detail) in [
+        (
+            "query/",
+            json!({ "kind": "HogQLQuery", "query": "select 1" }),
+            "HogQL",
+        ),
+        (
+            "query/",
+            json!({ "kind": "FunnelsQuery", "series": [] }),
+            "FunnelsQuery",
+        ),
+        (
+            "query/",
+            json!({ "kind": "TrendsQuery", "series": [{ "kind": "ActionsNode", "id": 1 }] }),
+            "ActionsNode",
+        ),
+        (
+            "query/",
+            json!({ "kind": "TrendsQuery", "series": [{ "kind": "EventsNode", "math": "sum" }] }),
+            "needs a property",
+        ),
+        ("query/FunnelsQuery/", query.clone(), "mismatch"),
+    ] {
+        let (status, body) = setup
+            .call(
+                &format!("/api/projects/{}/{path}", setup.project),
+                json!({ "query": query }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["type"], "validation_error");
+        assert!(body["detail"].as_str().unwrap().contains(detail), "{body}");
+    }
+}
