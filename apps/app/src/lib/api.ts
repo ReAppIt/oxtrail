@@ -100,6 +100,62 @@ export type TrendsResponse = {
   resolved_date_range: { date_from: string; date_to: string };
 };
 
+/** One funnel step, counted; with a breakdown the steps carry its value. */
+export type FunnelStep = {
+  name: string | null;
+  custom_name: string | null;
+  order: number;
+  count: number;
+  average_conversion_time: number | null;
+  median_conversion_time: number | null;
+  breakdown_value?: string[];
+};
+
+/** One retention cohort: how many of it came back in each later period. */
+export type RetentionRow = {
+  breakdown_value: string | null;
+  date: string;
+  label: string;
+  values: { count: number; label: string }[];
+};
+
+/** A query answer; `results` depends on the query's kind. */
+export type QueryResponse = { results: unknown };
+
+export type UserBasic = { id: string; first_name: string; email: string } | null;
+
+/** A saved insight, as PostHog's `insights` API returns it. */
+export type Insight = {
+  id: number;
+  short_id: string;
+  name: string | null;
+  derived_name: string | null;
+  description: string | null;
+  query: Record<string, unknown>;
+  result: unknown;
+  dashboards: number[];
+  created_by: UserBasic;
+  last_modified_at: string;
+  query_status: { error: boolean; error_message: string } | null;
+};
+
+export type DashboardTile = {
+  id: number;
+  insight: Insight | null;
+  text: { body: string } | null;
+  order: number;
+};
+
+export type Dashboard = {
+  id: number;
+  name: string | null;
+  description: string;
+  pinned: boolean;
+  created_at: string;
+  filters?: { date_from?: string | null; date_to?: string | null };
+  tiles?: DashboardTile[];
+};
+
 function query(params: Record<string, string | undefined>) {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
@@ -146,6 +202,36 @@ export const api = {
   /** Runs one of PostHog's typed queries, such as a `TrendsQuery`. */
   query: <T>(project: string, body: Record<string, unknown>) =>
     request<T>("POST", `/api/projects/${project}/query/`, { query: body }),
+  insights: (project: string) =>
+    request<OffsetPage<Insight>>(
+      "GET",
+      `/api/projects/${project}/insights/${query({ limit: "1000" })}`,
+    ),
+  /** A saved insight by id or short id, with its results computed now. */
+  insight: (project: string, id: string) =>
+    request<Insight>(
+      "GET",
+      `/api/projects/${project}/insights/${id}/${query({ refresh: "blocking" })}`,
+    ),
+  createInsight: (project: string, body: Record<string, unknown>) =>
+    request<Insight>("POST", `/api/projects/${project}/insights/`, body),
+  updateInsight: (project: string, id: number, body: Record<string, unknown>) =>
+    request<Insight>("PATCH", `/api/projects/${project}/insights/${id}/`, body),
+  dashboards: (project: string) =>
+    request<OffsetPage<Dashboard>>(
+      "GET",
+      `/api/projects/${project}/dashboards/${query({ limit: "1000" })}`,
+    ),
+  /** A dashboard with its tiles' results computed now. */
+  dashboard: (project: string, id: string) =>
+    request<Dashboard>(
+      "GET",
+      `/api/projects/${project}/dashboards/${id}/${query({ refresh: "blocking" })}`,
+    ),
+  createDashboard: (project: string, body: Record<string, unknown>) =>
+    request<Dashboard>("POST", `/api/projects/${project}/dashboards/`, body),
+  updateDashboard: (project: string, id: number, body: Record<string, unknown>) =>
+    request<Dashboard>("PATCH", `/api/projects/${project}/dashboards/${id}/`, body),
   /** The page after this one: `next` from a list answer. */
   next: <T>(next: string) => request<Page<T>>("GET", next),
 };

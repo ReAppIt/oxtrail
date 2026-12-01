@@ -4,7 +4,8 @@ import { api } from "@/lib/api";
 
 const TABS = [
   { to: "/project/$projectId/events", label: "Events" },
-  { to: "/project/$projectId/trends", label: "Trends" },
+  { to: "/project/$projectId/insights", label: "Insights" },
+  { to: "/project/$projectId/dashboards", label: "Dashboards" },
   { to: "/project/$projectId/persons", label: "Persons" },
   { to: "/project/$projectId/settings", label: "Settings" },
 ] as const;
@@ -41,7 +42,7 @@ function ProjectLayout() {
           </Link>
         </nav>
       </div>
-      <nav aria-label="Project" className="mt-4 flex gap-4 border-b text-sm">
+      <nav aria-label="Project" className="mt-4 flex gap-4 overflow-x-auto border-b text-sm">
         {TABS.map((tab) => (
           <Link
             key={tab.to}

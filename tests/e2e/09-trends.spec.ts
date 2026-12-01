@@ -20,6 +20,7 @@ test("trends: a series, its measure and a breakdown", async ({ page, baseURL }) 
   await page.getByRole("link", { name: "Events" }).click();
   await waitForEvent(page, "order_placed");
 
+  await page.getByRole("link", { name: "Insights" }).click();
   await page.getByRole("link", { name: "Trends" }).click();
   await page.getByLabel("Event 1").selectOption("order_placed");
   const table = page.getByRole("region", { name: "Trends as a table" });
