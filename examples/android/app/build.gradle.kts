@@ -33,6 +33,8 @@ android {
         unitTests.all { test ->
             // The runner sends events to whatever OXTRAIL_HOST is, so it never counts as up to date.
             test.outputs.upToDateWhen { false }
+            // Robolectric fetches its Android from Maven Central at run time; the mirror is kinder to CI.
+            test.systemProperty("robolectric.dependency.repo.url", "https://maven-central.storage-download.googleapis.com/maven2/")
             test.testLogging { events("failed"); showStandardStreams = true }
         }
     }
