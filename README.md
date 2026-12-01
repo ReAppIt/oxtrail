@@ -131,11 +131,15 @@ VITE_OXTRAIL_HOST=http://localhost:8000 VITE_OXTRAIL_TOKEN=phc_... vp -C example
 OXTRAIL_HOST=http://localhost:8000 OXTRAIL_TOKEN=phc_... swift run --package-path examples/ios shop-runner
 # posthog-android: the app's screen tapped through on the JVM by Robolectric (no emulator)
 cd examples/android && OXTRAIL_HOST=http://localhost:8000 OXTRAIL_TOKEN=phc_... ./gradlew :app:testDebugUnitTest
+# posthog-react-native: the Expo app's screen tapped through in Node by Jest (no emulator)
+OXTRAIL_HOST=http://localhost:8000 OXTRAIL_TOKEN=phc_... vp -C examples/react-native run runner
 ```
 
 The mobile examples keep what the app does in shared code (`ShopFeatures` for
-iOS, `Shop` for Android), so a headless runner drives it today and the app
-itself on a simulator or emulator later, for session replay. The Android
+iOS, `Shop` for Android, `src/shop.ts` for React Native), so a headless runner
+drives it today and the app itself on a simulator or emulator later, for
+session replay. The React Native app starts with `vp -C examples/react-native
+run start`, reading `EXPO_PUBLIC_OXTRAIL_HOST` and `EXPO_PUBLIC_OXTRAIL_TOKEN`. The Android
 example needs JDK 21 and the Android SDK (`ANDROID_HOME`, or `sdk.dir` in
 `examples/android/local.properties`); on an emulator it reaches Oxtrail at
 `http://10.0.2.2:8000`, or wherever `-PoxtrailHost=` says.
