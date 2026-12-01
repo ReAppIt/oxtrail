@@ -43,12 +43,24 @@ test("posthog-android on an emulator: its screenshots play as a recording", asyn
     timeout: 300_000,
   });
 
+  await tab(page, "Events").click();
+  await expect
+    .soft(async () => {
+      await page.reload();
+      await expect(page.getByRole("button", { name: "$identify", exact: true })).toBeVisible({
+        timeout: 1_000,
+      });
+    })
+    .toPass({ timeout: 60_000 });
+
   await tab(page, "Replays").click();
-  const row = page.getByRole("row").filter({ hasText: "android-device@example.com" });
+  const row = page.getByRole("row").filter({ hasText: "com.oxtrail.shop.MainActivity" });
   await expect(async () => {
     await page.reload();
     await expect(row).toBeVisible({ timeout: 1_000 });
   }).toPass({ timeout: 120_000 });
+  // The recording started anonymously; identify made it the person's.
+  await expect.soft(row).toContainText("android-device@example.com");
   await row.getByRole("link").click();
   await expect(page.getByText("posthog-android", { exact: true })).toBeVisible();
   await expect(page.frameLocator(".replay-screen iframe").locator("img").first()).toBeVisible();
