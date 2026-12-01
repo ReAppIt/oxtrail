@@ -12,9 +12,10 @@ read on 2026-12-01. Oxtrail's code: `src/query/` (`dates.rs`, `filters.rs`, `tre
 - Signed in by session or by a personal API key (`Authorization: Bearer phx_…`).
 - Body `{"query": {...}}`; `refresh` and the other `QueryRequest` fields are accepted and ignored: every query is
   computed now, never cached, and answered with 200.
-- `query` is a `TrendsQuery`, or an `InsightVizNode` whose `source` is one (saved insights store that wrapper).
+- `query` is a `TrendsQuery` (§2 to §6), `FunnelsQuery` (§7) or `RetentionQuery` (§8), or an `InsightVizNode` whose
+  `source` is one (saved insights store that wrapper).
 - Errors: 400 `{"type": "validation_error", "code": "invalid_input", "detail": "...", "attr": null}`, the shape the
-  MCP server maps. `HogQLQuery` and every kind other than `TrendsQuery` answer 400 for now.
+  MCP server maps. `HogQLQuery` and every other kind answer 400 for now.
 
 ## 2. Dates (`dateRange`, `interval`)
 
@@ -121,3 +122,61 @@ Other operators answer 400. `filterTestAccounts` is accepted and filters nothing
   `cache_target_age`: +5 min, 1 h, 6 h by minute, hour, day; +1 day by week or month.
 - Not produced: `hogql` text, `query_metadata`, timings, and the `formatted_results` text PostHog adds for its MCP
   server (built in its proprietary `ee/`); the MCP server falls back to the raw results without it.
+
+## 7. `FunnelsQuery`
+
+Taken from PostHog's funnel runner (`…/hogql_queries/funnels/`) and its matching code (`funnel-udf/`, Rust, MIT).
+
+- `series`: 2 to 32 steps, `EventsNode` only (`event` null matches any event; `custom_name` and `properties` per
+  step). `dateRange`, `interval` (only rounds `date_to`) and `properties` as for trends. Groups
+  (`aggregation_group_type_index`) answer 400.
+- `funnelsFilter`: `funnelOrderType` `ordered` (default), `strict` or `unordered`; `funnelWindowInterval` (default 14;
+  0 means 14) of `funnelWindowIntervalUnit` (`second` to `month`, a month being 31 days; default `day`);
+  `exclusions` `[{event, properties, funnelFromStep, funnelToStep}]` (0-based, `from < to`, the whole funnel when
+  unordered); `funnelAggregateByHogQL` null or `person_id` (persons) or `properties.$session_id` (sessions);
+  `breakdownAttributionType` `first_touch` (default) or `last_touch`; `funnelVizType` `steps` (default, `flow` too)
+  or `time_to_convert` with `funnelFromStep`, `funnelToStep`, `binCount`. Other values answer 400.
+- Every step's event must fall in the date range. Ordered: each first-step event opens an attempt; a later step
+  advances the newest attempt that reached the step before, within the window of its first step (inclusive); one
+  event never fills two steps of one attempt. An actor counts at every step up to the furthest any attempt reached;
+  conversion times come from the attempt that first got that far. Strict: any of the actor's events in range that
+  isn't the next step breaks the attempt. Unordered: the most distinct steps seen within one window, any order;
+  step `k` is "completed k+1 steps". An exclusion event between an attempt's `from` and `to` steps, within its
+  window, spoils that attempt; an actor whose furthest attempt is spoiled leaves the funnel.
+- Breakdowns: the single form only (`breakdown`, a property name or a list of them, and `breakdown_type` `event` or
+  `person`); `breakdowns` is ignored, as PostHog does. A value is a list of texts, `""` when missing, attributed
+  from the actor's first (or last) event carrying one. Groups rank by the last step's count, then the one before,
+  and so on; past `breakdown_limit` (25) they add up into `["Other"]`, ranked with the rest.
+- `results`, steps: `[{"name", "custom_name", "order", "people": [], "count", "average_conversion_time",
+  "median_conversion_time"}]`, `name` the event (null for any event, `Completed 2 steps` when unordered),
+  `custom_name` without a fallback. Times in seconds, `null` on the first step; zero-second conversions are left out.
+  With a breakdown: a list of such lists, each step also carrying `breakdown` and `breakdown_value` (the list).
+  Nobody entered: `[]`.
+- `time_to_convert`: `{"average_conversion_time", "bins": [[start_seconds, actors], …], "median_conversion_time"}`
+  over the actors who reached `funnelToStep`: `binCount` bins (1 to 90), else the cube root of the actors (1 to
+  60), of a whole number of seconds each (60 when all are equal), plus one more.
+- Envelope: no `hasMore`, `action_names` or `boxplot_data`; `error` null; `total_median_conversion_time` over
+  everyone who finished.
+
+## 8. `RetentionQuery`
+
+Taken from PostHog's retention runner (`…/hogql_queries/retention/`).
+
+- `retentionFilter`: `targetEntity` and `returningEntity` `{id, type: "events", properties}` (`id` the event, null for
+  any; default `$pageview`; actions answer 400), `retentionType` `retention_recurring` (default),
+  `retention_first_time` or `retention_first_ever_occurrence`, `period` `Hour`, `Day` (default), `Week` or `Month`,
+  `totalIntervals` (default 8, at most 100), `cumulative`. Aggregations, minimum occurrences, 24-hour windows and
+  custom brackets answer 400.
+- Cohorts: from the start of the period holding `date_from` (absent: `totalIntervals` periods before the end) to
+  the end of the period holding `date_to` (exclusive), one per period. Events count in that span.
+- Recurring: an actor is in every cohort whose period has one of its start events. First time: only in the
+  cohort of its first start event ever, if that falls in the span; first-ever occurrence takes the first start
+  event ignoring its filters, kept only if it matches them. Each actor counts at offset 0, and at offset `k` when it
+  has a return event `k` periods later (never in the cohort's own period); cumulative also counts every offset
+  before its last return.
+- Breakdowns: the first one, event or person; a missing value is `""`; values rank by their cohorts' sizes, past
+  `breakdown_limit` adding up into `$$_posthog_breakdown_other_$$`, last.
+- `results`: one row per cohort, empty ones included: `{"breakdown_value": null, "date": "2026-11-28T00:00:00Z",
+  "label": "Day 0", "values": [{"aggregation_value": null, "count": 2.0, "label": "Day 0"}, …]}`, `totalIntervals`
+  values each, counts as floats. With a breakdown, a block of rows per value.
+- Envelope: as funnels without `total_median_conversion_time`; `resolved_date_range` is the cohorts' span.

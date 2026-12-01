@@ -367,8 +367,8 @@ async fn the_mcp_paths_and_errors() {
         ),
         (
             "query/",
-            json!({ "kind": "FunnelsQuery", "series": [] }),
-            "FunnelsQuery",
+            json!({ "kind": "PathsQuery" }),
+            "PathsQuery",
         ),
         (
             "query/",

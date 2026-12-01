@@ -118,7 +118,7 @@ need a session.
 | `GET /api/projects/:id/events/` | Events, newest first; `event`, `distinct_id`, `person_id`, `after` and `before` filters |
 | `GET /api/projects/:id/persons/`, `.../persons/:id/` | Persons, newest first, with `search` |
 | `GET /api/projects/:id/event_definitions/`, `.../property_definitions/` | Event and property names seen |
-| `POST /api/projects/:id/query/` | PostHog's typed queries; `TrendsQuery` for now ([docs/compat/query.md](docs/compat/query.md)) |
+| `POST /api/projects/:id/query/` | PostHog's typed queries: trends, funnels and retention ([docs/compat/query.md](docs/compat/query.md)) |
 
 ## Examples
 

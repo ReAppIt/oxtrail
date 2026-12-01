@@ -1,0 +1,437 @@
+//! `RetentionQuery`: of the actors who did the start event in a period, how many came back in each
+//! later one, as PostHog's retention runner counts them (docs/compat/query.md §8).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use jiff::ZonedDateTime;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use toasty::stmt::Type;
+
+use super::dates::{self, DateRangeInput, Interval, Range, align, bucket_sql, shift};
+use super::filters::{ACTOR, OTHER_VALUE, Sql};
+use super::trends::{BreakdownFilter, earliest};
+use super::{Answer, Failure, QueryError};
+
+const DEFAULT_INTERVALS: usize = 8;
+const MAX_INTERVALS: usize = 100;
+const MAX_COHORTS: usize = 10_000;
+const DEFAULT_BREAKDOWN_LIMIT: usize = 25;
+
+#[derive(Debug, Deserialize)]
+pub struct RetentionQuery {
+    #[serde(rename = "retentionFilter")]
+    pub retention_filter: RetentionFilter,
+    #[serde(rename = "dateRange", default)]
+    pub date_range: Option<DateRangeInput>,
+    #[serde(default)]
+    pub properties: Option<Value>,
+    #[serde(rename = "breakdownFilter", default)]
+    pub breakdown_filter: Option<BreakdownFilter>,
+    #[serde(default)]
+    pub aggregation_group_type_index: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RetentionFilter {
+    #[serde(rename = "targetEntity", default)]
+    target: Option<Value>,
+    #[serde(rename = "returningEntity", default)]
+    returning: Option<Value>,
+    #[serde(rename = "retentionType", default)]
+    kind: Option<String>,
+    #[serde(rename = "totalIntervals", default)]
+    total: Option<usize>,
+    #[serde(default)]
+    period: Option<String>,
+    #[serde(default)]
+    cumulative: Option<bool>,
+    #[serde(rename = "aggregationType", default)]
+    aggregation: Option<String>,
+    #[serde(rename = "minimumOccurrences", default)]
+    minimum_occurrences: Option<i64>,
+    #[serde(rename = "timeWindowMode", default)]
+    time_window_mode: Option<String>,
+    #[serde(rename = "retentionCustomBrackets", default)]
+    custom_brackets: Option<Vec<Value>>,
+}
+
+/// A start or return entity: `id` is the event (null for all events), with its own filters.
+struct Entity {
+    event: Option<String>,
+    properties: Option<Value>,
+}
+
+fn entity(value: Option<&Value>) -> Result<Entity, QueryError> {
+    let Some(value) = value else {
+        return Ok(Entity {
+            event: Some("$pageview".to_owned()),
+            properties: None,
+        });
+    };
+    if value.get("type").and_then(Value::as_str) == Some("actions") {
+        return Err(QueryError::new(
+            "Retention by action isn't supported yet: use events.",
+        ));
+    }
+    let event = match value.get("id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(event)) => Some(event.clone()),
+        Some(other) => Some(other.to_string()),
+    };
+    Ok(Entity {
+        event,
+        properties: value.get("properties").cloned(),
+    })
+}
+
+pub async fn run(
+    db: &toasty::Db,
+    project: uuid::Uuid,
+    query: &RetentionQuery,
+    now: &ZonedDateTime,
+) -> Result<Answer, Failure> {
+    let filter = &query.retention_filter;
+    if query.aggregation_group_type_index.is_some() {
+        return Err(QueryError::new("Retention by group isn't supported yet.").into());
+    }
+    if filter
+        .aggregation
+        .as_deref()
+        .is_some_and(|kind| kind != "count")
+        || filter.minimum_occurrences.is_some_and(|count| count > 1)
+        || filter.time_window_mode.as_deref() == Some("24_hour_windows")
+        || filter
+            .custom_brackets
+            .as_ref()
+            .is_some_and(|brackets| !brackets.is_empty())
+    {
+        return Err(QueryError::new(
+            "Only counting returning actors is supported yet: no aggregation, minimum occurrences, 24-hour windows or custom brackets.",
+        )
+        .into());
+    }
+    let first_time = match filter.kind.as_deref() {
+        None | Some("retention_recurring") => None,
+        Some("retention_first_time") => Some(false),
+        Some("retention_first_ever_occurrence") => Some(true),
+        Some(other) => {
+            return Err(
+                QueryError::new(format!("The {other:?} retention type isn't supported.")).into(),
+            );
+        }
+    };
+    let (interval, period) = match filter.period.as_deref().unwrap_or("Day") {
+        "Hour" => (Interval::Hour, "Hour"),
+        "Day" => (Interval::Day, "Day"),
+        "Week" => (Interval::Week, "Week"),
+        "Month" => (Interval::Month, "Month"),
+        other => {
+            return Err(QueryError::new(format!(
+                "The {other:?} retention period isn't supported."
+            ))
+            .into());
+        }
+    };
+    let total = filter.total.unwrap_or(DEFAULT_INTERVALS);
+    if total == 0 || total > MAX_INTERVALS {
+        return Err(
+            QueryError::new(format!("Retention has 1 to {MAX_INTERVALS} intervals.")).into(),
+        );
+    }
+    let target = entity(filter.target.as_ref())?;
+    let returning = entity(filter.returning.as_ref())?;
+    let breakdown = first_breakdown(query.breakdown_filter.as_ref())?;
+    let limit = query
+        .breakdown_filter
+        .as_ref()
+        .and_then(|filter| filter.breakdown_limit)
+        .unwrap_or(DEFAULT_BREAKDOWN_LIMIT)
+        .max(1);
+
+    // Cohorts: whole periods from `date_from` up to the end of the period holding `date_to`.
+    let input = query.date_range.clone().unwrap_or_default();
+    let earliest = if input.date_from.as_deref() == Some("all") {
+        earliest(db, project, std::slice::from_ref(&target.event)).await?
+    } else {
+        None
+    };
+    let range = Range::new(&input, interval, now, earliest);
+    let end = shift(&align(&range.to, interval), interval, 1);
+    let start = if input.date_from.is_some() {
+        align(&range.from, interval)
+    } else {
+        align(&shift(&end, interval, -(total as i64)), interval)
+    };
+    let mut cohorts = Vec::new();
+    let mut cohort = start.clone();
+    while cohort < end {
+        if cohorts.len() == MAX_COHORTS {
+            return Err(QueryError::new("This range has too many retention cohorts.").into());
+        }
+        let next = shift(&cohort, interval, 1);
+        cohorts.push(cohort);
+        cohort = next;
+    }
+    let index: HashMap<i64, usize> = cohorts
+        .iter()
+        .enumerate()
+        .map(|(at, cohort)| (cohort.timestamp().as_millisecond(), at))
+        .collect();
+    let (from_ms, end_ms) = (
+        start.timestamp().as_millisecond(),
+        end.timestamp().as_millisecond(),
+    );
+
+    // Per (actor, breakdown value): the periods with a start event, and those with a return event.
+    let mut sql = Sql::new(project);
+    let target_sql = matches(&mut sql, &target)?;
+    let returning_sql = matches(&mut sql, &returning)?;
+    let global = match &query.properties {
+        Some(filters) => sql.condition(filters)?,
+        None => None,
+    };
+    let breakdown_sql = match &breakdown {
+        Some((kind, key)) => Some(format!("COALESCE({}, '')", sql.property(kind, key)?.text())),
+        None => None,
+    };
+    let bucket = format!("CAST({} AS INTEGER)", bucket_sql(interval));
+    let value_column = breakdown_sql.clone().unwrap_or_else(|| "''".to_owned());
+    let mut conditions = vec![
+        "e.project_id = ?1".to_owned(),
+        format!("e.timestamp_ms >= {}", sql.binds.int(from_ms)),
+        format!("e.timestamp_ms < {}", sql.binds.int(end_ms)),
+        format!("(({target_sql}) OR ({returning_sql}))"),
+    ];
+    if let Some(global) = &global {
+        conditions.push(format!("({global})"));
+    }
+    let person_join = |sql: &Sql| {
+        if sql.person {
+            " LEFT JOIN people p ON p.id = d.person_id"
+        } else {
+            ""
+        }
+    };
+    let from_clause = |sql: &Sql| {
+        format!(
+            "FROM events e LEFT JOIN person_distinct_ids d ON d.project_id = e.project_id AND d.distinct_id = e.distinct_id{}",
+            person_join(sql)
+        )
+    };
+    let statement = format!(
+        "SELECT DISTINCT {ACTOR}, {bucket}, CAST(CASE WHEN {target_sql} THEN 1 ELSE 0 END AS INTEGER), \
+         CAST(CASE WHEN {returning_sql} THEN 1 ELSE 0 END AS INTEGER), {value_column} {} WHERE {}",
+        from_clause(&sql),
+        conditions.join(" AND "),
+    );
+    let types = [Type::String, Type::I64, Type::I64, Type::I64, Type::String];
+    let rows = sql.binds.query(db, &statement, &types).await?;
+    type Key = (String, String);
+    let mut starts: HashMap<Key, HashSet<usize>> = HashMap::new();
+    let mut returns: HashMap<Key, HashSet<usize>> = HashMap::new();
+    for row in &rows {
+        let Some(&at) = index.get(&row.int(1)) else {
+            continue;
+        };
+        let key = (row.text(0), row.text(4));
+        if row.int(2) != 0 {
+            starts.entry(key.clone()).or_default().insert(at);
+        }
+        if row.int(3) != 0 {
+            returns.entry(key).or_default().insert(at);
+        }
+    }
+
+    if let Some(ignore_properties) = first_time {
+        // First time: each actor's first start event ever decides its one cohort.
+        let mut sql = Sql::new(project);
+        let event = target
+            .event
+            .as_ref()
+            .map(|event| format!("e.event = {}", sql.binds.text(event)));
+        let properties = match &target.properties {
+            Some(filters) => sql.condition(filters)?,
+            None => None,
+        };
+        let global = match &query.properties {
+            Some(filters) => sql.condition(filters)?,
+            None => None,
+        };
+        let value_column = match &breakdown {
+            Some((kind, key)) => format!("COALESCE({}, '')", sql.property(kind, key)?.text()),
+            None => "''".to_owned(),
+        };
+        let mut conditions = vec!["e.project_id = ?1".to_owned()];
+        conditions.extend(event);
+        conditions.extend(global.map(|global| format!("({global})")));
+        let matching = properties.clone().unwrap_or_else(|| "1".to_owned());
+        let (anchor, keep) = if ignore_properties {
+            (
+                "min(e.timestamp_ms)".to_owned(),
+                format!("min(CASE WHEN {matching} THEN e.timestamp_ms END)"),
+            )
+        } else {
+            conditions.extend(properties.map(|properties| format!("({properties})")));
+            (
+                "min(e.timestamp_ms)".to_owned(),
+                "min(e.timestamp_ms)".to_owned(),
+            )
+        };
+        let statement = format!(
+            "SELECT {ACTOR}, {value_column}, CAST({anchor} AS INTEGER), CAST({keep} AS INTEGER) {} WHERE {} GROUP BY 1, 2",
+            from_clause(&sql),
+            conditions.join(" AND "),
+        );
+        let rows = sql
+            .binds
+            .query(
+                db,
+                &statement,
+                &[Type::String, Type::String, Type::I64, Type::I64],
+            )
+            .await?;
+        starts.clear();
+        for row in &rows {
+            let (anchor, kept) = (row.int(2), row.float(3).map(|value| value as i64));
+            if kept != Some(anchor) || anchor < from_ms || anchor >= end_ms {
+                continue;
+            }
+            let Ok(time) = jiff::Timestamp::from_millisecond(anchor) else {
+                continue;
+            };
+            let cohort = align(&time.to_zoned_datetime(jiff::tz::TimeZone::UTC), interval);
+            if let Some(&at) = index.get(&cohort.timestamp().as_millisecond()) {
+                starts.insert((row.text(0), row.text(1)), HashSet::from([at]));
+            }
+        }
+    }
+
+    // counts[value][cohort][offset]
+    let cumulative = filter.cumulative == Some(true);
+    let mut counts: BTreeMap<String, Vec<Vec<f64>>> = BTreeMap::new();
+    for (key, cohorts_started) in &starts {
+        let back = returns.get(key);
+        let cells = counts
+            .entry(key.1.clone())
+            .or_insert_with(|| vec![vec![0.0; total]; cohorts.len()]);
+        for &cohort in cohorts_started {
+            let returned: Vec<usize> = (1..total)
+                .filter(|offset| back.is_some_and(|back| back.contains(&(cohort + offset))))
+                .collect();
+            cells[cohort][0] += 1.0;
+            if cumulative {
+                let furthest = returned.last().copied().unwrap_or(0);
+                for cell in cells[cohort].iter_mut().take(furthest + 1).skip(1) {
+                    *cell += 1.0;
+                }
+            } else {
+                for offset in returned {
+                    cells[cohort][offset] += 1.0;
+                }
+            }
+        }
+    }
+    if breakdown.is_none() && counts.is_empty() {
+        counts.insert(String::new(), vec![vec![0.0; total]; cohorts.len()]);
+    }
+
+    let mut blocks: Vec<(String, Vec<Vec<f64>>)> = counts.into_iter().collect();
+    if breakdown.is_some() {
+        let size = |cells: &Vec<Vec<f64>>| cells.iter().map(|row| row[0]).sum::<f64>();
+        blocks.sort_by(|(a_value, a), (b_value, b)| {
+            size(b).total_cmp(&size(a)).then(a_value.cmp(b_value))
+        });
+        if blocks.len() > limit {
+            let rest = blocks.split_off(limit);
+            let mut other = vec![vec![0.0; total]; cohorts.len()];
+            for (_, cells) in rest {
+                for (row, cells) in other.iter_mut().zip(cells) {
+                    for (cell, value) in row.iter_mut().zip(cells) {
+                        *cell += value;
+                    }
+                }
+            }
+            blocks.push((OTHER_VALUE.to_owned(), other));
+        }
+    }
+    let (cohorts, has_breakdown) = (&cohorts, breakdown.is_some());
+    let results: Vec<Value> = blocks
+        .iter()
+        .flat_map(|(value, cells)| {
+            cells.iter().enumerate().map(move |(at, row)| {
+                json!({
+                    "breakdown_value": if has_breakdown { json!(value) } else { Value::Null },
+                    "date": dates::iso(&cohorts[at]),
+                    "label": format!("{period} {at}"),
+                    "values": row.iter().enumerate().map(|(offset, count)| json!({
+                        "aggregation_value": null,
+                        "count": count,
+                        "label": format!("{period} {offset}"),
+                    })).collect::<Vec<_>>(),
+                })
+            })
+        })
+        .collect();
+    let mut extra = Map::new();
+    extra.insert("error".into(), Value::Null);
+    Ok(Answer {
+        results: Value::Array(results),
+        interval,
+        resolved: (start, end),
+        compare: None,
+        extra,
+    })
+}
+
+/// The SQL condition matching an entity's events.
+fn matches(sql: &mut Sql, entity: &Entity) -> Result<String, QueryError> {
+    let mut parts = Vec::new();
+    if let Some(event) = &entity.event {
+        parts.push(format!("e.event = {}", sql.binds.text(event)));
+    }
+    if let Some(filters) = &entity.properties
+        && let Some(condition) = sql.condition(filters)?
+    {
+        parts.push(format!("({condition})"));
+    }
+    Ok(if parts.is_empty() {
+        "1".to_owned()
+    } else {
+        parts.join(" AND ")
+    })
+}
+
+/// The first breakdown only, from either form, as PostHog's retention reads it.
+fn first_breakdown(
+    filter: Option<&BreakdownFilter>,
+) -> Result<Option<(String, String)>, QueryError> {
+    let Some(filter) = filter else {
+        return Ok(None);
+    };
+    let (kind, property) = match (&filter.breakdowns, &filter.breakdown) {
+        (Some(items), _) if !items.is_empty() => (
+            items[0].kind.clone().unwrap_or_else(|| "event".to_owned()),
+            items[0].property.clone(),
+        ),
+        (_, Some(breakdown)) if !breakdown.is_null() => (
+            filter
+                .breakdown_type
+                .clone()
+                .unwrap_or_else(|| "event".to_owned()),
+            breakdown.clone(),
+        ),
+        _ => return Ok(None),
+    };
+    let Value::String(property) = property else {
+        return Err(QueryError::new(
+            "Breakdowns by cohort aren't supported yet.",
+        ));
+    };
+    if kind != "event" && kind != "person" {
+        return Err(QueryError::new(format!(
+            "Retention breakdowns by {kind} aren't supported yet: use event or person properties."
+        )));
+    }
+    Ok(Some((kind, property)))
+}

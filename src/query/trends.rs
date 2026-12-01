@@ -8,8 +8,8 @@ use serde_json::{Map, Value, json};
 use toasty::stmt::Type;
 
 use super::dates::{self, DateRangeInput, Interval, Range, bucket_sql};
-use super::filters::{NULL_VALUE, OTHER_VALUE, Sql};
-use super::{Failure, QueryError};
+use super::filters::{ACTOR, NULL_VALUE, OTHER_VALUE, Sql};
+use super::{Answer, Failure, QueryError};
 use crate::api::rows::Row;
 
 /// Most buckets one chart may have.
@@ -184,20 +184,12 @@ const TOTAL_DISPLAYS: &[&str] = &[
     "ActionsTable",
 ];
 
-/// The result rows, the current range, the previous one when comparing, and whether "Other" rows exist.
-pub struct Outcome {
-    pub results: Vec<Value>,
-    pub range: Range,
-    pub previous: Option<Range>,
-    pub has_more: bool,
-}
-
 pub async fn run(
     db: &toasty::Db,
     project: uuid::Uuid,
     query: &TrendsQuery,
     now: &ZonedDateTime,
-) -> Result<Outcome, Failure> {
+) -> Result<Answer, Failure> {
     if query.series.is_empty() {
         return Err(QueryError::new("A trends query needs at least one series.").into());
     }
@@ -227,7 +219,9 @@ pub async fn run(
     let breakdowns = parse_breakdowns(query.breakdown_filter.as_ref())?;
     let input = query.date_range.clone().unwrap_or_default();
     let earliest = if input.date_from.as_deref() == Some("all") {
-        earliest(db, project, &series).await?
+        let events: Vec<Option<String>> =
+            series.iter().map(|series| series.event.clone()).collect();
+        earliest(db, project, &events).await?
     } else {
         None
     };
@@ -350,11 +344,17 @@ pub async fn run(
             }
         }
     }
-    Ok(Outcome {
-        results,
-        range,
-        previous,
-        has_more,
+    let mut extra = Map::new();
+    extra.insert("hasMore".into(), json!(has_more));
+    extra.insert("action_names".into(), json!({}));
+    extra.insert("boxplot_data".into(), Value::Null);
+    extra.insert("error".into(), json!(""));
+    Ok(Answer {
+        results: Value::Array(results),
+        interval: range.interval,
+        resolved: (range.from.clone(), range.to.clone()),
+        compare: previous.map(|previous| (previous.from, previous.to)),
+        extra,
     })
 }
 
@@ -501,9 +501,6 @@ fn source(
         columns,
     ))
 }
-
-/// The person behind an event, or its distinct ID for events without one.
-const ACTOR: &str = "COALESCE(hex(d.person_id), 'd:' || e.distinct_id)";
 
 type Key = Option<Vec<String>>;
 
@@ -834,21 +831,21 @@ fn number(value: f64, math: Math) -> Value {
     }
 }
 
-/// The first matching event's time, for `date_from: "all"`.
-async fn earliest(
+/// The first time any of `events` happened (`None` means any event), for `date_from: "all"`.
+pub(super) async fn earliest(
     db: &toasty::Db,
     project: uuid::Uuid,
-    series: &[Series],
+    events: &[Option<String>],
 ) -> Result<Option<ZonedDateTime>, Failure> {
     let mut sql = Sql::new(project);
     let mut statement = format!(
         "SELECT CAST(min(e.timestamp_ms) AS INTEGER) FROM events e WHERE e.project_id = ?1 AND e.timestamp_ms >= {}",
         sql.binds.int(EARLIEST_MS)
     );
-    if series.iter().all(|series| series.event.is_some()) {
-        let names: Vec<String> = series
+    if events.iter().all(Option::is_some) {
+        let names: Vec<String> = events
             .iter()
-            .filter_map(|series| series.event.as_deref())
+            .flatten()
             .map(|event| sql.binds.text(event))
             .collect();
         statement += &format!(" AND e.event IN ({})", names.join(", "));

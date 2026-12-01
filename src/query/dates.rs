@@ -444,14 +444,19 @@ pub fn align(time: &ZonedDateTime, interval: Interval) -> ZonedDateTime {
 }
 
 fn step(time: &ZonedDateTime, interval: Interval) -> ZonedDateTime {
+    shift(time, interval, 1)
+}
+
+/// `count` intervals later (earlier when negative).
+pub fn shift(time: &ZonedDateTime, interval: Interval, count: i64) -> ZonedDateTime {
     add(
         time,
         match interval {
-            Interval::Minute => 1.minutes(),
-            Interval::Hour => 1.hours(),
-            Interval::Day => 1.days(),
-            Interval::Week => 1.weeks(),
-            Interval::Month => 1.months(),
+            Interval::Minute => count.minutes(),
+            Interval::Hour => count.hours(),
+            Interval::Day => count.days(),
+            Interval::Week => count.weeks(),
+            Interval::Month => count.months(),
         },
     )
 }
