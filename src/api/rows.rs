@@ -23,6 +23,7 @@ pub const PERSON_COLUMNS: &[Type] = &[Type::Bytes, Type::String, Type::Bool, Typ
 enum Bind {
     Text(String),
     Int(i64),
+    Real(f64),
     Uuid(uuid::Uuid),
 }
 
@@ -48,6 +49,10 @@ impl Binds {
         self.push(Bind::Int(value))
     }
 
+    pub fn real(&mut self, value: f64) -> String {
+        self.push(Bind::Real(value))
+    }
+
     pub fn uuid(&mut self, value: uuid::Uuid) -> String {
         self.push(Bind::Uuid(value))
     }
@@ -63,6 +68,7 @@ impl Binds {
             query = match bind {
                 Bind::Text(value) => query.bind(value),
                 Bind::Int(value) => query.bind(value),
+                Bind::Real(value) => query.bind(value),
                 // Toasty stores UUIDs as 16-byte blobs; its Turso driver can't bind a Uuid in raw SQL yet.
                 Bind::Uuid(value) => query.bind(value.as_bytes().to_vec()),
             };
@@ -98,6 +104,15 @@ impl Row {
         match self.cell(index) {
             Cell::I64(number) => *number,
             _ => 0,
+        }
+    }
+
+    /// A `REAL` column; NULL reads as `None`.
+    pub fn float(&self, index: usize) -> Option<f64> {
+        match self.cell(index) {
+            Cell::F64(number) => Some(*number),
+            Cell::I64(number) => Some(*number as f64),
+            _ => None,
         }
     }
 

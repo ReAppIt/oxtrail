@@ -21,7 +21,18 @@ import { Route as AppSettingsApiKeysRouteImport } from './routes/_app/settings/a
 import { Route as AppSettingsTeamRouteImport } from './routes/_app/settings/team'
 import { Route as AppProjectProjectIdIndexRouteImport } from './routes/_app/project/$projectId/index'
 import { Route as AppProjectProjectIdEventsRouteImport } from './routes/_app/project/$projectId/events'
+import { Route as AppProjectProjectIdInsightsRouteImport } from './routes/_app/project/$projectId/insights'
 import { Route as AppProjectProjectIdSettingsRouteImport } from './routes/_app/project/$projectId/settings'
+import { Route as AppProjectProjectIdWebRouteImport } from './routes/_app/project/$projectId/web'
+import { Route as AppProjectProjectIdDashboardsIndexRouteImport } from './routes/_app/project/$projectId/dashboards/index'
+import { Route as AppProjectProjectIdDashboardsDashboardIdRouteImport } from './routes/_app/project/$projectId/dashboards/$dashboardId'
+import { Route as AppProjectProjectIdErrorsIndexRouteImport } from './routes/_app/project/$projectId/errors/index'
+import { Route as AppProjectProjectIdErrorsIssueIdRouteImport } from './routes/_app/project/$projectId/errors/$issueId'
+import { Route as AppProjectProjectIdInsightsIndexRouteImport } from './routes/_app/project/$projectId/insights/index'
+import { Route as AppProjectProjectIdInsightsShortIdRouteImport } from './routes/_app/project/$projectId/insights/$shortId'
+import { Route as AppProjectProjectIdInsightsFunnelsRouteImport } from './routes/_app/project/$projectId/insights/funnels'
+import { Route as AppProjectProjectIdInsightsRetentionRouteImport } from './routes/_app/project/$projectId/insights/retention'
+import { Route as AppProjectProjectIdInsightsTrendsRouteImport } from './routes/_app/project/$projectId/insights/trends'
 import { Route as AppProjectProjectIdPersonsIndexRouteImport } from './routes/_app/project/$projectId/persons/index'
 import { Route as AppProjectProjectIdPersonsPersonIdRouteImport } from './routes/_app/project/$projectId/persons/$personId'
 
@@ -86,11 +97,76 @@ const AppProjectProjectIdEventsRoute =
     path: '/events',
     getParentRoute: () => AppProjectProjectIdRoute,
   } as any)
+const AppProjectProjectIdInsightsRoute =
+  AppProjectProjectIdInsightsRouteImport.update({
+    id: '/insights',
+    path: '/insights',
+    getParentRoute: () => AppProjectProjectIdRoute,
+  } as any)
 const AppProjectProjectIdSettingsRoute =
   AppProjectProjectIdSettingsRouteImport.update({
     id: '/settings',
     path: '/settings',
     getParentRoute: () => AppProjectProjectIdRoute,
+  } as any)
+const AppProjectProjectIdWebRoute = AppProjectProjectIdWebRouteImport.update({
+  id: '/web',
+  path: '/web',
+  getParentRoute: () => AppProjectProjectIdRoute,
+} as any)
+const AppProjectProjectIdDashboardsIndexRoute =
+  AppProjectProjectIdDashboardsIndexRouteImport.update({
+    id: '/dashboards/',
+    path: '/dashboards/',
+    getParentRoute: () => AppProjectProjectIdRoute,
+  } as any)
+const AppProjectProjectIdDashboardsDashboardIdRoute =
+  AppProjectProjectIdDashboardsDashboardIdRouteImport.update({
+    id: '/dashboards/$dashboardId',
+    path: '/dashboards/$dashboardId',
+    getParentRoute: () => AppProjectProjectIdRoute,
+  } as any)
+const AppProjectProjectIdErrorsIndexRoute =
+  AppProjectProjectIdErrorsIndexRouteImport.update({
+    id: '/errors/',
+    path: '/errors/',
+    getParentRoute: () => AppProjectProjectIdRoute,
+  } as any)
+const AppProjectProjectIdErrorsIssueIdRoute =
+  AppProjectProjectIdErrorsIssueIdRouteImport.update({
+    id: '/errors/$issueId',
+    path: '/errors/$issueId',
+    getParentRoute: () => AppProjectProjectIdRoute,
+  } as any)
+const AppProjectProjectIdInsightsIndexRoute =
+  AppProjectProjectIdInsightsIndexRouteImport.update({
+    id: '/',
+    path: '/',
+    getParentRoute: () => AppProjectProjectIdInsightsRoute,
+  } as any)
+const AppProjectProjectIdInsightsShortIdRoute =
+  AppProjectProjectIdInsightsShortIdRouteImport.update({
+    id: '/$shortId',
+    path: '/$shortId',
+    getParentRoute: () => AppProjectProjectIdInsightsRoute,
+  } as any)
+const AppProjectProjectIdInsightsFunnelsRoute =
+  AppProjectProjectIdInsightsFunnelsRouteImport.update({
+    id: '/funnels',
+    path: '/funnels',
+    getParentRoute: () => AppProjectProjectIdInsightsRoute,
+  } as any)
+const AppProjectProjectIdInsightsRetentionRoute =
+  AppProjectProjectIdInsightsRetentionRouteImport.update({
+    id: '/retention',
+    path: '/retention',
+    getParentRoute: () => AppProjectProjectIdInsightsRoute,
+  } as any)
+const AppProjectProjectIdInsightsTrendsRoute =
+  AppProjectProjectIdInsightsTrendsRouteImport.update({
+    id: '/trends',
+    path: '/trends',
+    getParentRoute: () => AppProjectProjectIdInsightsRoute,
   } as any)
 const AppProjectProjectIdPersonsIndexRoute =
   AppProjectProjectIdPersonsIndexRouteImport.update({
@@ -116,9 +192,20 @@ export interface FileRoutesByFullPath {
   '/settings/team': typeof AppSettingsTeamRoute
   '/settings/': typeof AppSettingsIndexRoute
   '/project/$projectId/events': typeof AppProjectProjectIdEventsRoute
+  '/project/$projectId/insights': typeof AppProjectProjectIdInsightsRouteWithChildren
   '/project/$projectId/settings': typeof AppProjectProjectIdSettingsRoute
+  '/project/$projectId/web': typeof AppProjectProjectIdWebRoute
   '/project/$projectId/': typeof AppProjectProjectIdIndexRoute
+  '/project/$projectId/dashboards/$dashboardId': typeof AppProjectProjectIdDashboardsDashboardIdRoute
+  '/project/$projectId/errors/$issueId': typeof AppProjectProjectIdErrorsIssueIdRoute
+  '/project/$projectId/insights/$shortId': typeof AppProjectProjectIdInsightsShortIdRoute
+  '/project/$projectId/insights/funnels': typeof AppProjectProjectIdInsightsFunnelsRoute
+  '/project/$projectId/insights/retention': typeof AppProjectProjectIdInsightsRetentionRoute
+  '/project/$projectId/insights/trends': typeof AppProjectProjectIdInsightsTrendsRoute
   '/project/$projectId/persons/$personId': typeof AppProjectProjectIdPersonsPersonIdRoute
+  '/project/$projectId/dashboards/': typeof AppProjectProjectIdDashboardsIndexRoute
+  '/project/$projectId/errors/': typeof AppProjectProjectIdErrorsIndexRoute
+  '/project/$projectId/insights/': typeof AppProjectProjectIdInsightsIndexRoute
   '/project/$projectId/persons/': typeof AppProjectProjectIdPersonsIndexRoute
 }
 export interface FileRoutesByTo {
@@ -131,8 +218,18 @@ export interface FileRoutesByTo {
   '/settings': typeof AppSettingsIndexRoute
   '/project/$projectId/events': typeof AppProjectProjectIdEventsRoute
   '/project/$projectId/settings': typeof AppProjectProjectIdSettingsRoute
+  '/project/$projectId/web': typeof AppProjectProjectIdWebRoute
   '/project/$projectId': typeof AppProjectProjectIdIndexRoute
+  '/project/$projectId/dashboards/$dashboardId': typeof AppProjectProjectIdDashboardsDashboardIdRoute
+  '/project/$projectId/errors/$issueId': typeof AppProjectProjectIdErrorsIssueIdRoute
+  '/project/$projectId/insights/$shortId': typeof AppProjectProjectIdInsightsShortIdRoute
+  '/project/$projectId/insights/funnels': typeof AppProjectProjectIdInsightsFunnelsRoute
+  '/project/$projectId/insights/retention': typeof AppProjectProjectIdInsightsRetentionRoute
+  '/project/$projectId/insights/trends': typeof AppProjectProjectIdInsightsTrendsRoute
   '/project/$projectId/persons/$personId': typeof AppProjectProjectIdPersonsPersonIdRoute
+  '/project/$projectId/dashboards': typeof AppProjectProjectIdDashboardsIndexRoute
+  '/project/$projectId/errors': typeof AppProjectProjectIdErrorsIndexRoute
+  '/project/$projectId/insights': typeof AppProjectProjectIdInsightsIndexRoute
   '/project/$projectId/persons': typeof AppProjectProjectIdPersonsIndexRoute
 }
 export interface FileRoutesById {
@@ -148,9 +245,20 @@ export interface FileRoutesById {
   '/_app/settings/team': typeof AppSettingsTeamRoute
   '/_app/settings/': typeof AppSettingsIndexRoute
   '/_app/project/$projectId/events': typeof AppProjectProjectIdEventsRoute
+  '/_app/project/$projectId/insights': typeof AppProjectProjectIdInsightsRouteWithChildren
   '/_app/project/$projectId/settings': typeof AppProjectProjectIdSettingsRoute
+  '/_app/project/$projectId/web': typeof AppProjectProjectIdWebRoute
   '/_app/project/$projectId/': typeof AppProjectProjectIdIndexRoute
+  '/_app/project/$projectId/dashboards/$dashboardId': typeof AppProjectProjectIdDashboardsDashboardIdRoute
+  '/_app/project/$projectId/errors/$issueId': typeof AppProjectProjectIdErrorsIssueIdRoute
+  '/_app/project/$projectId/insights/$shortId': typeof AppProjectProjectIdInsightsShortIdRoute
+  '/_app/project/$projectId/insights/funnels': typeof AppProjectProjectIdInsightsFunnelsRoute
+  '/_app/project/$projectId/insights/retention': typeof AppProjectProjectIdInsightsRetentionRoute
+  '/_app/project/$projectId/insights/trends': typeof AppProjectProjectIdInsightsTrendsRoute
   '/_app/project/$projectId/persons/$personId': typeof AppProjectProjectIdPersonsPersonIdRoute
+  '/_app/project/$projectId/dashboards/': typeof AppProjectProjectIdDashboardsIndexRoute
+  '/_app/project/$projectId/errors/': typeof AppProjectProjectIdErrorsIndexRoute
+  '/_app/project/$projectId/insights/': typeof AppProjectProjectIdInsightsIndexRoute
   '/_app/project/$projectId/persons/': typeof AppProjectProjectIdPersonsIndexRoute
 }
 export interface FileRouteTypes {
@@ -166,9 +274,20 @@ export interface FileRouteTypes {
     | '/settings/team'
     | '/settings/'
     | '/project/$projectId/events'
+    | '/project/$projectId/insights'
     | '/project/$projectId/settings'
+    | '/project/$projectId/web'
     | '/project/$projectId/'
+    | '/project/$projectId/dashboards/$dashboardId'
+    | '/project/$projectId/errors/$issueId'
+    | '/project/$projectId/insights/$shortId'
+    | '/project/$projectId/insights/funnels'
+    | '/project/$projectId/insights/retention'
+    | '/project/$projectId/insights/trends'
     | '/project/$projectId/persons/$personId'
+    | '/project/$projectId/dashboards/'
+    | '/project/$projectId/errors/'
+    | '/project/$projectId/insights/'
     | '/project/$projectId/persons/'
   fileRoutesByTo: FileRoutesByTo
   to:
@@ -181,8 +300,18 @@ export interface FileRouteTypes {
     | '/settings'
     | '/project/$projectId/events'
     | '/project/$projectId/settings'
+    | '/project/$projectId/web'
     | '/project/$projectId'
+    | '/project/$projectId/dashboards/$dashboardId'
+    | '/project/$projectId/errors/$issueId'
+    | '/project/$projectId/insights/$shortId'
+    | '/project/$projectId/insights/funnels'
+    | '/project/$projectId/insights/retention'
+    | '/project/$projectId/insights/trends'
     | '/project/$projectId/persons/$personId'
+    | '/project/$projectId/dashboards'
+    | '/project/$projectId/errors'
+    | '/project/$projectId/insights'
     | '/project/$projectId/persons'
   id:
     | '__root__'
@@ -197,9 +326,20 @@ export interface FileRouteTypes {
     | '/_app/settings/team'
     | '/_app/settings/'
     | '/_app/project/$projectId/events'
+    | '/_app/project/$projectId/insights'
     | '/_app/project/$projectId/settings'
+    | '/_app/project/$projectId/web'
     | '/_app/project/$projectId/'
+    | '/_app/project/$projectId/dashboards/$dashboardId'
+    | '/_app/project/$projectId/errors/$issueId'
+    | '/_app/project/$projectId/insights/$shortId'
+    | '/_app/project/$projectId/insights/funnels'
+    | '/_app/project/$projectId/insights/retention'
+    | '/_app/project/$projectId/insights/trends'
     | '/_app/project/$projectId/persons/$personId'
+    | '/_app/project/$projectId/dashboards/'
+    | '/_app/project/$projectId/errors/'
+    | '/_app/project/$projectId/insights/'
     | '/_app/project/$projectId/persons/'
   fileRoutesById: FileRoutesById
 }
@@ -295,12 +435,89 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppProjectProjectIdEventsRouteImport
       parentRoute: typeof AppProjectProjectIdRoute
     }
+    '/_app/project/$projectId/insights': {
+      id: '/_app/project/$projectId/insights'
+      path: '/insights'
+      fullPath: '/project/$projectId/insights'
+      preLoaderRoute: typeof AppProjectProjectIdInsightsRouteImport
+      parentRoute: typeof AppProjectProjectIdRoute
+    }
     '/_app/project/$projectId/settings': {
       id: '/_app/project/$projectId/settings'
       path: '/settings'
       fullPath: '/project/$projectId/settings'
       preLoaderRoute: typeof AppProjectProjectIdSettingsRouteImport
       parentRoute: typeof AppProjectProjectIdRoute
+    }
+    '/_app/project/$projectId/web': {
+      id: '/_app/project/$projectId/web'
+      path: '/web'
+      fullPath: '/project/$projectId/web'
+      preLoaderRoute: typeof AppProjectProjectIdWebRouteImport
+      parentRoute: typeof AppProjectProjectIdRoute
+    }
+    '/_app/project/$projectId/dashboards/': {
+      id: '/_app/project/$projectId/dashboards/'
+      path: '/dashboards'
+      fullPath: '/project/$projectId/dashboards/'
+      preLoaderRoute: typeof AppProjectProjectIdDashboardsIndexRouteImport
+      parentRoute: typeof AppProjectProjectIdRoute
+    }
+    '/_app/project/$projectId/dashboards/$dashboardId': {
+      id: '/_app/project/$projectId/dashboards/$dashboardId'
+      path: '/dashboards/$dashboardId'
+      fullPath: '/project/$projectId/dashboards/$dashboardId'
+      preLoaderRoute: typeof AppProjectProjectIdDashboardsDashboardIdRouteImport
+      parentRoute: typeof AppProjectProjectIdRoute
+    }
+    '/_app/project/$projectId/errors/': {
+      id: '/_app/project/$projectId/errors/'
+      path: '/errors'
+      fullPath: '/project/$projectId/errors/'
+      preLoaderRoute: typeof AppProjectProjectIdErrorsIndexRouteImport
+      parentRoute: typeof AppProjectProjectIdRoute
+    }
+    '/_app/project/$projectId/errors/$issueId': {
+      id: '/_app/project/$projectId/errors/$issueId'
+      path: '/errors/$issueId'
+      fullPath: '/project/$projectId/errors/$issueId'
+      preLoaderRoute: typeof AppProjectProjectIdErrorsIssueIdRouteImport
+      parentRoute: typeof AppProjectProjectIdRoute
+    }
+    '/_app/project/$projectId/insights/': {
+      id: '/_app/project/$projectId/insights/'
+      path: '/'
+      fullPath: '/project/$projectId/insights/'
+      preLoaderRoute: typeof AppProjectProjectIdInsightsIndexRouteImport
+      parentRoute: typeof AppProjectProjectIdInsightsRoute
+    }
+    '/_app/project/$projectId/insights/$shortId': {
+      id: '/_app/project/$projectId/insights/$shortId'
+      path: '/$shortId'
+      fullPath: '/project/$projectId/insights/$shortId'
+      preLoaderRoute: typeof AppProjectProjectIdInsightsShortIdRouteImport
+      parentRoute: typeof AppProjectProjectIdInsightsRoute
+    }
+    '/_app/project/$projectId/insights/funnels': {
+      id: '/_app/project/$projectId/insights/funnels'
+      path: '/funnels'
+      fullPath: '/project/$projectId/insights/funnels'
+      preLoaderRoute: typeof AppProjectProjectIdInsightsFunnelsRouteImport
+      parentRoute: typeof AppProjectProjectIdInsightsRoute
+    }
+    '/_app/project/$projectId/insights/retention': {
+      id: '/_app/project/$projectId/insights/retention'
+      path: '/retention'
+      fullPath: '/project/$projectId/insights/retention'
+      preLoaderRoute: typeof AppProjectProjectIdInsightsRetentionRouteImport
+      parentRoute: typeof AppProjectProjectIdInsightsRoute
+    }
+    '/_app/project/$projectId/insights/trends': {
+      id: '/_app/project/$projectId/insights/trends'
+      path: '/trends'
+      fullPath: '/project/$projectId/insights/trends'
+      preLoaderRoute: typeof AppProjectProjectIdInsightsTrendsRouteImport
+      parentRoute: typeof AppProjectProjectIdInsightsRoute
     }
     '/_app/project/$projectId/persons/': {
       id: '/_app/project/$projectId/persons/'
@@ -335,20 +552,62 @@ const AppSettingsRouteWithChildren = AppSettingsRoute._addFileChildren(
   AppSettingsRouteChildren,
 )
 
+interface AppProjectProjectIdInsightsRouteChildren {
+  AppProjectProjectIdInsightsShortIdRoute: typeof AppProjectProjectIdInsightsShortIdRoute
+  AppProjectProjectIdInsightsFunnelsRoute: typeof AppProjectProjectIdInsightsFunnelsRoute
+  AppProjectProjectIdInsightsRetentionRoute: typeof AppProjectProjectIdInsightsRetentionRoute
+  AppProjectProjectIdInsightsTrendsRoute: typeof AppProjectProjectIdInsightsTrendsRoute
+  AppProjectProjectIdInsightsIndexRoute: typeof AppProjectProjectIdInsightsIndexRoute
+}
+
+const AppProjectProjectIdInsightsRouteChildren: AppProjectProjectIdInsightsRouteChildren =
+  {
+    AppProjectProjectIdInsightsShortIdRoute:
+      AppProjectProjectIdInsightsShortIdRoute,
+    AppProjectProjectIdInsightsFunnelsRoute:
+      AppProjectProjectIdInsightsFunnelsRoute,
+    AppProjectProjectIdInsightsRetentionRoute:
+      AppProjectProjectIdInsightsRetentionRoute,
+    AppProjectProjectIdInsightsTrendsRoute:
+      AppProjectProjectIdInsightsTrendsRoute,
+    AppProjectProjectIdInsightsIndexRoute:
+      AppProjectProjectIdInsightsIndexRoute,
+  }
+
+const AppProjectProjectIdInsightsRouteWithChildren =
+  AppProjectProjectIdInsightsRoute._addFileChildren(
+    AppProjectProjectIdInsightsRouteChildren,
+  )
+
 interface AppProjectProjectIdRouteChildren {
   AppProjectProjectIdEventsRoute: typeof AppProjectProjectIdEventsRoute
+  AppProjectProjectIdInsightsRoute: typeof AppProjectProjectIdInsightsRouteWithChildren
   AppProjectProjectIdSettingsRoute: typeof AppProjectProjectIdSettingsRoute
+  AppProjectProjectIdWebRoute: typeof AppProjectProjectIdWebRoute
   AppProjectProjectIdIndexRoute: typeof AppProjectProjectIdIndexRoute
+  AppProjectProjectIdDashboardsDashboardIdRoute: typeof AppProjectProjectIdDashboardsDashboardIdRoute
+  AppProjectProjectIdErrorsIssueIdRoute: typeof AppProjectProjectIdErrorsIssueIdRoute
   AppProjectProjectIdPersonsPersonIdRoute: typeof AppProjectProjectIdPersonsPersonIdRoute
+  AppProjectProjectIdDashboardsIndexRoute: typeof AppProjectProjectIdDashboardsIndexRoute
+  AppProjectProjectIdErrorsIndexRoute: typeof AppProjectProjectIdErrorsIndexRoute
   AppProjectProjectIdPersonsIndexRoute: typeof AppProjectProjectIdPersonsIndexRoute
 }
 
 const AppProjectProjectIdRouteChildren: AppProjectProjectIdRouteChildren = {
   AppProjectProjectIdEventsRoute: AppProjectProjectIdEventsRoute,
+  AppProjectProjectIdInsightsRoute:
+    AppProjectProjectIdInsightsRouteWithChildren,
   AppProjectProjectIdSettingsRoute: AppProjectProjectIdSettingsRoute,
+  AppProjectProjectIdWebRoute: AppProjectProjectIdWebRoute,
   AppProjectProjectIdIndexRoute: AppProjectProjectIdIndexRoute,
+  AppProjectProjectIdDashboardsDashboardIdRoute:
+    AppProjectProjectIdDashboardsDashboardIdRoute,
+  AppProjectProjectIdErrorsIssueIdRoute: AppProjectProjectIdErrorsIssueIdRoute,
   AppProjectProjectIdPersonsPersonIdRoute:
     AppProjectProjectIdPersonsPersonIdRoute,
+  AppProjectProjectIdDashboardsIndexRoute:
+    AppProjectProjectIdDashboardsIndexRoute,
+  AppProjectProjectIdErrorsIndexRoute: AppProjectProjectIdErrorsIndexRoute,
   AppProjectProjectIdPersonsIndexRoute: AppProjectProjectIdPersonsIndexRoute,
 }
 

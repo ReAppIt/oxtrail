@@ -3,6 +3,7 @@ import { defineConfig } from "vite-plus";
 const ignored = [
   "**/node_modules/**",
   "apps/*/dist/**",
+  "examples/*/dist/**",
   "**/.tanstack/**",
   "apps/*/src/routeTree.gen.ts",
   "**/test-results/**",

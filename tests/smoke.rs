@@ -45,6 +45,7 @@ async fn writer_stores_batches_and_ignores_repeated_uuids() {
         properties: "{}".to_owned(),
         ip: None,
         person: PersonStep::Personless,
+        exception: None,
     };
     let repeated = uuid::Uuid::now_v7();
     writer

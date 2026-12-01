@@ -8,6 +8,8 @@ use tokio::task::JoinHandle;
 
 use super::spool::{self, Spool};
 
+use crate::errors::ExceptionStep;
+use crate::errors::store::Linked;
 use crate::models::Event;
 use crate::persons::PersonStep;
 use crate::persons::store::{self, EventRef};
@@ -27,6 +29,9 @@ pub struct NewEvent {
     pub properties: String,
     pub ip: Option<String>,
     pub person: PersonStep,
+    /// For `$exception` events: the fingerprint and its issue's proposal.
+    #[serde(default)]
+    pub exception: Option<ExceptionStep>,
 }
 
 /// Intake can't take the events now (queue full, or the spool unwritable): answer 503 so the SDK retries.
@@ -215,17 +220,55 @@ async fn write(db: &mut toasty::Db, batch: &[Queued]) -> toasty::Result<()> {
                 }
             }
         }
+        let mut properties = std::borrow::Cow::Borrowed(event.properties.as_str());
+        if let Some(step) = &event.exception {
+            let mut savepoint = tx.transaction().await?;
+            let now = crate::clock::now_ms();
+            match crate::errors::store::link(
+                &mut savepoint,
+                event.project_id,
+                step,
+                event.timestamp_ms,
+                now,
+            )
+            .await
+            {
+                Ok(Linked::Suppressed) => {
+                    savepoint.commit().await?;
+                    continue;
+                }
+                Ok(Linked::Issue(issue)) => {
+                    savepoint.commit().await?;
+                    properties = std::borrow::Cow::Owned(with_issue(&event.properties, issue));
+                }
+                Err(error) => {
+                    tracing::error!(%error, uuid = %event.uuid, "linking an exception to its issue failed");
+                    savepoint.rollback().await?;
+                }
+            }
+        }
         Event::upsert_by_uuid(event.uuid)
             .project_id(event.project_id)
             .event(&event.event)
             .distinct_id(&event.distinct_id)
             .timestamp_ms(event.timestamp_ms)
             .received_at_ms(event.received_at_ms)
-            .properties(&event.properties)
+            .properties(properties.as_ref())
             .ip(event.ip.clone())
             .or_ignore()
             .exec(&mut tx)
             .await?;
     }
     tx.commit().await
+}
+
+/// The event's properties with `$exception_issue_id` set, as cymbal writes it back.
+fn with_issue(properties: &str, issue: uuid::Uuid) -> String {
+    let mut object: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(properties).unwrap_or_default();
+    object.insert(
+        "$exception_issue_id".into(),
+        serde_json::Value::String(issue.to_string()),
+    );
+    serde_json::Value::Object(object).to_string()
 }

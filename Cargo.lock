@@ -2117,6 +2117,7 @@ dependencies = [
  "jiff",
  "lz-str",
  "mime_guess",
+ "regex",
  "serde",
  "serde_json",
  "sha2",

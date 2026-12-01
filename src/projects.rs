@@ -4,22 +4,47 @@ use crate::models::Project;
 const TOKEN_ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const TOKEN_LENGTH: usize = 43;
 
-/// Creates a project with a new random API token.
+/// Creates a project with a new random API token and the next Sentry number.
 pub async fn create(db: &mut toasty::Db, name: &str) -> anyhow::Result<Project> {
+    let next = Project::all()
+        .exec(db)
+        .await?
+        .iter()
+        .filter_map(|project| project.sentry_number)
+        .max()
+        .unwrap_or(0)
+        + 1;
     let project = toasty::create!(Project {
         name,
         api_token: new_api_token()?,
         created_at_ms: now_ms(),
+        sentry_number: Some(next),
     })
     .exec(db)
     .await?;
     Ok(project)
 }
 
-/// Every project, oldest first.
+/// Every project, oldest first. Projects made before Sentry numbers get theirs here.
 pub async fn list(db: &mut toasty::Db) -> anyhow::Result<Vec<Project>> {
     let mut projects = Project::all().exec(db).await?;
     projects.sort_by_key(|project| project.created_at_ms);
+    let mut next = projects
+        .iter()
+        .filter_map(|project| project.sentry_number)
+        .max()
+        .unwrap_or(0);
+    for project in projects
+        .iter_mut()
+        .filter(|project| project.sentry_number.is_none())
+    {
+        next += 1;
+        toasty::update!(project {
+            sentry_number: Some(next)
+        })
+        .exec(db)
+        .await?;
+    }
     Ok(projects)
 }
 

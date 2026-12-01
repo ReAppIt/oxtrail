@@ -1,5 +1,6 @@
-// posthog-js from npm, unchanged, sending to Oxtrail. The address and token come from
-// VITE_OXTRAIL_HOST and VITE_OXTRAIL_TOKEN, or from ?host= and ?token= (the portal tests set those).
+// posthog-js and Sentry's React SDK from npm, unchanged, sending to Oxtrail. The address, token and DSN
+// come from VITE_OXTRAIL_HOST, VITE_OXTRAIL_TOKEN and VITE_SENTRY_DSN, or ?host=, ?token= and ?dsn=.
+import * as Sentry from "@sentry/react";
 import posthog from "posthog-js";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
@@ -10,8 +11,13 @@ const params = new URLSearchParams(window.location.search);
 const host = params.get("host") ?? import.meta.env.VITE_OXTRAIL_HOST;
 const token = params.get("token") ?? import.meta.env.VITE_OXTRAIL_TOKEN;
 
+const dsn = params.get("dsn") ?? import.meta.env.VITE_SENTRY_DSN;
+
 if (host && token) {
   posthog.init(token, { api_host: host });
+}
+if (dsn) {
+  Sentry.init({ dsn });
 }
 
 createRoot(document.getElementById("root")!).render(

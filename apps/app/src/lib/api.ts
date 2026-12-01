@@ -48,7 +48,14 @@ export type ApiKey = {
   value?: string;
 };
 
-export type Project = { id: string; name: string; api_token: string; created_at: string };
+export type Project = {
+  id: string;
+  name: string;
+  api_token: string;
+  created_at: string;
+  /** The project's number in Sentry DSNs. */
+  sentry_number: number | null;
+};
 
 export type Page<T> = { results: T[]; next: string | null };
 
@@ -68,6 +75,124 @@ export type Person = {
   properties: Record<string, unknown>;
   is_identified: boolean;
   created_at: string;
+};
+
+/** An event or property name seen in the project. */
+export type Definition = {
+  id: string;
+  name: string;
+  volume_30_day?: number;
+  property_type?: string;
+};
+
+/** PostHog's offset-paged lists, such as `event_definitions`. */
+export type OffsetPage<T> = { count: number; next: string | null; results: T[] };
+
+/** One row of a `TrendsQuery` answer: a series, or one breakdown value of it. */
+export type TrendsRow = {
+  data: number[];
+  labels?: string[];
+  days: string[];
+  count: number;
+  label: string;
+  order: number;
+  custom_name: string | null;
+  breakdown_value?: string | string[];
+  aggregated_value?: number;
+};
+
+export type TrendsResponse = {
+  results: TrendsRow[];
+  hasMore: boolean;
+  resolved_date_range: { date_from: string; date_to: string };
+};
+
+/** One funnel step, counted; with a breakdown the steps carry its value. */
+export type FunnelStep = {
+  name: string | null;
+  custom_name: string | null;
+  order: number;
+  count: number;
+  average_conversion_time: number | null;
+  median_conversion_time: number | null;
+  breakdown_value?: string[];
+};
+
+/** One retention cohort: how many of it came back in each later period. */
+export type RetentionRow = {
+  breakdown_value: string | null;
+  date: string;
+  label: string;
+  values: { count: number; label: string }[];
+};
+
+/** A query answer; `results` depends on the query's kind. */
+export type QueryResponse = { results: unknown };
+
+export type UserBasic = { id: string; first_name: string; email: string } | null;
+
+/** A saved insight, as PostHog's `insights` API returns it. */
+export type Insight = {
+  id: number;
+  short_id: string;
+  name: string | null;
+  derived_name: string | null;
+  description: string | null;
+  query: Record<string, unknown>;
+  result: unknown;
+  dashboards: number[];
+  created_by: UserBasic;
+  last_modified_at: string;
+  query_status: { error: boolean; error_message: string } | null;
+};
+
+export type DashboardTile = {
+  id: number;
+  insight: Insight | null;
+  text: { body: string } | null;
+  order: number;
+};
+
+export type Dashboard = {
+  id: number;
+  name: string | null;
+  description: string;
+  pinned: boolean;
+  created_at: string;
+  filters?: { date_from?: string | null; date_to?: string | null };
+  tiles?: DashboardTile[];
+};
+
+export type IssueStatus = "active" | "resolved" | "suppressed";
+
+export type ErrorIssue = {
+  id: string;
+  name: string | null;
+  description: string | null;
+  status: IssueStatus;
+  severity: string | null;
+  first_seen: string | null;
+};
+
+export type ErrorIssueRow = ErrorIssue & {
+  last_seen: string;
+  library: string | null;
+  function: string | null;
+  source: string | null;
+  aggregations: { occurrences: number; users: number; sessions: number };
+};
+
+export type ErrorIssueDetail = ErrorIssue & {
+  last_seen: string | null;
+  impact: { occurrences: number; users: number; sessions: number };
+  trend: { direction: string; current_occurrences: number; previous_occurrences: number };
+};
+
+export type IssueEvent = {
+  uuid: string;
+  timestamp: string;
+  distinct_id: string;
+  properties: Record<string, unknown>;
 };
 
 function query(params: Record<string, string | undefined>) {
@@ -103,6 +228,68 @@ export const api = {
     request<Page<Person>>("GET", `/api/projects/${project}/persons/${query(filters)}`),
   person: (project: string, id: string) =>
     request<Person>("GET", `/api/projects/${project}/persons/${id}/`),
+  eventDefinitions: (project: string) =>
+    request<OffsetPage<Definition>>(
+      "GET",
+      `/api/projects/${project}/event_definitions/${query({ limit: "500" })}`,
+    ),
+  propertyDefinitions: (project: string, type: "event" | "person") =>
+    request<OffsetPage<Definition>>(
+      "GET",
+      `/api/projects/${project}/property_definitions/${query({ type, limit: "500" })}`,
+    ),
+  /** Runs one of PostHog's typed queries, such as a `TrendsQuery`. */
+  query: <T>(project: string, body: Record<string, unknown>) =>
+    request<T>("POST", `/api/projects/${project}/query/`, { query: body }),
+  insights: (project: string) =>
+    request<OffsetPage<Insight>>(
+      "GET",
+      `/api/projects/${project}/insights/${query({ limit: "1000" })}`,
+    ),
+  /** A saved insight by id or short id, with its results computed now. */
+  insight: (project: string, id: string) =>
+    request<Insight>(
+      "GET",
+      `/api/projects/${project}/insights/${id}/${query({ refresh: "blocking" })}`,
+    ),
+  createInsight: (project: string, body: Record<string, unknown>) =>
+    request<Insight>("POST", `/api/projects/${project}/insights/`, body),
+  updateInsight: (project: string, id: number, body: Record<string, unknown>) =>
+    request<Insight>("PATCH", `/api/projects/${project}/insights/${id}/`, body),
+  dashboards: (project: string) =>
+    request<OffsetPage<Dashboard>>(
+      "GET",
+      `/api/projects/${project}/dashboards/${query({ limit: "1000" })}`,
+    ),
+  /** A dashboard with its tiles' results computed now. */
+  dashboard: (project: string, id: string) =>
+    request<Dashboard>(
+      "GET",
+      `/api/projects/${project}/dashboards/${id}/${query({ refresh: "blocking" })}`,
+    ),
+  createDashboard: (project: string, body: Record<string, unknown>) =>
+    request<Dashboard>("POST", `/api/projects/${project}/dashboards/`, body),
+  updateDashboard: (project: string, id: number, body: Record<string, unknown>) =>
+    request<Dashboard>("PATCH", `/api/projects/${project}/dashboards/${id}/`, body),
+  issues: (project: string, body: Record<string, unknown>) =>
+    request<{ results: ErrorIssueRow[]; hasMore: boolean }>(
+      "POST",
+      `/api/projects/${project}/error_tracking/query/issues/`,
+      body,
+    ),
+  issue: (project: string, issueId: string, dateFrom: string) =>
+    request<ErrorIssueDetail>("POST", `/api/projects/${project}/error_tracking/query/issue/`, {
+      issueId,
+      dateRange: { date_from: dateFrom },
+    }),
+  issueEvents: (project: string, issueId: string, dateFrom: string) =>
+    request<{ results: IssueEvent[] }>(
+      "POST",
+      `/api/projects/${project}/error_tracking/query/issue_events/`,
+      { issueId, dateRange: { date_from: dateFrom }, limit: 1 },
+    ),
+  updateIssue: (project: string, id: string, body: Record<string, unknown>) =>
+    request<ErrorIssue>("PATCH", `/api/projects/${project}/error_tracking/issues/${id}/`, body),
   /** The page after this one: `next` from a list answer. */
   next: <T>(next: string) => request<Page<T>>("GET", next),
 };

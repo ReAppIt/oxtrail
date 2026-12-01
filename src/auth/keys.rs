@@ -22,6 +22,8 @@ const TOUCH_MS: i64 = 5 * 60 * 1_000;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/personal_api_keys/", get(list).post(create))
+        .route("/api/personal_api_keys/@current", get(current))
+        .route("/api/personal_api_keys/@current/", get(current))
         .route("/api/personal_api_keys/{id}/", delete(remove))
 }
 
@@ -115,7 +117,11 @@ async fn remove(
 }
 
 /// The user a `Bearer phx_…` header names; `None` without one or for an unknown key.
-pub(super) async fn user(db: &mut toasty::Db, headers: &HeaderMap) -> toasty::Result<Option<User>> {
+/// The personal API key in `Authorization: Bearer phx_…`, touched when last used long enough ago.
+async fn bearer_key(
+    db: &mut toasty::Db,
+    headers: &HeaderMap,
+) -> toasty::Result<Option<PersonalApiKey>> {
     let Some(value) = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -140,5 +146,36 @@ pub(super) async fn user(db: &mut toasty::Db, headers: &HeaderMap) -> toasty::Re
         .exec(db)
         .await?;
     }
-    User::filter_by_id(key.user_id).first().exec(db).await
+    Ok(Some(key))
+}
+
+pub(super) async fn user(db: &mut toasty::Db, headers: &HeaderMap) -> toasty::Result<Option<User>> {
+    match bearer_key(db, headers).await? {
+        Some(key) => User::filter_by_id(key.user_id).first().exec(db).await,
+        None => Ok(None),
+    }
+}
+
+/// `GET /api/personal_api_keys/@current`: the key this request signed in with, as PostHog's MCP server reads it.
+/// Keys aren't scoped yet, so each can do everything its user can.
+async fn current(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let mut db = state.db.clone();
+    match bearer_key(&mut db, &headers).await {
+        Ok(Some(key)) => {
+            let mut json = key_json(&key);
+            if let Some(object) = json.as_object_mut() {
+                object.insert("scopes".into(), json!(["*"]));
+                object.insert("scoped_teams".into(), Value::Null);
+                object.insert("scoped_organizations".into(), Value::Null);
+                object.insert("user_distinct_id".into(), json!(key.user_id.to_string()));
+            }
+            Json(json).into_response()
+        }
+        Ok(None) => problem(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "This request isn't signed with a personal API key.",
+        ),
+        Err(error) => unavailable(error),
+    }
 }

@@ -1,0 +1,268 @@
+import { MAX_LINES, TrendsChart } from "@/components/trends-chart";
+import type { FunnelStep, RetentionRow, TrendsRow } from "@/lib/api";
+import { breakdownName, formatDuration, rowName, seriesNames, sourceOf } from "@/lib/insights";
+
+const numberFormat = new Intl.NumberFormat();
+const percent = new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 1 });
+
+/** A query's results, drawn for its kind: trends, funnel or retention. */
+export function InsightResult({
+  query,
+  result,
+  label,
+}: {
+  query: Record<string, unknown>;
+  result: unknown;
+  label: string;
+}) {
+  const source = sourceOf(query);
+  if (result === null || result === undefined) {
+    return <p className="text-sm text-muted-foreground">No results.</p>;
+  }
+  switch (source.kind) {
+    case "FunnelsQuery":
+      return <FunnelResult steps={result as FunnelStep[] | FunnelStep[][]} label={label} />;
+    case "RetentionQuery":
+      return <RetentionResult rows={result as RetentionRow[]} label={label} />;
+    case "TrendsQuery":
+      return (
+        <TrendsResult rows={result as TrendsRow[]} names={seriesNames(source)} label={label} />
+      );
+    default:
+      return (
+        <p className="text-sm text-muted-foreground">This kind of insight can't be shown yet.</p>
+      );
+  }
+}
+
+export function TrendsResult({
+  rows,
+  names,
+  label,
+}: {
+  rows: TrendsRow[];
+  names: string[];
+  label: string;
+}) {
+  if (rows.length === 0) {
+    return <p className="text-sm text-muted-foreground">No matching events in this range.</p>;
+  }
+  const rowNames = rows.map((row) => rowName(row, names));
+  const buckets = rows[0]?.labels ?? [];
+  return (
+    <div className="grid gap-3">
+      {buckets.length > 0 ? (
+        <TrendsChart rows={rows} names={rowNames} />
+      ) : (
+        <p className="text-3xl font-semibold tabular-nums">
+          {numberFormat.format(rows[0]?.aggregated_value ?? rows[0]?.count ?? 0)}
+        </p>
+      )}
+      {rows.length > MAX_LINES ? (
+        <p className="text-sm text-muted-foreground">
+          The chart shows the first {MAX_LINES} of {rows.length} rows; the table has them all.
+        </p>
+      ) : null}
+      <div
+        className="overflow-x-auto"
+        tabIndex={0}
+        role="region"
+        aria-label={`${label} as a table`}
+      >
+        <table className="w-full text-sm">
+          <thead>
+            <tr className="border-b text-left">
+              <th scope="col" className="py-2 pr-4 font-medium">
+                Series
+              </th>
+              <th scope="col" className="py-2 pr-4 text-right font-medium">
+                Total
+              </th>
+              {buckets.map((bucket) => (
+                <th
+                  key={bucket}
+                  scope="col"
+                  className="py-2 pr-4 text-right font-normal whitespace-nowrap text-muted-foreground"
+                >
+                  {bucket}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row, index) => (
+              <tr key={index} className="border-b last:border-0">
+                <th scope="row" className="py-2 pr-4 text-left font-normal">
+                  {rowNames[index]}
+                </th>
+                <td className="py-2 pr-4 text-right tabular-nums">
+                  {numberFormat.format(row.aggregated_value ?? row.count)}
+                </td>
+                {row.data.map((value, at) => (
+                  <td key={at} className="py-2 pr-4 text-right tabular-nums">
+                    {numberFormat.format(value)}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+/** Funnel steps as bars of the share that reached each step, with counts and times. */
+export function FunnelResult({
+  steps,
+  label,
+}: {
+  steps: FunnelStep[] | FunnelStep[][];
+  label: string;
+}) {
+  if (steps.length === 0) {
+    return (
+      <p className="text-sm text-muted-foreground">Nobody entered this funnel in this range.</p>
+    );
+  }
+  const groups: FunnelStep[][] = Array.isArray(steps[0])
+    ? (steps as FunnelStep[][])
+    : [steps as FunnelStep[]];
+  return (
+    <div className="grid gap-6">
+      {groups.map((group, index) => (
+        <FunnelGroup key={index} steps={group} label={label} />
+      ))}
+    </div>
+  );
+}
+
+function FunnelGroup({ steps, label }: { steps: FunnelStep[]; label: string }) {
+  const entered = steps[0]?.count ?? 0;
+  const breakdown = steps[0]?.breakdown_value;
+  const title = breakdown === undefined ? label : `${label}: ${breakdownName(breakdown)}`;
+  return (
+    <div className="overflow-x-auto" tabIndex={0} role="region" aria-label={title}>
+      {breakdown === undefined ? null : (
+        <p className="mb-2 text-sm font-medium">{breakdownName(breakdown)}</p>
+      )}
+      <table className="w-full text-sm">
+        <thead>
+          <tr className="border-b text-left">
+            <th scope="col" className="py-2 pr-4 font-medium">
+              Step
+            </th>
+            <th scope="col" className="w-1/3 py-2 pr-4 font-medium">
+              <span className="sr-only">Share</span>
+            </th>
+            <th scope="col" className="py-2 pr-4 text-right font-medium">
+              Reached
+            </th>
+            <th scope="col" className="py-2 pr-4 text-right font-medium">
+              Conversion
+            </th>
+            <th scope="col" className="py-2 pr-4 text-right font-medium">
+              Median time
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          {steps.map((step) => {
+            const share = entered > 0 ? step.count / entered : 0;
+            return (
+              <tr key={step.order} className="border-b last:border-0">
+                <th scope="row" className="py-2 pr-4 text-left font-normal">
+                  {step.order + 1}. {step.custom_name ?? step.name ?? "Any event"}
+                </th>
+                <td className="py-2 pr-4">
+                  <div className="h-3 w-full bg-muted" aria-hidden="true">
+                    <div
+                      className="h-3 rounded-r-[4px] bg-[#257de0] dark:bg-[#338ced]"
+                      style={{ width: `${share * 100}%` }}
+                    />
+                  </div>
+                </td>
+                <td className="py-2 pr-4 text-right tabular-nums">
+                  {numberFormat.format(step.count)}
+                </td>
+                <td className="py-2 pr-4 text-right tabular-nums">{percent.format(share)}</td>
+                <td className="py-2 pr-4 text-right tabular-nums">
+                  {step.order === 0 ? "—" : formatDuration(step.median_conversion_time)}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+/** A sequential blue step for a share of the cohort, light to dark (dataviz reference ramp). */
+const RAMP = ["#cce3fd", "#9dc8f7", "#6aabf1", "#338ced", "#2370cd", "#1757ac", "#0e3d7e"];
+
+function shade(share: number) {
+  const index = Math.min(RAMP.length - 1, Math.floor(share * RAMP.length));
+  return { background: RAMP[index], color: index >= 4 ? "#ffffff" : "#191919" };
+}
+
+/** Retention cohorts as a grid: the share of each cohort that came back in each later period. */
+export function RetentionResult({ rows, label }: { rows: RetentionRow[]; label: string }) {
+  if (rows.length === 0) {
+    return <p className="text-sm text-muted-foreground">No cohorts in this range.</p>;
+  }
+  const periods = rows[0]?.values.map((value) => value.label) ?? [];
+  const dates = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeZone: "UTC" });
+  return (
+    <div className="overflow-x-auto" tabIndex={0} role="region" aria-label={`${label} as a table`}>
+      <table className="w-full text-sm">
+        <thead>
+          <tr className="border-b text-left">
+            <th scope="col" className="py-2 pr-4 font-medium">
+              Cohort
+            </th>
+            <th scope="col" className="py-2 pr-4 text-right font-medium">
+              Size
+            </th>
+            {periods.map((period) => (
+              <th
+                key={period}
+                scope="col"
+                className="py-2 pr-2 text-right font-normal whitespace-nowrap text-muted-foreground"
+              >
+                {period}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row, index) => {
+            const size = row.values[0]?.count ?? 0;
+            return (
+              <tr key={index} className="border-b last:border-0">
+                <th scope="row" className="py-2 pr-4 text-left font-normal whitespace-nowrap">
+                  {row.breakdown_value === null ? "" : `${breakdownName(row.breakdown_value)} · `}
+                  {dates.format(new Date(row.date))}
+                </th>
+                <td className="py-2 pr-4 text-right tabular-nums">{numberFormat.format(size)}</td>
+                {row.values.map((value, at) => {
+                  const share = size > 0 ? value.count / size : 0;
+                  return (
+                    <td
+                      key={at}
+                      className="px-2 py-2 text-right tabular-nums"
+                      style={size > 0 ? shade(share) : undefined}
+                      title={`${numberFormat.format(value.count)} of ${numberFormat.format(size)}`}
+                    >
+                      {size > 0 ? percent.format(share) : "—"}
+                    </td>
+                  );
+                })}
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}

@@ -1,0 +1,213 @@
+# Queries: `POST /api/projects/:id/query/`
+
+Taken from PostHog's query endpoint (`posthog/api/query.py`), its trends runner
+(`products/product_analytics/backend/hogql_queries/trends/`), its date helpers (`posthog/utils.py`,
+`posthog/hogql_queries/utils/query_date_range.py`, `timestamp_utils.py`) and its MCP server (`services/mcp`), all MIT,
+read on 2026-12-01. Oxtrail's code: `src/query/` (`dates.rs`, `filters.rs`, `trends.rs`).
+
+## 1. The endpoint
+
+- `POST /api/projects/{id}/query/`, and `/api/environments/{id}/query/`, which PostHog's MCP server still calls.
+  `…/query/{kind}/` also works; the kind in the path must equal `query.kind`, or 400 `Query kind mismatch`.
+- Signed in by session or by a personal API key (`Authorization: Bearer phx_…`).
+- Body `{"query": {...}}`; `refresh` and the other `QueryRequest` fields are accepted and ignored: every query is
+  computed now, never cached, and answered with 200.
+- `query` is a `TrendsQuery` (§2 to §6), `FunnelsQuery` (§7), `RetentionQuery` (§8), `WebOverviewQuery` or
+  `WebStatsTableQuery` (§9), or an `InsightVizNode` whose `source` is one (saved insights store that wrapper).
+- Errors: 400 `{"type": "validation_error", "code": "invalid_input", "detail": "...", "attr": null}`, the shape the
+  MCP server maps. `HogQLQuery` and every other kind answer 400 for now.
+
+## 2. Dates (`dateRange`, `interval`)
+
+Everything is UTC: projects have no timezone setting yet. Weeks start on Sunday.
+
+- `interval`: `minute`, `hour`, `day` (default), `week`, `month`. `second`, `quarter` and `year` answer 400.
+- A date is ISO 8601 (no offset means UTC; `2026-1-5` works too) or relative: the first match of
+  `-?(number)?(h|d|w|m|q|y|s|M|H|D|W|Q|Y)(Start|End)?` anywhere in the text, subtracted from now: `h` hours, `d` days,
+  `w` weeks, `m` months, `M` minutes, `s` seconds, `q` quarters, `y` years; upper-case kinds subtract nothing.
+  `dStart`/`dEnd` snap to the day, `hStart`/`hEnd` to the hour, `mStart` to the 1st, `mEnd` to the 31st (clamped),
+  `yStart` to 1 January, `wStart`/`wEnd` to the week, `qStart`/`qEnd` to the quarter. Text that matches nothing is now.
+- `date_from`: absent is 7 days before today 00:00; `all` is the first matching event (not before 1980; a week ago
+  without events). Unless `interval` is `minute` or `explicitDate` is set, it's truncated to the hour (a relative
+  date in hours) or to the day.
+- `date_to`: absent is now. Unless `explicitDate`: with `day`, `week` or `month` it becomes 23:59:59.999999 of its
+  day; with `hour` or `minute`, a relative or absent `date_to` runs to the end of its hour or minute.
+- Buckets run from the bucket holding `date_from` to the one holding `date_to`, inclusive, so `-7d` by day is
+  8 buckets. Events count from the first bucket's start (from the start of `date_from`'s day for weeks and months),
+  or from `date_from` itself with `explicitDate`, with a relative `date_from` by hour or minute, or `-24h`-style by day.
+- At most 50,000 buckets, or 400.
+
+## 3. Series
+
+- `EventsNode` only (a series without `kind` is one): `event` (absent or null means all events, labelled
+  `All events`), `custom_name`, `name`, `properties`, `math`, `math_property`, `math_property_type`.
+  `ActionsNode` and the rest answer 400.
+- `math`, per bucket:
+  - `total` (default): events.
+  - `dau`: distinct persons (an event without a person counts its distinct ID).
+  - `weekly_active`/`monthly_active`: distinct persons with an event in the 7 or 30 days ending with the bucket's
+    start (by day; by hour or minute for those intervals). Weekly by week or month, and monthly by month, are `dau`.
+  - `unique_session`: distinct `$session_id`.
+  - `sum`, `avg`, `min`, `max`, `median`, `p75`, `p90`, `p95`, `p99` of `math_property` (an event property, or a
+    person property with `math_property_type: "person_properties"`): JSON numbers and text holding only a number;
+    empty buckets are 0. Without `math_property`: 400 `The sum math type needs a property.` Percentiles interpolate
+    linearly between the closest ranks.
+- Query `properties` and the series' own are both applied.
+
+## 4. Property filters
+
+A list (all must match), or `{"type": "AND"|"OR", "values": [...]}` nested once or more. Each filter is
+`{"key", "value", "operator", "type"}` with `type` `event` or `person` (the person's current properties; other types
+answer 400). A missing or JSON-null property is "not set". Values compare as text; booleans as `true`/`false`.
+
+| Operator | Matches |
+|---|---|
+| `exact`, `in` | the value is one of `value` (a scalar or a list) |
+| `is_not`, `not_in` | not one of them, or not set |
+| `icontains` / `not_icontains` | contains any of them, ignoring case / contains none, or not set |
+| `regex` / `not_regex` | matches any / matches none, or not set |
+| `starts_with`, `ends_with` | starts / ends with any of them |
+| `gt`, `gte`, `lt`, `lte` | is a number compared with `value` |
+| `is_set` / `is_not_set` | has a non-null value / hasn't |
+
+Other operators answer 400. `filterTestAccounts` is accepted and filters nothing: there are no test-account filters yet.
+
+## 5. Breakdowns
+
+- `breakdownFilter.breakdowns: [{property, type}]` (up to 3; what the MCP server sends; `breakdown_value` is an array)
+  or `breakdown` + `breakdown_type` (`breakdown_value` is a string). `type` is `event` or `person`.
+- A value is the property as text, cut to 400 characters; missing or empty is `$$_posthog_breakdown_null_$$`.
+- A value gets a row only if it had events. Rows run by total, highest first, then by value; any null value after them.
+  The first `breakdown_limit` (default 25) keep their own row; the rest add up (min, max or average for those maths)
+  into one `$$_posthog_breakdown_other_$$` row, last. `hasMore` is true when that row exists, even when
+  `breakdown_hide_other_aggregation` drops it.
+- `label` is the value (parts joined with `::`) for one series, `<event> - <value>` for several.
+
+## 6. Displays and comparison
+
+- `trendsFilter.display`: `BoldNumber`, `ActionsPie`, `ActionsDonut`, `ActionsProportionBar`, `ActionsBarValue`,
+  `WorldMap`, `CalendarHeatmap` and `ActionsTable` answer one total per row (`aggregated_value`, by day): weekly and
+  monthly actives there are the 7 or 30 days ending at `date_to`. `ActionsLineGraphCumulative` sums as it goes.
+  `smoothingIntervals: n` averages each bucket with the n-1 before it, rounded down. Other displays are time series.
+- `compareFilter.compare: true` adds a previous-period row after all current ones. The previous period has the
+  same length and ends at `date_from` (times aligned to the current period); for `-7d`, `-14d`… by day without a
+  relative `date_to`, PostHog starts it a day later, so the two share a day. `compare_to: "-1w"` (any relative
+  date, from `date_from`) sets its start instead.
+
+## 7. The response
+
+```json
+{"results": [{"data": [2, 1, 0], "labels": ["1-Jan-2026", "2-Jan-2026", "3-Jan-2026"],
+  "days": ["2026-01-01", "2026-01-02", "2026-01-03"], "count": 3.0, "label": "$pageview",
+  "order": 0, "custom_name": null}],
+ "is_cached": false, "last_refresh": "…Z", "next_allowed_client_refresh": "…Z", "cache_target_age": "…Z",
+ "cache_key": "cache_<project>_<sha256 of the query>", "timezone": "UTC", "hasMore": false, "hogql": null,
+ "error": "", "timings": [], "modifiers": {},
+ "resolved_date_range": {"date_from": "2026-01-01T00:00:00Z", "date_to": "2026-01-03T23:59:59.999999Z", "read_from": null},
+ "resolved_compare_date_range": null, "action_names": {}, "query_metadata": null, "query_status": null,
+ "calculation_trigger": null, "query_scan": null, "boxplot_data": null, "warnings": null,
+ "used_data_warehouse_sources": null, "warehouse_suggestions": null}
+```
+
+- Rows: series in query order (`order` is the series' index); with comparison every current row comes first, each
+  with `"compare": true, "compare_label": "current"|"previous"`. Without a breakdown, every series has exactly one
+  row, zeros included.
+- `data`: integers for counts, floats for property maths. `count`: their sum as a float, or the last value when
+  cumulative. `custom_name`: `custom_name`, else `name` when it differs from `event`, else null.
+- `days`: `2026-12-01`, or `2026-12-01 14:00:00` by hour or minute. `labels`: `1-Dec-2026` by day, `1-Dec 14:00` by
+  hour or minute, `Dec 2026` by month, and by week the week clipped to the range: `1–7 Dec`, `29-Nov – 5-Dec`,
+  `28-Dec-2025 – 3-Jan-2026` (en dashes), or one day as `1-Dec-2026`.
+- Total displays: `{"data": [], "days": [], "count": 0, "aggregated_value": …, "label", …}`, no `labels`.
+- `next_allowed_client_refresh`: +1 min by minute, +3 min by hour or for 7 days or less, else +15 min.
+  `cache_target_age`: +5 min, 1 h, 6 h by minute, hour, day; +1 day by week or month.
+- Not produced: `hogql` text, `query_metadata`, timings, and the `formatted_results` text PostHog adds for its MCP
+  server (built in its proprietary `ee/`); the MCP server falls back to the raw results without it.
+
+## 7. `FunnelsQuery`
+
+Taken from PostHog's funnel runner (`…/hogql_queries/funnels/`) and its matching code (`funnel-udf/`, Rust, MIT).
+
+- `series`: 2 to 32 steps, `EventsNode` only (`event` null matches any event; `custom_name` and `properties` per
+  step). `dateRange`, `interval` (only rounds `date_to`) and `properties` as for trends. Groups
+  (`aggregation_group_type_index`) answer 400.
+- `funnelsFilter`: `funnelOrderType` `ordered` (default), `strict` or `unordered`; `funnelWindowInterval` (default 14;
+  0 means 14) of `funnelWindowIntervalUnit` (`second` to `month`, a month being 31 days; default `day`);
+  `exclusions` `[{event, properties, funnelFromStep, funnelToStep}]` (0-based, `from < to`, the whole funnel when
+  unordered); `funnelAggregateByHogQL` null or `person_id` (persons) or `properties.$session_id` (sessions);
+  `breakdownAttributionType` `first_touch` (default) or `last_touch`; `funnelVizType` `steps` (default, `flow` too)
+  or `time_to_convert` with `funnelFromStep`, `funnelToStep`, `binCount`. Other values answer 400.
+- Every step's event must fall in the date range. Ordered: each first-step event opens an attempt; a later step
+  advances the newest attempt that reached the step before, within the window of its first step (inclusive); one
+  event never fills two steps of one attempt. An actor counts at every step up to the furthest any attempt reached;
+  conversion times come from the attempt that first got that far. Strict: any of the actor's events in range that
+  isn't the next step breaks the attempt. Unordered: the most distinct steps seen within one window, any order;
+  step `k` is "completed k+1 steps". An exclusion event between an attempt's `from` and `to` steps, within its
+  window, spoils that attempt; an actor whose furthest attempt is spoiled leaves the funnel.
+- Breakdowns: the single form only (`breakdown`, a property name or a list of them, and `breakdown_type` `event` or
+  `person`); `breakdowns` is ignored, as PostHog does. A value is a list of texts, `""` when missing, attributed
+  from the actor's first (or last) event carrying one. Groups rank by the last step's count, then the one before,
+  and so on; past `breakdown_limit` (25) they add up into `["Other"]`, ranked with the rest.
+- `results`, steps: `[{"name", "custom_name", "order", "people": [], "count", "average_conversion_time",
+  "median_conversion_time"}]`, `name` the event (null for any event, `Completed 2 steps` when unordered),
+  `custom_name` without a fallback. Times in seconds, `null` on the first step; zero-second conversions are left out.
+  With a breakdown: a list of such lists, each step also carrying `breakdown` and `breakdown_value` (the list).
+  Nobody entered: `[]`.
+- `time_to_convert`: `{"average_conversion_time", "bins": [[start_seconds, actors], …], "median_conversion_time"}`
+  over the actors who reached `funnelToStep`: `binCount` bins (1 to 90), else the cube root of the actors (1 to
+  60), of a whole number of seconds each (60 when all are equal), plus one more.
+- Envelope: no `hasMore`, `action_names` or `boxplot_data`; `error` null; `total_median_conversion_time` over
+  everyone who finished.
+
+## 8. `RetentionQuery`
+
+Taken from PostHog's retention runner (`…/hogql_queries/retention/`).
+
+- `retentionFilter`: `targetEntity` and `returningEntity` `{id, type: "events", properties}` (`id` the event, null for
+  any; default `$pageview`; actions answer 400), `retentionType` `retention_recurring` (default),
+  `retention_first_time` or `retention_first_ever_occurrence`, `period` `Hour`, `Day` (default), `Week` or `Month`,
+  `totalIntervals` (default 8, at most 100), `cumulative`. Aggregations, minimum occurrences, 24-hour windows and
+  custom brackets answer 400.
+- Cohorts: from the start of the period holding `date_from` (absent: `totalIntervals` periods before the end) to
+  the end of the period holding `date_to` (exclusive), one per period. Events count in that span.
+- Recurring: an actor is in every cohort whose period has one of its start events. First time: only in the
+  cohort of its first start event ever, if that falls in the span; first-ever occurrence takes the first start
+  event ignoring its filters, kept only if it matches them. Each actor counts at offset 0, and at offset `k` when it
+  has a return event `k` periods later (never in the cohort's own period); cumulative also counts every offset
+  before its last return.
+- Breakdowns: the first one, event or person; a missing value is `""`; values rank by their cohorts' sizes, past
+  `breakdown_limit` adding up into `$$_posthog_breakdown_other_$$`, last.
+- `results`: one row per cohort, empty ones included: `{"breakdown_value": null, "date": "2026-11-28T00:00:00Z",
+  "label": "Day 0", "values": [{"aggregation_value": null, "count": 2.0, "label": "Day 0"}, …]}`, `totalIntervals`
+  values each, counts as floats. With a breakdown, a block of rows per value.
+- Envelope: as funnels without `total_median_conversion_time`; `resolved_date_range` is the cohorts' span.
+
+## 9. Web analytics: `WebOverviewQuery` and `WebStatsTableQuery`
+
+Taken from PostHog's web analytics runners (`products/web_analytics/backend/hogql_queries/`) and its sessions table
+(`posthog/hogql/database/schema/sessions_v2.py`).
+
+- Sessions: PostHog keeps a sessions table; Oxtrail rebuilds each session from its events, by `$session_id`, reading a
+  day past each end of the range. Start and end are its first and last event of any kind; duration the whole seconds
+  between them. A session with no `$pageview` is neither a bounce nor not; otherwise it bounced unless it had more
+  than one `$pageview`, any `$autocapture`, or lasted 10 seconds. Its entry and exit values come from its first and
+  last event. A visitor is a person (or a distinct ID without one).
+- Both take `properties` (applied to the `$pageview` and `$screen` events counted), `dateRange` (with
+  `excludeIncompletePeriods`: the range ends with the last whole bucket, which PostHog's MCP server sets when
+  comparing), `interval` (only rounds `date_to`) and `compareFilter`. `conversionGoal` answers 400.
+- `WebOverviewQuery`: of the sessions that **began** in the period and had a view in it, `results` are exactly
+  `[{key: "visitors", kind: "unit"}, {"views", "unit"}, {"sessions", "unit"}, {"session duration", "duration_s"},
+  {"bounce rate", "percentage"}]`, each with `value` and `previous` (floats, null when not comparing or nothing to
+  average), `changeFromPreviousPct` (`round(100 × (value − previous) / previous)`, halves to even) and
+  `isIncreaseBad` (true for bounce rate only). Bounce rate is ×100.
+- `WebStatsTableQuery`: `breakdownBy` `Page` (`$pathname`, else the path of `$current_url`), `InitialPage`,
+  `ExitPage`, `ScreenName`, `InitialReferringDomain`, `InitialUTMSource|Medium|Campaign|Term|Content`, `Browser`,
+  `OS`, `DeviceType`, `Country` (`$geoip_country_code`) or `Language` (before the `-`); others answer 400. Page-like
+  and screen rows without a value are dropped, the rest kept as `null`. `columns` are
+  `context.columns.breakdown_value`, `visitors`, (`sessions` with `includeTrafficMetrics`), `views`, (`bounce_rate`
+  with `includeBounceRate`, a fraction), `ui_fill_fraction` (the sort column's share), `cross_sell` (always `""`).
+  Metric cells are `[current, previous]`, `previous` null unless comparing. Without comparison every view in the
+  period counts; when comparing, views split by when their session began. A page's bounce rate is that of the
+  sessions that entered on it. Rows sort by `orderBy` (`Visitors` by default, `Views`, `BounceRate`; `DESC` by
+  default), then visitors, views and value; `limit` (100, at most 50,000) and `offset` page them, with `hasMore`,
+  `limit`, `offset` and `types` in the answer.
+- Envelope: also `dateFrom`, `dateTo` (`2026-12-01 00:00:00`), `samplingRate` null, `preComputeStrategy` `live`.

@@ -3,6 +3,7 @@
 node_modules/
 /apps/app/dist/
 /apps/web/dist/
+/examples/*/dist/
 .tanstack/
 # Playwright output
 test-results/
