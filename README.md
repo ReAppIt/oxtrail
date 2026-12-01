@@ -14,7 +14,29 @@ and they work unchanged.
 Oxtrail is not affiliated with PostHog. It implements the API that PostHog's
 open-source SDKs speak; "PostHog" is a trademark of PostHog Inc.
 
-## Run
+## Deploy
+
+[`compose.yaml`](compose.yaml) is the whole deployment: one service, its
+database in the `oxtrail-data` volume, and a healthcheck.
+
+- **Coolify:** create a Docker Compose resource from it. The domain Coolify
+  assigns to `SERVICE_URL_OXTRAIL_8000` reaches Oxtrail.
+- **Dokploy:** create a Compose service from it and add a domain for the
+  `oxtrail` service on port 8000.
+- **A plain server:** `docker compose up -d`, with your HTTPS proxy in front of
+  port 8000.
+
+Then open the address and sign up: the first account becomes the admin.
+Project commands need the server stopped, since the database file takes one
+process at a time:
+
+```bash
+docker compose stop oxtrail
+docker compose run --rm oxtrail project create "My app"
+docker compose start oxtrail
+```
+
+## Run from source
 
 ```bash
 vp install && vp run build             # the UI, which the binary embeds (optional)
@@ -43,9 +65,19 @@ at a time.
 | --- | --- | --- |
 | `OXTRAIL_LISTEN` | `0.0.0.0:8000` | Address to listen on |
 | `OXTRAIL_DATA_DIR` | `data` | Directory of the database file |
+| `OXTRAIL_ALLOW_REGISTRATION` | `false` | `true`: anyone may sign up, not only the first user |
 | `RUST_LOG` | `info` | Log filter |
 
 Set the SDK's host to Oxtrail's address and its API key to the project token.
+
+## Sign-in
+
+The first person to sign up in the dashboard becomes its admin, so sign up as
+soon as a new Oxtrail is reachable. After that, sign-up is closed unless
+`OXTRAIL_ALLOW_REGISTRATION=true`. Passwords need 12 to 128 characters and are
+stored as Argon2id hashes. A session lasts 30 days without use, and 90 days at
+most. Behind an HTTPS proxy, send `X-Forwarded-Proto: https` so the session
+cookie is marked `Secure`.
 
 ## What the SDKs can call
 
@@ -65,6 +97,33 @@ from PostHog's own capture and flags services. Persons (`$identify`, aliases,
 [`docs/compat/persons.md`](docs/compat/persons.md). Not yet: a query API,
 session replay, error grouping and logs.
 
+## Dashboard API
+
+The dashboard reads Oxtrail through these, in PostHog's shapes (lists are
+`{ "results": [...], "next": <url or null> }`). All but sign-up and sign-in
+need a session.
+
+| Route | For |
+| --- | --- |
+| `GET /api/auth/state` | Who is signed in, whether anyone has signed up yet |
+| `POST /api/signup`, `POST /api/login`, `POST /api/logout` | Sign-up, sign-in, sign-out |
+| `GET /api/users/@me/` | The signed-in user |
+| `GET`, `POST /api/projects/` | List and create projects |
+| `GET /api/projects/:id/events/` | Events, newest first; `event`, `distinct_id`, `person_id` filters |
+| `GET /api/projects/:id/persons/`, `.../persons/:id/` | Persons, newest first, with `search` |
+
+## Examples
+
+`examples/` holds small apps that use PostHog's official SDKs unchanged, as our
+apps would. `examples/node` sends with posthog-node:
+
+```bash
+OXTRAIL_HOST=http://localhost:8000 OXTRAIL_TOKEN=phc_... vp -C examples/node run start
+```
+
+The portal checks run each example and then find what it sent in the
+dashboard.
+
 ## Tests
 
 ```bash
@@ -81,6 +140,22 @@ vp install
 vp -C tests/sdk exec playwright install chromium
 cargo test --test sdk_node --test sdk_browser -- --ignored
 vp check                               # format, lint and types of the TypeScript
+```
+
+The portal checks (`tests/e2e`) start Oxtrail on a fresh database and drive
+its dashboard in Chromium with Playwright, starting with the first sign-up. CI
+builds the image and starts it from `compose.yaml` (with
+`tests/e2e/compose.ci.yaml` on top), then points them at it through
+`OXTRAIL_E2E_URL`. Without that variable they start the binary in
+`target/debug`:
+
+```bash
+docker build --tag oxtrail:ci .
+docker compose -f compose.yaml -f tests/e2e/compose.ci.yaml up --detach --wait
+OXTRAIL_E2E_URL=http://127.0.0.1:8199 vp -C tests/e2e exec playwright test
+docker compose -f compose.yaml -f tests/e2e/compose.ci.yaml down --volumes
+# or, without Docker:
+vp run build && cargo build && vp -C tests/e2e exec playwright test
 ```
 
 ## Schema changes

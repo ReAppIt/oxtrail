@@ -1,0 +1,12 @@
+.git
+.github
+target
+data
+**/node_modules
+**/dist
+**/.tanstack
+**/test-results
+**/playwright-report
+**/.DS_Store
+Dockerfile
+.dockerignore

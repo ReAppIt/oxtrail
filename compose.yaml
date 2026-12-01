@@ -1,0 +1,22 @@
+# Oxtrail on Coolify, Dokploy or `docker compose up -d`: one service, its database in a volume.
+# Coolify routes the domain it gives SERVICE_URL_OXTRAIL_8000 to port 8000; on Dokploy, add a domain for port 8000.
+# The first person to sign up at that address becomes the admin, so sign up right after the first deploy.
+services:
+  oxtrail:
+    image: ghcr.io/reappit/oxtrail:0.1.0
+    restart: unless-stopped
+    environment:
+      - SERVICE_URL_OXTRAIL_8000
+      - OXTRAIL_ALLOW_REGISTRATION=${OXTRAIL_ALLOW_REGISTRATION:-false}
+      - RUST_LOG=${RUST_LOG:-info}
+    volumes:
+      - oxtrail-data:/var/lib/oxtrail
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "/oxtrail", "healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  oxtrail-data:

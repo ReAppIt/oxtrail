@@ -44,6 +44,27 @@ jobs:
       - run: vp -C tests/sdk exec playwright install --with-deps chromium
       - run: cargo test --locked --test ui --test sdk_node --test sdk_browser -- --include-ignored
 
+  image:
+    # The image, started from compose.yaml as Coolify, Dokploy or a self-hoster would, driven in Chromium (tests/e2e).
+    runs-on: ubuntu-24.04
+    env:
+      COMPOSE: docker compose -f compose.yaml -f tests/e2e/compose.ci.yaml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build --tag oxtrail:ci .
+      - run: $COMPOSE up --detach --wait
+      - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+      - run: vp -C tests/e2e exec playwright install --with-deps chromium
+      - run: vp -C tests/e2e exec playwright test
+        env:
+          OXTRAIL_E2E_URL: http://127.0.0.1:8199
+      - if: failure()
+        run: $COMPOSE logs
+      - if: always()
+        run: $COMPOSE down --volumes
+
   licenses:
     runs-on: ubuntu-24.04
     steps:

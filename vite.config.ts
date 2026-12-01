@@ -5,6 +5,8 @@ const ignored = [
   "apps/*/dist/**",
   "**/.tanstack/**",
   "apps/*/src/routeTree.gen.ts",
+  "**/test-results/**",
+  "**/playwright-report/**",
   // The Rust side: cargo fmt, Toasty and hand-written docs own these.
   "target/**",
   "toasty/**",

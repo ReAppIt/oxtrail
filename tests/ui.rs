@@ -40,7 +40,7 @@ async fn pages_get_the_app_and_unknown_files_do_not() {
         "/favicon.ico",
         "/static/notes.txt",
         "/assets/missing.js",
-        "/api/projects/",
+        "/api/not-a-route/",
     ] {
         assert_eq!(
             get(&app, Method::GET, path).await.0,

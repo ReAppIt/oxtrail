@@ -1,0 +1,47 @@
+# syntax=docker/dockerfile:1.7
+# The dashboard first, since the binary embeds apps/app/dist.
+FROM ghcr.io/voidzero-dev/vite-plus:1.8.0 AS app
+# The image runs as `vp` in /app, so the workspace is that user's.
+WORKDIR /app
+COPY --chown=vp:vp package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json vite.config.ts ./
+COPY --chown=vp:vp apps/app/package.json apps/app/
+COPY --chown=vp:vp apps/web/package.json apps/web/
+COPY --chown=vp:vp packages/config/package.json packages/config/
+COPY --chown=vp:vp packages/ui/package.json packages/ui/
+COPY --chown=vp:vp tests/e2e/package.json tests/e2e/
+COPY --chown=vp:vp tests/sdk/package.json tests/sdk/
+RUN vp install --frozen-lockfile --filter "@oxtrail/app..."
+COPY --chown=vp:vp packages/ packages/
+COPY --chown=vp:vp apps/app/ apps/app/
+RUN vp run --filter @oxtrail/app build
+
+# cargo-chef builds the Rust dependencies in their own layer, which changes only with Cargo.toml or Cargo.lock.
+FROM lukemathwalker/cargo-chef:0.1.78-rust-1.97.1-alpine3.23 AS chef
+RUN apk add --no-cache musl-dev
+WORKDIR /src
+
+FROM chef AS planner
+COPY Cargo.toml Cargo.lock rust-toolchain.toml build.rs ./
+COPY src/ src/
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS server
+COPY --from=planner /src/recipe.json recipe.json
+RUN cargo chef cook --locked --release --recipe-path recipe.json
+COPY Cargo.toml Cargo.lock rust-toolchain.toml build.rs Toasty.toml ./
+COPY src/ src/
+COPY toasty/ toasty/
+COPY --from=app /app/apps/app/dist/ apps/app/dist/
+RUN cargo build --locked --release && cp target/release/oxtrail /oxtrail
+
+FROM alpine:3.23.8
+RUN mkdir -p /var/lib/oxtrail && chown 65532:65532 /var/lib/oxtrail
+COPY --from=server /oxtrail /oxtrail
+ENV OXTRAIL_LISTEN=0.0.0.0:8000 \
+    OXTRAIL_DATA_DIR=/var/lib/oxtrail
+USER 65532:65532
+VOLUME ["/var/lib/oxtrail"]
+EXPOSE 8000
+HEALTHCHECK --interval=5s --timeout=3s --start-period=5s --retries=10 CMD ["/oxtrail", "healthcheck"]
+ENTRYPOINT ["/oxtrail"]
+CMD ["serve"]

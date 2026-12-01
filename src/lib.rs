@@ -1,5 +1,7 @@
 //! Oxtrail: a self-hosted backend that PostHog's official SDKs talk to unchanged.
 
+pub mod api;
+pub mod auth;
 pub mod clock;
 pub mod config;
 pub mod db;

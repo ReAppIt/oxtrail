@@ -75,3 +75,43 @@ pub struct PersonDistinctId {
 
     pub person_id: uuid::Uuid,
 }
+
+/// Someone who signs in to the dashboard.
+#[derive(Debug, toasty::Model)]
+pub struct User {
+    #[key]
+    #[auto]
+    pub id: uuid::Uuid,
+
+    /// Trimmed and lowercased.
+    #[unique]
+    pub email: String,
+
+    pub name: String,
+
+    /// Argon2id, in the PHC string format.
+    pub password_hash: String,
+
+    /// The first user to sign up.
+    pub is_admin: bool,
+
+    /// Unix time in milliseconds.
+    pub created_at_ms: i64,
+}
+
+/// A signed-in browser: the cookie holds the token, the table only its hash.
+#[derive(Debug, toasty::Model)]
+#[index(user_id)]
+pub struct Session {
+    /// SHA-256 of the session token, hex.
+    #[key]
+    pub token_hash: String,
+
+    pub user_id: uuid::Uuid,
+
+    /// Unix time in milliseconds.
+    pub created_at_ms: i64,
+
+    /// Unix time in milliseconds, updated at most every few minutes.
+    pub last_seen_ms: i64,
+}

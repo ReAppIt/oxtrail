@@ -1,6 +1,8 @@
 packages:
   - apps/*
+  - examples/*
   - packages/*
+  - tests/e2e
   - tests/sdk
 
 # React and TypeScript match ReAppIt/core's shared versions.

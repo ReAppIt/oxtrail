@@ -22,6 +22,8 @@ enum Command {
     /// Manage projects. Stop the server first: the database file takes one process at a time.
     #[command(subcommand)]
     Project(ProjectCommand),
+    /// Exit 0 if the server on `OXTRAIL_LISTEN`'s port answers `/_health` (the image's HEALTHCHECK).
+    Healthcheck,
 }
 
 #[derive(Subcommand)]
@@ -35,6 +37,8 @@ enum ProjectCommand {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
+        // Plain text in containers: log viewers show colour codes as noise.
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
@@ -42,6 +46,9 @@ async fn main() -> anyhow::Result<()> {
 
     let command = Cli::parse().command.unwrap_or(Command::Serve);
     let config = Config::from_env()?;
+    if let Command::Healthcheck = command {
+        return healthcheck(config.listen.port());
+    }
     std::fs::create_dir_all(&config.data_dir)?;
     let mut db = db::open(&config.database_url()).await.with_context(|| {
         format!(
@@ -57,6 +64,7 @@ async fn main() -> anyhow::Result<()> {
             println!("{}\t{}", project.api_token, project.name);
             Ok(())
         }
+        Command::Healthcheck => unreachable!("handled before the database opens"),
         Command::Project(ProjectCommand::List) => {
             for project in projects::list(&mut db).await? {
                 println!("{}\t{}", project.api_token, project.name);
@@ -70,7 +78,9 @@ async fn serve(config: Config, db: toasty::Db) -> anyhow::Result<()> {
     let (events, writer) = EventWriter::start(db.clone(), QUEUE_CAPACITY);
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(listen = %config.listen, "oxtrail started");
-    let app = http::router(http::AppState::new(db, events));
+    let mut state = http::AppState::new(db, events);
+    state.allow_registration = config.allow_registration;
+    let app = http::router(state);
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
@@ -102,4 +112,22 @@ async fn shutdown_signal() {
         () = ctrl_c => {},
         () = terminate => {},
     }
+}
+
+/// A plain HTTP request to the local server, so the image needs no curl.
+fn healthcheck(port: u16) -> anyhow::Result<()> {
+    use std::io::{Read, Write};
+    let timeout = std::time::Duration::from_secs(2);
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = std::net::TcpStream::connect_timeout(&address, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.write_all(b"GET /_health HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    let status = response.lines().next().unwrap_or_default();
+    anyhow::ensure!(
+        status.split(' ').nth(1) == Some("200"),
+        "unhealthy: {status}"
+    );
+    Ok(())
 }

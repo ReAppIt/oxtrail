@@ -1,0 +1,281 @@
+//! The dashboard's REST API: projects, events and persons, behind sign-in.
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use http_body_util::BodyExt;
+use oxtrail::http::{AppState, router};
+use oxtrail::intake::writer::{EventWriter, NewEvent};
+use oxtrail::persons;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const T0: i64 = 1_767_225_600_000;
+
+struct Setup {
+    app: Router,
+    db: toasty::Db,
+    cookie: Option<String>,
+}
+
+impl Setup {
+    /// A fresh Oxtrail with Ann signed in.
+    async fn new() -> Self {
+        let db = oxtrail::db::open("turso::memory:").await.unwrap();
+        let (events, _writer) = EventWriter::start(db.clone(), 10);
+        let mut setup = Self {
+            app: router(AppState::new(db.clone(), events)),
+            db,
+            cookie: None,
+        };
+        let request = Request::post("/api/signup")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "name": "Ann", "email": "ann@example.com", "password": "correct horse battery" })
+                    .to_string(),
+            ))
+            .unwrap();
+        let response = setup.app.clone().oneshot(request).await.unwrap();
+        let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
+        setup.cookie = Some(cookie.split(';').next().unwrap().to_owned());
+        setup
+    }
+
+    async fn call(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let mut request = Request::builder().method(method).uri(path);
+        if let Some(cookie) = &self.cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        let request = match body {
+            Some(body) => request
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string())),
+            None => request.body(Body::empty()),
+        }
+        .unwrap();
+        let response = self.app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn get(&self, path: &str) -> Value {
+        let (status, body) = self.call(Method::GET, path, None).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        body
+    }
+
+    /// Writes events through the real writer, persons included; `minute` orders them.
+    async fn send(&self, project: uuid::Uuid, events: &[(&str, &str, Value, i64)]) {
+        let (writer, task) = EventWriter::start(self.db.clone(), 1_000);
+        let batch = events
+            .iter()
+            .map(|(event, distinct_id, properties, minute)| {
+                let mut properties = properties.as_object().unwrap().clone();
+                let person = persons::prepare(event, &mut properties);
+                NewEvent {
+                    uuid: uuid::Uuid::now_v7(),
+                    project_id: project,
+                    event: (*event).to_owned(),
+                    distinct_id: (*distinct_id).to_owned(),
+                    timestamp_ms: T0 + minute * 60_000,
+                    received_at_ms: T0 + minute * 60_000,
+                    properties: Value::Object(properties).to_string(),
+                    ip: None,
+                    person,
+                }
+            })
+            .collect();
+        writer.try_send_all(batch).unwrap();
+        drop(writer);
+        task.await.unwrap();
+    }
+}
+
+fn names(list: &Value) -> Vec<&str> {
+    list["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["event"].as_str().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn everything_needs_sign_in() {
+    let mut setup = Setup::new().await;
+    setup.cookie = None;
+    for path in [
+        "/api/projects/",
+        "/api/projects/00000000-0000-0000-0000-000000000000/events/",
+    ] {
+        let (status, body) = setup.call(Method::GET, path, None).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (StatusCode::UNAUTHORIZED, Some("not_authenticated")),
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn projects() {
+    let setup = Setup::new().await;
+    assert_eq!(setup.get("/api/projects/").await["results"], json!([]));
+    let (status, project) = setup
+        .call(
+            Method::POST,
+            "/api/projects/",
+            Some(json!({ "name": "  Web shop " })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(project["name"], "Web shop");
+    assert!(project["api_token"].as_str().unwrap().starts_with("phc_"));
+    let id = project["id"].as_str().unwrap();
+    assert_eq!(setup.get(&format!("/api/projects/{id}/")).await, project);
+    assert_eq!(
+        setup.get("/api/projects/").await["results"],
+        json!([project])
+    );
+
+    let (status, body) = setup
+        .call(Method::POST, "/api/projects/", Some(json!({ "name": " " })))
+        .await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("invalid_name"))
+    );
+    for path in [
+        "/api/projects/nope/",
+        "/api/projects/00000000-0000-0000-0000-000000000000/events/",
+    ] {
+        assert_eq!(
+            setup.call(Method::GET, path, None).await.0,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn events_newest_first_with_filters_and_pages() {
+    let setup = Setup::new().await;
+    let (_, project) = setup
+        .call(
+            Method::POST,
+            "/api/projects/",
+            Some(json!({ "name": "Web" })),
+        )
+        .await;
+    let id = project["id"].as_str().unwrap();
+    let project_id = uuid::Uuid::parse_str(id).unwrap();
+    setup
+        .send(project_id, &[
+            ("$pageview", "anon-1", json!({ "$process_person_profile": false, "$current_url": "https://shop.example/" }), 0),
+            ("$identify", "user-1", json!({ "$anon_distinct_id": "anon-1", "$set": { "email": "ann@shop.example" } }), 1),
+            ("signed_up", "user-1", json!({ "plan": "pro" }), 2),
+            ("$pageview", "user-2", json!({}), 3),
+        ])
+        .await;
+
+    let all = setup.get(&format!("/api/projects/{id}/events/")).await;
+    assert_eq!(
+        names(&all),
+        ["$pageview", "signed_up", "$identify", "$pageview"]
+    );
+    assert_eq!(all["next"], Value::Null);
+    let signed_up = &all["results"][1];
+    assert_eq!(signed_up["properties"]["plan"], "pro");
+    assert_eq!(signed_up["timestamp"], "2026-01-01T00:02:00Z");
+    assert_eq!(signed_up["person"]["name"], "ann@shop.example");
+    assert_eq!(signed_up["person"]["is_identified"], true);
+    // The anonymous pageview came before identify, and now belongs to the same person.
+    assert_eq!(all["results"][3]["person"]["id"], signed_up["person"]["id"]);
+
+    let pageviews = setup
+        .get(&format!("/api/projects/{id}/events/?event=%24pageview"))
+        .await;
+    assert_eq!(names(&pageviews), ["$pageview", "$pageview"]);
+    let person = signed_up["person"]["id"].as_str().unwrap();
+    let theirs = setup
+        .get(&format!("/api/projects/{id}/events/?person_id={person}"))
+        .await;
+    assert_eq!(names(&theirs), ["signed_up", "$identify", "$pageview"]);
+
+    let first = setup
+        .get(&format!("/api/projects/{id}/events/?limit=3"))
+        .await;
+    assert_eq!(names(&first), ["$pageview", "signed_up", "$identify"]);
+    let next = first["next"].as_str().unwrap();
+    let second = setup.get(next).await;
+    assert_eq!(names(&second), ["$pageview"]);
+    assert_eq!(second["results"][0]["distinct_id"], "anon-1");
+    assert_eq!(second["next"], Value::Null);
+}
+
+#[tokio::test]
+async fn persons_with_search_and_detail() {
+    let setup = Setup::new().await;
+    let (_, project) = setup
+        .call(
+            Method::POST,
+            "/api/projects/",
+            Some(json!({ "name": "Web" })),
+        )
+        .await;
+    let id = project["id"].as_str().unwrap();
+    let project_id = uuid::Uuid::parse_str(id).unwrap();
+    setup
+        .send(project_id, &[
+            ("$identify", "user-1", json!({ "$anon_distinct_id": "anon-1", "$set": { "email": "ann@shop.example" } }), 0),
+            ("$pageview", "user_2", json!({ "$set": { "name": "Bob" } }), 1),
+        ])
+        .await;
+
+    let all = setup.get(&format!("/api/projects/{id}/persons/")).await;
+    let people = all["results"].as_array().unwrap();
+    assert_eq!(people.len(), 2);
+    assert_eq!(people[0]["name"], "Bob");
+    assert_eq!(people[1]["name"], "ann@shop.example");
+    assert_eq!(people[1]["distinct_ids"], json!(["anon-1", "user-1"]));
+    assert_eq!(people[1]["is_identified"], true);
+
+    for (search, expected) in [
+        ("shop.example", "ann@shop.example"),
+        ("anon-1", "ann@shop.example"),
+        ("user_2", "Bob"),
+    ] {
+        let found = setup
+            .get(&format!("/api/projects/{id}/persons/?search={search}"))
+            .await;
+        let names: Vec<&str> = found["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, [expected], "{search}");
+    }
+    // `_` is a wildcard in LIKE; escaped, it only matches itself.
+    let underscore = setup
+        .get(&format!("/api/projects/{id}/persons/?search=user_1"))
+        .await;
+    assert_eq!(underscore["results"], json!([]));
+
+    let ann = people[1]["id"].as_str().unwrap();
+    assert_eq!(
+        setup
+            .get(&format!("/api/projects/{id}/persons/{ann}/"))
+            .await,
+        people[1]
+    );
+    let missing = format!("/api/projects/{id}/persons/00000000-0000-0000-0000-000000000000/");
+    assert_eq!(
+        setup.call(Method::GET, &missing, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+}

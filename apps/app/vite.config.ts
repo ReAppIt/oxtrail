@@ -7,6 +7,8 @@ import { defineConfig } from "vite-plus";
 export default defineConfig({
   server: {
     port: 3001,
+    // `vp run dev` serves the UI alone; the API comes from `cargo run` on its default port.
+    proxy: { "/api": "http://127.0.0.1:8000" },
   },
   resolve: {
     tsconfigPaths: true,
