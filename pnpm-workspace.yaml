@@ -3,6 +3,7 @@ packages:
   - examples/*
   - packages/*
   - tests/e2e
+  - tests/mcp
   - tests/sdk
 
 # React and TypeScript match ReAppIt/core's shared versions.
