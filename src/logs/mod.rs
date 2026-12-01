@@ -474,6 +474,24 @@ pub(crate) async fn store(db: &mut toasty::Db, rows: &[LogRecord]) -> toasty::Re
     tx.commit().await
 }
 
+/// Deletes up to `limit` of the project's logs from before `before_us`, oldest first; only the
+/// writer calls it. Returns how many it deleted.
+pub(crate) async fn expire(
+    db: &mut toasty::Db,
+    project: uuid::Uuid,
+    before_us: i64,
+    limit: u64,
+) -> toasty::Result<u64> {
+    toasty::sql::statement(format!(
+        "DELETE FROM log_records WHERE rowid IN (SELECT rowid FROM log_records \
+         WHERE project_id = ?1 AND timestamp_us <= ?2 ORDER BY timestamp_us LIMIT {limit})"
+    ))
+    .bind(project.as_bytes().to_vec())
+    .bind(before_us)
+    .exec(db)
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

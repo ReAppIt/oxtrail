@@ -1,8 +1,10 @@
 # Logs
 
 Taken from PostHog's logs intake (`rust/capture-logs`, MIT, "Copyright (c) 2023 PostHog"), its logs API
-(`products/logs/backend/`), the MCP server's logs tools, and the senders: posthog-js and the native SDKs'
-`captureLog`, and Convex's PostHog log stream. Read on 2026-12-01. Oxtrail's code: `src/logs/`.
+(`products/logs/backend/`), its logs retention (`posthog/models/team/logs_retention.py`, the team serializer,
+`nodejs/src/logs/`, the `logs34` table), the MCP server's logs tools, and the senders: posthog-js and the native
+SDKs' `captureLog`, and Convex's PostHog log stream. Read on 2026-12-01. Oxtrail's code: `src/logs/`,
+`src/retention.rs`.
 
 ## 1. Intake: `POST /i/v1/logs` (also `/i/v1/logs/`, `/v1/logs`)
 
@@ -23,8 +25,7 @@ Taken from PostHog's logs intake (`rust/capture-logs`, MIT, "Copyright (c) 2023 
   info), `attributes` and `resource_attributes` (strings as they are, other values as JSON text, missing as `""`),
   `service_name` (the resource's `service.name`, `""` without), `resource_fingerprint` (a hash of the resource's
   attributes, as a decimal string), `instrumentation_scope` (`name@version`), `event_name`, `trace_id`, `span_id`.
-- Not yet: retention (PostHog keeps 14 days by default), log-pattern masking, the Datadog, Vercel and Firehose
-  routes, traces and metrics.
+- Not yet: log-pattern masking, the Datadog, Vercel and Firehose routes, traces and metrics.
 
 ## 2. Querying: `/api/projects/:id/logs/<action>/` (also under `/api/environments/`)
 
@@ -47,3 +48,27 @@ of event filters), `sessionId` (any of PostHog's session keys, in attributes or 
 
 Not yet: `facet_values`, `impact`, `group-by`, `services`, `patterns`, `context`, anomalies, alerts, saved views and
 `customColumns`, `personId`.
+
+## 3. Retention
+
+- PostHog keeps a project's logs `logs_settings.retention_days` days, **14** when unset
+  (`DEFAULT_LOGS_RETENTION_DAYS`; ingestion's `logsSettings.retention_days ?? 14`). `logs_settings` is a JSON field
+  of the team, `null` by default, changed by admins with `PATCH /api/projects/:id/` (also `/api/environments/`),
+  replaced whole.
+- PostHog accepts 14 or 30; with the `logs-settings-custom-retention` flag, 14 or any multiple of 30 up to 2580
+  (86 thirty-day months); above 14 needs the paid `logs_retention_30d` feature (403 otherwise). Refusals, 400:
+  not an integer (`true` included) → `retention_days must be an integer`; another number → `retention_days must be
+  14 or a multiple of 30 days, up to 2580`; not an object → `logs_settings must be an object or null.`. A change
+  sets `retention_last_updated`, and another within 24 hours is refused (`You can only update retention settings
+  once per 24 hours. …`). Its settings offer 14 days, 30 days, 90 days, 1 year (360 days) and whole months.
+- Ingestion stamps each row with the period (or a matching retention rule's), and ClickHouse drops it once
+  `timestamp + retention_days` has passed (`original_expiry_timestamp`; `TTL` with `ttl_only_drop_parts`, partitions
+  per expiry day, so within the day after). A change applies to logs taken after it.
+- Oxtrail: the same `logs_settings`, values and messages, as PostHog with custom retention on and every feature
+  available (self-hosted, no plans); the dashboard's Settings offer the four presets. `null`, or an object without
+  `retention_days`, goes back to 14; other keys aren't kept. `GET` answers `null` until it's set, then
+  `{"retention_days": N}`. Every hour (the first time a minute after start), Oxtrail deletes the logs whose
+  `timestamp` is `retention_days` or more days old, 2000 rows at a time through the writer.
+- Deviations: the project's current period applies to every stored log, so shortening it deletes older logs at the
+  next round, and lengthening it keeps logs PostHog would drop at their stamped period; no 24-hour limit on
+  changes; no retention rules.

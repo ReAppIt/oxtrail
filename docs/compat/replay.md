@@ -2,10 +2,12 @@
 
 Taken from PostHog's remote config (`posthog/models/remote_config.py`), capture's recordings route
 (`rust/capture`, MIT, "Copyright (c) 2023 PostHog"), its replay ingestion (`nodejs/src/ingestion/pipelines/
-sessionreplay/`), its session recordings API (`posthog/session_recordings/`), the MCP server's replay tools, and
+sessionreplay/`), its session recordings API and retention (`posthog/session_recordings/`, the team model and
+serializer), the MCP server's replay tools, and
 the senders: posthog-js 1.456.2, posthog-ios 4.2.1, posthog-android 4.2.2, posthog-react-native 4.88.2 and
 posthog_flutter 6.1.1. Read on 2026-12-01; nothing from PostHog's `ee/`. Oxtrail's code: `src/replay/`, the
-player in `apps/app/src/lib/replay.ts` and `apps/app/src/components/replay-player.tsx`.
+player in `apps/app/src/lib/replay.ts` and `apps/app/src/components/replay-player.tsx`, retention in
+`src/retention.rs`.
 
 ## 1. Turning recording on
 
@@ -72,15 +74,15 @@ Each block adds to its recording, as PostHog's `session_replay_events` sums bloc
 
 ## 4. Reading: `/api/projects/:id/session_recordings/` (also under `/api/environments/`)
 
-- `GET …/` lists recordings: `{"results": [...], "has_next", "version": 4, "next_cursor"?}`. Query parameters are
-  JSON-decoded when they parse, as PostHog reads them; an unknown one is a 400. Supported: `date_from` (`-3d` by
-  default) and `date_to` on the start, `limit` (50), `offset`, or `after` with the previous `next_cursor`
-  (base64 of `{"order_value", "secondary_value"}`), `order` (`start_time`, `duration`, `recording_duration`,
-  `active_seconds`, `inactive_seconds`, `console_error_count`, `click_count`, `keypress_count`,
-  `mouse_activity_count`, `activity_score`, `recording_ttl`) and `order_direction` (`DESC`), `session_ids`,
-  `person_uuid`, `distinct_ids`, `properties` (person properties, and `type: "recording"` keys `duration`,
-  `active_seconds`, `inactive_seconds`, the counts, `snapshot_source`, `start_url`) joined by `operand`, and
-  `having_predicates`. Accepted and ignored: `filter_test_accounts`, `hide_viewed_recordings`,
+- `GET …/` lists the recordings kept at this time (§6): `{"results": [...], "has_next", "version": 4,
+  "next_cursor"?}`. Query parameters are JSON-decoded when they parse, as PostHog reads them; an unknown one is a
+  400. Supported: `date_from` (`-3d` by default) and `date_to` on the start, `limit` (50), `offset`, or `after`
+  with the previous `next_cursor` (base64 of `{"order_value", "secondary_value"}`), `order` (`start_time`,
+  `duration`, `recording_duration`, `active_seconds`, `inactive_seconds`, `console_error_count`, `click_count`,
+  `keypress_count`, `mouse_activity_count`, `activity_score`, `recording_ttl`) and `order_direction` (`DESC`),
+  `session_ids`, `person_uuid`, `distinct_ids`, `properties` (person properties, and `type: "recording"` keys
+  `duration`, `active_seconds`, `inactive_seconds`, the counts, `snapshot_source`, `start_url`) joined by
+  `operand`, and `having_predicates`. Accepted and ignored: `filter_test_accounts`, `hide_viewed_recordings`,
   `event_match_scope`, `comment_text`, `session_recording_id`, `user_modified_filters`, `experiment_exposure`,
   `modifiers`, `tags`. `events`, `actions` and `console_log_filters` with items are a 400: not filtered yet.
 - A recording: `id`, `distinct_id`, `viewed` (by you), `viewers` (others' emails), `recording_duration`,
@@ -89,10 +91,12 @@ Each block adds to its recording, as PostHog's `session_replay_events` sums bloc
   id with no person `{id: null, uuid: uuid5(932979b4-…, "<project>:<distinct_id>"), name: null, distinct_ids:
   [distinct_id], properties: {}, created_at: null}`), `snapshot_source`, `snapshot_library`, `ongoing` (a block in
   the last 5 minutes), `activity_score` (PostHog's formula, 0 to 100; `null` on a single recording),
-  `external_references: []`, `matches_filters: true`, `total_size`, `event_count`. `retention_period_days`,
-  `expiry_time` and `recording_ttl` are `null`: Oxtrail keeps recordings until they're deleted.
-- `GET …/:id/` one recording, 404 `Recording not found`. `PATCH …/:id/` `{"viewed": true}` marks it watched
-  (`{"success": true}`; `analyzed` is accepted). `GET …/:id/viewed/` `{"viewed", "other_viewers"}`.
+  `external_references: []`, `matches_filters: true`, `total_size`, `event_count`, `retention_period_days` (its
+  period in days), `expiry_time` (the start of its UTC day plus that period) and `recording_ttl` (whole UTC days
+  from today to `expiry_time`), as §6 has them.
+- `GET …/:id/` one recording, 404 `Recording not found`, also once it has expired, as are its `snapshots/` and
+  `console_logs/`. `PATCH …/:id/` `{"viewed": true}` marks it watched (`{"success": true}`; `analyzed` is
+  accepted). `GET …/:id/viewed/` `{"viewed", "other_viewers"}`.
 - `DELETE …/:id/` 204; `POST …/bulk_delete/` `{"session_recording_ids": [1..100]}` →
   `{"success", "deleted_count", "total_requested", "failed_ids"}`. Deletes go through the writer too.
 - `GET …/:id/snapshots/` lists blocks: `{"sources": [{"source": "blob_v2", "start_timestamp", "end_timestamp",
@@ -116,3 +120,24 @@ Each block adds to its recording, as PostHog's `session_replay_events` sums bloc
   This is Oxtrail's own transform, not PostHog's wireframe transformer.
 - Not yet: replay filters by events or console logs, playlists, comments, network requests in the player, and the
   device checks of mobile recordings (plan step 9).
+
+## 6. Retention
+
+- PostHog: the team's `session_recording_retention_period`, one of `30d`, `90d`, `1y`, `5y` (30, 90, 365 and 1825
+  days, `posthog/session_recordings/data_retention.py`). The model's default is `30d` (PostHog Cloud); self-hosted
+  PostHog creates teams with `5y`. `PATCH /api/projects/:id/` with another value → 400 `Must provide a valid
+  retention period. Options are: ['30d', '90d', '1y', '5y'].`; a period above the organization's plan is refused,
+  and a Temporal workflow (`enforce-max-replay-retention`) lowers teams above theirs.
+- Ingestion looks up a session's period when its first block arrives (cached per session for 24 hours) and stamps
+  it on its blocks (`retention_period_days`). The list reads `max(retention_period_days)`, `expiry_time =
+  dateTrunc('DAY', start_time) + coalesce(retention_period_days, 30) days`, `recording_ttl = date_diff('DAY', now,
+  expiry_time)`, and keeps `HAVING expiry_time >= now`; a single recording past it is 404. So a change applies to
+  recordings that start after it. Blocks go to a separate storage per period; the metadata rows have no TTL, so
+  the list's `HAVING` is what hides an expired recording.
+- Oxtrail: the same setting, values and message, `30d` when unset (PostHog's model default, not self-hosted
+  PostHog's `5y`: one database file has to stay bounded); the dashboard's Settings
+  offer the four. A recording keeps the period its project had when its first block arrived. Recordings stored
+  before Oxtrail had retention have none, so the project's current period applies to them (PostHog: 30 days).
+  Expired recordings are hidden at once, and deleted with their blocks and views by the hourly job (the first round
+  a minute after start), 20 at a time through the writer.
+- Not done: plans and their limits.

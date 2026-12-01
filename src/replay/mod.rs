@@ -43,6 +43,8 @@ pub struct Snapshot {
     pub source: String,
     pub library: Option<String>,
     pub received_ms: i64,
+    /// Days its project keeps new recordings, stamped on the recording its first block creates.
+    pub retention_days: i64,
     pub summary: Summary,
     /// Gzipped JSON lines of `[windowId, event]`.
     pub block: Vec<u8>,
@@ -194,6 +196,7 @@ async fn accept(
         source: request.source,
         library: request.library,
         received_ms,
+        retention_days: crate::retention::project_recording_days(&project),
         summary,
         block: gzip.finish().unwrap_or_default(),
     };
@@ -478,6 +481,9 @@ pub(crate) async fn store(db: &mut toasty::Db, snapshot: &Snapshot) -> toasty::R
             let size = recording.size + summary.size;
             let event_count = recording.event_count + summary.event_count;
             let message_count = recording.message_count + 1;
+            let retention_period_days = recording
+                .retention_period_days
+                .or(Some(snapshot.retention_days));
             let mut recording = recording;
             toasty::update!(recording {
                 start_ms: start_ms,
@@ -494,6 +500,7 @@ pub(crate) async fn store(db: &mut toasty::Db, snapshot: &Snapshot) -> toasty::R
                 event_count: event_count,
                 message_count: message_count,
                 received_ms: snapshot.received_ms,
+                retention_period_days: retention_period_days,
             })
             .exec(&mut tx)
             .await?;
@@ -519,6 +526,7 @@ pub(crate) async fn store(db: &mut toasty::Db, snapshot: &Snapshot) -> toasty::R
                 snapshot_source: snapshot.source.clone(),
                 snapshot_library: snapshot.library.clone(),
                 received_ms: snapshot.received_ms,
+                retention_period_days: Some(snapshot.retention_days),
             })
             .exec(&mut tx)
             .await?;
@@ -549,6 +557,33 @@ pub(crate) async fn delete(
             .await?;
     }
     tx.commit().await
+}
+
+/// Deletes up to `limit` of the project's recordings whose expiry passed at `now_ms`, oldest first,
+/// with their blocks and views; only the writer calls it. Returns how many it deleted.
+pub(crate) async fn expire(
+    db: &mut toasty::Db,
+    project: uuid::Uuid,
+    default_days: i64,
+    now_ms: i64,
+    limit: u64,
+) -> toasty::Result<u64> {
+    let mut binds = crate::api::rows::Binds::new(project);
+    let statement = format!(
+        "SELECT CAST(r.session_id AS TEXT) FROM recordings r \
+         WHERE r.project_id = ?1 AND r.start_ms < {} AND {} < {} ORDER BY r.start_ms LIMIT {limit}",
+        binds.int(crate::retention::recording_start_cutoff(now_ms)),
+        crate::retention::expiry_sql(default_days),
+        binds.int(now_ms),
+    );
+    let rows = binds
+        .query(db, &statement, &[toasty::stmt::Type::String])
+        .await?;
+    let sessions: Vec<String> = rows.iter().map(|row| row.text(0)).collect();
+    if !sessions.is_empty() {
+        delete(db, project, &sessions).await?;
+    }
+    Ok(sessions.len() as u64)
 }
 
 #[cfg(test)]

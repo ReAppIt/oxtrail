@@ -24,6 +24,12 @@ pub struct Project {
 
     /// Recordings keep browser console logs; on when unset, as in PostHog.
     pub capture_console_log_opt_in: Option<bool>,
+
+    /// How long new recordings are kept: `30d`, `90d`, `1y` or `5y`; `5y` when unset, as self-hosted PostHog.
+    pub session_recording_retention_period: Option<String>,
+
+    /// Days logs are kept: 14, or a multiple of 30 up to 2580; 14 when unset, as in PostHog.
+    pub logs_retention_days: Option<i64>,
 }
 
 /// One event as an SDK sent it.
@@ -394,6 +400,9 @@ pub struct Recording {
 
     /// When the last block arrived; Unix time in milliseconds. A recording is ongoing for 5 minutes after.
     pub received_ms: i64,
+
+    /// Days it's kept: its project's period when its first block arrived; unset before retention existed.
+    pub retention_period_days: Option<i64>,
 }
 
 /// One request's events of a recording: gzipped JSON lines of `[windowId, event]`.

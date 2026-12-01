@@ -17,6 +17,8 @@ exceptions. `src/logs/mod.rs` adapts capture-logs (`rust/capture-logs`, same
 notice): token rules, body decoding and the log row. `src/replay/mod.rs` adapts
 capture's recordings rules (`rust/capture`) and the replay ingestion's block
 summary and activity segmenter (`nodejs/src/ingestion/pipelines/sessionreplay/`).
+`src/retention.rs` adapts the retention periods and the recordings list's expiry
+(`posthog/session_recordings/data_retention.py`, `posthog/models/team/logs_retention.py`).
 Nothing comes from
 PostHog's `ee/` directory, which is not under this license.
 

@@ -57,12 +57,23 @@ enum Write {
     Logs(Vec<LogRecord>),
     Recording(Box<crate::replay::Snapshot>),
     DeleteRecordings(uuid::Uuid, Vec<String>),
+    /// A batch of the project's logs from before `before_us`.
+    ExpireLogs {
+        project: uuid::Uuid,
+        before_us: i64,
+    },
+    /// A batch of the project's recordings expired at `now_ms`.
+    ExpireRecordings {
+        project: uuid::Uuid,
+        default_days: i64,
+        now_ms: i64,
+    },
 }
 
-/// A write, and the request waiting to hear it was stored.
+/// A write, and the request waiting to hear it was stored and how many rows it deleted.
 struct Job {
     write: Write,
-    stored: oneshot::Sender<Result<(), QueueFull>>,
+    stored: oneshot::Sender<Result<u64, QueueFull>>,
 }
 
 /// Requests waiting for the writer; more answer 503.
@@ -134,7 +145,7 @@ impl EventWriter {
         if rows.is_empty() {
             return Ok(());
         }
-        self.job(Write::Logs(rows)).await
+        self.job(Write::Logs(rows)).await.map(drop)
     }
 
     /// Writes a recording's block between event batches and waits until it is stored.
@@ -142,7 +153,9 @@ impl EventWriter {
         &self,
         snapshot: crate::replay::Snapshot,
     ) -> Result<(), QueueFull> {
-        self.job(Write::Recording(Box::new(snapshot))).await
+        self.job(Write::Recording(Box::new(snapshot)))
+            .await
+            .map(drop)
     }
 
     /// Deletes recordings between event batches, so a delete never races a block being written.
@@ -154,13 +167,47 @@ impl EventWriter {
         if sessions.is_empty() {
             return Ok(());
         }
-        self.job(Write::DeleteRecordings(project, sessions)).await
+        self.job(Write::DeleteRecordings(project, sessions))
+            .await
+            .map(drop)
     }
 
-    async fn job(&self, write: Write) -> Result<(), QueueFull> {
+    /// Deletes up to [`LOGS_BATCH`](crate::retention::LOGS_BATCH) of the project's logs from
+    /// before `before_us`, oldest first; returns how many. Waits for room in the queue.
+    pub async fn expire_logs(&self, project: uuid::Uuid, before_us: i64) -> Result<u64, QueueFull> {
+        self.queued_job(Write::ExpireLogs { project, before_us })
+            .await
+    }
+
+    /// Deletes up to [`RECORDINGS_BATCH`](crate::retention::RECORDINGS_BATCH) of the project's
+    /// recordings expired at `now_ms`; returns how many. Waits for room in the queue.
+    pub async fn expire_recordings(
+        &self,
+        project: uuid::Uuid,
+        default_days: i64,
+        now_ms: i64,
+    ) -> Result<u64, QueueFull> {
+        self.queued_job(Write::ExpireRecordings {
+            project,
+            default_days,
+            now_ms,
+        })
+        .await
+    }
+
+    async fn job(&self, write: Write) -> Result<u64, QueueFull> {
         let (stored, done) = oneshot::channel();
         self.jobs
             .try_send(Job { write, stored })
+            .map_err(|_| QueueFull)?;
+        done.await.unwrap_or(Err(QueueFull))
+    }
+
+    async fn queued_job(&self, write: Write) -> Result<u64, QueueFull> {
+        let (stored, done) = oneshot::channel();
+        self.jobs
+            .send(Job { write, stored })
+            .await
             .map_err(|_| QueueFull)?;
         done.await.unwrap_or(Err(QueueFull))
     }
@@ -199,9 +246,9 @@ pub async fn recover(db: &mut toasty::Db, dir: &Path) -> anyhow::Result<usize> {
     Ok(fresh.len())
 }
 
-/// Writes event batches in order, and log requests between them. A failed batch is retried with
-/// backoff, never dropped, so a full queue makes intake answer 503 meanwhile; after [`ATTEMPTS`]
-/// it's written one event at a time.
+/// Writes event batches in order, and jobs between them: a job goes first, then the events waiting,
+/// so neither starves the other. A failed batch is retried with backoff, never dropped, so a full
+/// queue makes intake answer 503 meanwhile; after [`ATTEMPTS`] it's written one event at a time.
 async fn run(
     mut db: toasty::Db,
     mut receiver: mpsc::Receiver<Queued>,
@@ -215,6 +262,15 @@ async fn run(
             Some(job) = jobs.recv() => {
                 let stored = write_job(&mut db, &job.write).await;
                 let _ = job.stored.send(stored);
+                while batch.len() < MAX_BATCH
+                    && let Ok(queued) = receiver.try_recv()
+                {
+                    batch.push(queued);
+                }
+                if !batch.is_empty() {
+                    write_events(&mut db, &batch, spool.as_deref()).await;
+                    batch.clear();
+                }
             }
             count = receiver.recv_many(&mut batch, MAX_BATCH) => {
                 if count == 0 {
@@ -256,20 +312,39 @@ async fn write_events(db: &mut toasty::Db, batch: &[Queued], spool: Option<&Mute
 /// Tries of a job before it's refused, so the SDK sends it again later.
 const JOB_ATTEMPTS: u32 = 3;
 
-async fn write_job(db: &mut toasty::Db, write: &Write) -> Result<(), QueueFull> {
+async fn write_job(db: &mut toasty::Db, write: &Write) -> Result<u64, QueueFull> {
     let mut delay = Duration::from_millis(100);
     for attempt in 1..=JOB_ATTEMPTS {
         let result = match write {
-            Write::Logs(rows) => crate::logs::store(db, rows).await,
-            Write::Recording(snapshot) => crate::replay::store(db, snapshot).await,
+            Write::Logs(rows) => crate::logs::store(db, rows).await.map(|()| 0),
+            Write::Recording(snapshot) => crate::replay::store(db, snapshot).await.map(|()| 0),
             Write::DeleteRecordings(project, sessions) => {
-                crate::replay::delete(db, *project, sessions).await
+                crate::replay::delete(db, *project, sessions)
+                    .await
+                    .map(|()| sessions.len() as u64)
+            }
+            Write::ExpireLogs { project, before_us } => {
+                crate::logs::expire(db, *project, *before_us, crate::retention::LOGS_BATCH).await
+            }
+            Write::ExpireRecordings {
+                project,
+                default_days,
+                now_ms,
+            } => {
+                crate::replay::expire(
+                    db,
+                    *project,
+                    *default_days,
+                    *now_ms,
+                    crate::retention::RECORDINGS_BATCH,
+                )
+                .await
             }
         };
         match result {
-            Ok(()) => return Ok(()),
+            Ok(count) => return Ok(count),
             Err(error) => {
-                tracing::error!(%error, attempt, "storing logs or a recording failed");
+                tracing::error!(%error, attempt, "a writer job failed");
                 if attempt < JOB_ATTEMPTS {
                     tokio::time::sleep(delay).await;
                     delay *= 2;
@@ -377,4 +452,80 @@ fn with_issue(properties: &str, issue: uuid::Uuid) -> String {
         serde_json::Value::String(issue.to_string()),
     );
     serde_json::Value::Object(object).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    fn log_row() -> LogRecord {
+        LogRecord {
+            uuid: uuid::Uuid::now_v7(),
+            project_id: uuid::Uuid::nil(),
+            timestamp_us: 0,
+            observed_us: 0,
+            body: "line".into(),
+            severity_text: "info".into(),
+            severity_number: 9,
+            service_name: String::new(),
+            attributes: "{}".into(),
+            resource_attributes: "{}".into(),
+            resource_fingerprint: String::new(),
+            instrumentation_scope: String::new(),
+            event_name: String::new(),
+            trace_id: String::new(),
+            span_id: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn jobs_without_pause_leave_events_their_turn() {
+        let db = crate::db::open("turso::memory:").await.unwrap();
+        let (writer, _task) = EventWriter::start(db.clone(), 10);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut senders = Vec::new();
+        for _ in 0..4 {
+            let (writer, stop) = (writer.clone(), stop.clone());
+            senders.push(tokio::spawn(async move {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = writer.store_logs(vec![log_row()]).await;
+                }
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let uuid = uuid::Uuid::now_v7();
+        writer
+            .try_send_all(vec![NewEvent {
+                uuid,
+                project_id: uuid::Uuid::nil(),
+                event: "$pageview".into(),
+                distinct_id: "d".into(),
+                timestamp_ms: 0,
+                received_at_ms: 0,
+                properties: "{}".into(),
+                ip: None,
+                person: PersonStep::Personless,
+                exception: None,
+            }])
+            .unwrap();
+        let stored = tokio::time::timeout(Duration::from_secs(5), async {
+            while Event::filter_by_uuid(uuid)
+                .first()
+                .exec(&mut db.clone())
+                .await
+                .unwrap()
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        stop.store(true, Ordering::Relaxed);
+        for sender in senders {
+            sender.await.unwrap();
+        }
+        assert!(stored.is_ok(), "the event waited behind the jobs");
+    }
 }

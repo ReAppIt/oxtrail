@@ -23,6 +23,7 @@ use crate::models::{PersonDistinctId, Project, RecordingView};
 use crate::query::dates::{DateRangeInput, Interval, Range};
 use crate::query::filters::Sql;
 use crate::query::{Failure, QueryError};
+use crate::retention;
 
 const DEFAULT_LIMIT: i64 = 50;
 /// A recording is ongoing while blocks arrived this recently.
@@ -148,20 +149,24 @@ fn query_from_parameters(raw: Option<&str>) -> Result<RecordingsQuery, QueryErro
         .map_err(|error| QueryError::new(format!("The recordings query isn't valid: {error}")))
 }
 
-/// The `ORDER BY` expression for `order`.
-fn order_expression(order: &str) -> Option<&'static str> {
-    Some(match order {
-        "start_time" | "recording_ttl" => "r.start_ms",
-        "duration" | "recording_duration" => "(r.end_ms - r.start_ms)",
-        "active_seconds" => "r.active_ms",
-        "inactive_seconds" => "((r.end_ms - r.start_ms) - r.active_ms)",
-        "console_error_count" => "r.console_error_count",
-        "click_count" => "r.click_count",
-        "keypress_count" => "r.keypress_count",
-        "mouse_activity_count" => "r.mouse_activity_count",
-        "activity_score" => ACTIVITY_SCORE,
-        _ => return None,
-    })
+/// The `ORDER BY` expression for `order`; unstamped recordings expire after `default_days`.
+fn order_expression(order: &str, default_days: i64) -> Option<String> {
+    Some(
+        match order {
+            "start_time" => "r.start_ms",
+            "recording_ttl" => return Some(retention::expiry_sql(default_days)),
+            "duration" | "recording_duration" => "(r.end_ms - r.start_ms)",
+            "active_seconds" => "r.active_ms",
+            "inactive_seconds" => "((r.end_ms - r.start_ms) - r.active_ms)",
+            "console_error_count" => "r.console_error_count",
+            "click_count" => "r.click_count",
+            "keypress_count" => "r.keypress_count",
+            "mouse_activity_count" => "r.mouse_activity_count",
+            "activity_score" => ACTIVITY_SCORE,
+            _ => return None,
+        }
+        .to_owned(),
+    )
 }
 
 /// PostHog's activity score, 0 to 100.
@@ -212,10 +217,11 @@ struct Cursor {
     secondary_value: String,
 }
 
-/// One page of recordings: `{results, has_next, next_cursor?}`. `viewer` marks what they have watched.
+/// One page of recordings kept at this time: `{results, has_next, next_cursor?}`. `viewer` marks
+/// what they have watched.
 pub async fn run(
     db: &toasty::Db,
-    project: uuid::Uuid,
+    project: &Project,
     query: &RecordingsQuery,
     viewer: Option<uuid::Uuid>,
 ) -> Result<Value, Failure> {
@@ -236,8 +242,9 @@ pub async fn run(
     {
         return Err(QueryError::new("The query kind must be RecordingsQuery.").into());
     }
+    let default_days = retention::project_recording_days(project);
     let order = query.order.as_deref().unwrap_or("start_time");
-    let order_by = order_expression(order)
+    let order_by = order_expression(order, default_days)
         .ok_or_else(|| QueryError::new(format!("Recordings can't be ordered by {order:?}.")))?;
     let ascending = match query.order_direction.as_deref() {
         None | Some("DESC") => false,
@@ -251,8 +258,16 @@ pub async fn run(
     };
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT).max(1);
 
-    let mut sql = Sql::new(project);
-    let mut conditions = vec!["r.project_id = ?1".to_owned()];
+    let now = now_ms();
+    let mut sql = Sql::new(project.id);
+    let mut conditions = vec![
+        "r.project_id = ?1".to_owned(),
+        format!(
+            "{} >= {}",
+            retention::expiry_sql(default_days),
+            sql.binds.int(now)
+        ),
+    ];
     match &query.session_ids {
         Some(ids) if ids.is_empty() => return Ok(json!({ "results": [], "has_next": false })),
         Some(ids) => {
@@ -336,19 +351,20 @@ pub async fn run(
         offset = query.offset.unwrap_or(0).max(0);
     }
     let statement = format!(
-        "SELECT {COLUMNS}, CAST({order_by} AS REAL) FROM {FROM} WHERE {} \
+        "SELECT {COLUMNS}, CAST(coalesce(r.retention_period_days, {default_days}) AS INTEGER), \
+         CAST({order_by} AS REAL) FROM {FROM} WHERE {} \
          ORDER BY {order_by} {direction}, r.session_id {direction} LIMIT {} OFFSET {offset}",
         conditions.join(" AND "),
         limit + 1
     );
     let mut types = COLUMN_TYPES.to_vec();
-    types.push(Type::F64);
+    types.extend([Type::I64, Type::F64]);
     let mut rows = sql.binds.query(db, &statement, &types).await?;
     let has_next = rows.len() as i64 > limit;
     rows.truncate(limit as usize);
 
     let sessions: Vec<String> = rows.iter().map(|row| row.text(0)).collect();
-    let views = views(db, project, &sessions).await?;
+    let views = views(db, project.id, &sessions).await?;
     let mut results = Vec::with_capacity(rows.len());
     for row in &rows {
         let session = row.text(0);
@@ -360,7 +376,7 @@ pub async fn run(
             .filter(|(_, user, _)| Some(*user) != viewer)
             .map(|(_, _, email)| email.as_str())
             .collect();
-        let mut recording = recording_json(db, project, row).await?;
+        let mut recording = recording_json(db, project.id, row, now).await?;
         recording["viewed"] = json!(viewed);
         recording["viewers"] = json!(viewers);
         results.push(recording);
@@ -371,7 +387,7 @@ pub async fn run(
         && let Some(last) = rows.last()
     {
         let cursor = Cursor {
-            order_value: last.float(COLUMN_TYPES.len()).unwrap_or_default(),
+            order_value: last.float(COLUMN_TYPES.len() + 1).unwrap_or_default(),
             secondary_value: last.text(0),
         };
         answer["next_cursor"] = json!(
@@ -407,7 +423,13 @@ async fn views(
         .collect())
 }
 
-async fn recording_json(db: &toasty::Db, project: uuid::Uuid, row: &Row) -> toasty::Result<Value> {
+/// A recording as PostHog's list shows it; `row` is [`COLUMNS`] then its retention in days.
+async fn recording_json(
+    db: &toasty::Db,
+    project: uuid::Uuid,
+    row: &Row,
+    now: i64,
+) -> toasty::Result<Value> {
     let distinct_id = row.text(1);
     let (start, end) = (row.int(2), row.int(3));
     let duration = (end - start) / 1000;
@@ -460,6 +482,8 @@ async fn recording_json(db: &toasty::Db, project: uuid::Uuid, row: &Row) -> toas
         }
     };
     let start_url = row.text(4).chars().take(512).collect::<String>();
+    let retention_days = row.int(COLUMN_TYPES.len());
+    let expiry = retention::expiry_ms(start, retention_days);
     Ok(json!({
         "id": row.text(0),
         "distinct_id": distinct_id,
@@ -478,12 +502,12 @@ async fn recording_json(db: &toasty::Db, project: uuid::Uuid, row: &Row) -> toas
         "console_error_count": errors,
         "start_url": if start_url.is_empty() { Value::Null } else { Value::String(start_url) },
         "person": person,
-        "retention_period_days": null,
-        "expiry_time": null,
-        "recording_ttl": null,
+        "retention_period_days": retention_days,
+        "expiry_time": iso(expiry),
+        "recording_ttl": retention::days_left(expiry, now),
         "snapshot_source": row.text(14),
         "snapshot_library": text_or_null(15),
-        "ongoing": row.int(16) >= now_ms() - ONGOING_MS,
+        "ongoing": row.int(16) >= now - ONGOING_MS,
         "activity_score": activity_score,
         "external_references": [],
         "matches_filters": true,
@@ -506,7 +530,7 @@ async fn list(
         Ok(query) => query,
         Err(error) => return Failure::from(error).into_response(),
     };
-    match run(&state.db, project.id, &query, Some(user.id)).await {
+    match run(&state.db, &project, &query, Some(user.id)).await {
         Ok(mut answer) => {
             answer["version"] = json!(4);
             Json(answer).into_response()
@@ -526,7 +550,7 @@ async fn find(
         session_ids: Some(vec![session.to_owned()]),
         ..Default::default()
     };
-    let mut answer = run(&state.db, project.id, &query, Some(viewer)).await?;
+    let mut answer = run(&state.db, project, &query, Some(viewer)).await?;
     Ok(match answer["results"].as_array_mut().and_then(Vec::pop) {
         Some(mut recording) => {
             recording["activity_score"] = Value::Null;
@@ -571,7 +595,7 @@ async fn update(
     if body.viewed.is_none() && body.analyzed.is_none() {
         return invalid("Send viewed or analyzed.");
     }
-    match exists(&state, project.id, &session).await {
+    match exists(&state, &project, &session).await {
         Ok(true) => {}
         Ok(false) => return not_found(),
         Err(error) => return unavailable(error),
@@ -603,15 +627,19 @@ async fn update(
     Json(json!({ "success": true })).into_response()
 }
 
-async fn exists(state: &AppState, project: uuid::Uuid, session: &str) -> toasty::Result<bool> {
+/// Whether the project has this recording and keeps it at this time.
+async fn exists(state: &AppState, project: &Project, session: &str) -> toasty::Result<bool> {
     let mut db = state.db.clone();
-    Ok(
-        crate::models::Recording::filter_by_project_id_and_session_id(project, session)
-            .first()
-            .exec(&mut db)
-            .await?
-            .is_some(),
-    )
+    let found = crate::models::Recording::filter_by_project_id_and_session_id(project.id, session)
+        .first()
+        .exec(&mut db)
+        .await?;
+    Ok(found.is_some_and(|recording| {
+        let days = recording
+            .retention_period_days
+            .unwrap_or_else(|| retention::project_recording_days(project));
+        retention::expiry_ms(recording.start_ms, days) >= now_ms()
+    }))
 }
 
 async fn delete(
@@ -655,7 +683,7 @@ async fn bulk_delete(
     let mut found = Vec::new();
     let mut missing = Vec::new();
     for session in body.session_recording_ids {
-        match exists(&state, project.id, &session).await {
+        match exists(&state, &project, &session).await {
             Ok(true) => found.push(session),
             Ok(false) => missing.push(session),
             Err(error) => return unavailable(error),
@@ -736,16 +764,17 @@ async fn snapshots(
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.as_str())
     };
+    match exists(&state, &project, &session).await {
+        Ok(true) => {}
+        Ok(false) => return not_found(),
+        Err(error) => return unavailable(error),
+    }
     let blocks = match blocks(&state.db, project.id, &session).await {
         Ok(blocks) => blocks,
         Err(error) => return unavailable(error),
     };
     match parameter("source") {
         None => {
-            if blocks.is_empty() && !matches!(exists(&state, project.id, &session).await, Ok(true))
-            {
-                return not_found();
-            }
             let sources: Vec<Value> = blocks
                 .iter()
                 .enumerate()
@@ -853,6 +882,11 @@ async fn console_logs(
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(0);
 
+    match exists(&state, &project, &session).await {
+        Ok(true) => {}
+        Ok(false) => return not_found(),
+        Err(error) => return unavailable(error),
+    }
     let blocks = match blocks(&state.db, project.id, &session).await {
         Ok(blocks) if !blocks.is_empty() => blocks,
         Ok(_) => return not_found(),

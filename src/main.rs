@@ -2,7 +2,7 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use oxtrail::config::Config;
 use oxtrail::intake::writer::{self, EventWriter};
-use oxtrail::{db, http, projects};
+use oxtrail::{db, http, projects, retention};
 use tracing_subscriber::EnvFilter;
 
 /// Events waiting to be written before intake answers 503.
@@ -86,6 +86,7 @@ async fn serve(config: Config, db: toasty::Db) -> anyhow::Result<()> {
         );
     }
     let (events, writer) = EventWriter::start_spooled(db.clone(), QUEUE_CAPACITY, &spool)?;
+    let retention = retention::start(db.clone(), events.clone());
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(listen = %config.listen, "oxtrail started");
     let mut state = http::AppState::new(db, events);
@@ -97,7 +98,9 @@ async fn serve(config: Config, db: toasty::Db) -> anyhow::Result<()> {
     )
     .with_graceful_shutdown(shutdown_signal())
     .await?;
-    // The router and its writer handles are gone now, so the writer drains its queue and stops.
+    retention.abort();
+    let _ = retention.await;
+    // No writer handle is left now, so the writer drains its queue, jobs included, and stops.
     writer.await?;
     Ok(())
 }

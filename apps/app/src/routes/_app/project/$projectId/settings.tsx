@@ -1,9 +1,10 @@
 import { Checkbox } from "@oxtrail/ui/components/checkbox";
 import { Label } from "@oxtrail/ui/components/label";
+import { NativeSelect, NativeSelectOption } from "@oxtrail/ui/components/native-select";
 import { createFileRoute, getRouteApi, useRouter } from "@tanstack/react-router";
 import { useState } from "react";
 
-import { type Project, api } from "@/lib/api";
+import { type Project, type RecordingRetention, api } from "@/lib/api";
 
 const project = getRouteApi("/_app/project/$projectId");
 
@@ -45,7 +46,7 @@ function Settings() {
           {`new PostHog("${current.api_token}", { host: "${host}" });`}
         </pre>
       </section>
-      <Replay project={current} />
+      <Switches project={current} />
       {current.sentry_number ? (
         <section aria-labelledby="sentry">
           <h2 id="sentry" className="text-lg font-semibold">
@@ -64,10 +65,31 @@ function Settings() {
   );
 }
 
-/** The project's session replay switches, saved as they change. */
-function Replay({ project: current }: { project: Project }) {
+const RECORDING_RETENTION: { value: RecordingRetention; label: string }[] = [
+  { value: "30d", label: "30 days" },
+  { value: "90d", label: "90 days" },
+  { value: "1y", label: "1 year" },
+  { value: "5y", label: "5 years" },
+];
+
+/** PostHog's logs retention presets; the API takes 14 or any multiple of 30 up to 2580. */
+const LOGS_RETENTION_DAYS = [14, 30, 90, 360];
+
+/** PostHog's `logsRetentionDaysLabel`. */
+function logsRetentionLabel(days: number) {
+  if (days === 360) return "1 year (360 days)";
+  if (days % 30 === 0 && days / 30 > 12) return `${days / 30} months (${days} days)`;
+  return `${days} days`;
+}
+
+/** Session replay and logs settings, saved as they change; one status line reports both. */
+function Switches({ project: current }: { project: Project }) {
   const router = useRouter();
   const [status, setStatus] = useState("");
+  const logsDays = current.logs_settings?.retention_days ?? 14;
+  const logsOptions = LOGS_RETENTION_DAYS.includes(logsDays)
+    ? LOGS_RETENTION_DAYS
+    : [...LOGS_RETENTION_DAYS, logsDays].sort((a, b) => a - b);
 
   async function change(changes: Parameters<typeof api.updateProject>[1]) {
     setStatus("Saving…");
@@ -81,36 +103,86 @@ function Replay({ project: current }: { project: Project }) {
   }
 
   return (
-    <section aria-labelledby="replay">
-      <h2 id="replay" className="text-lg font-semibold">
-        Session replay
-      </h2>
-      <p className="mt-1 text-sm text-muted-foreground">
-        PostHog's SDKs record sessions when this is on: posthog-js records the page, the mobile SDKs
-        send screenshots when their own session replay option is on too.
-      </p>
-      <div className="mt-3 grid gap-3">
-        <div className="flex items-center gap-2">
-          <Checkbox
-            id="record-sessions"
-            checked={current.session_recording_opt_in}
-            onCheckedChange={(checked) => void change({ session_recording_opt_in: checked })}
-          />
-          <Label htmlFor="record-sessions">Record sessions</Label>
+    <>
+      <section aria-labelledby="replay">
+        <h2 id="replay" className="text-lg font-semibold">
+          Session replay
+        </h2>
+        <p className="mt-1 text-sm text-muted-foreground">
+          PostHog's SDKs record sessions when this is on: posthog-js records the page, the mobile
+          SDKs send screenshots when their own session replay option is on too.
+        </p>
+        <div className="mt-3 grid gap-3">
+          <div className="flex items-center gap-2">
+            <Checkbox
+              id="record-sessions"
+              checked={current.session_recording_opt_in}
+              onCheckedChange={(checked) => void change({ session_recording_opt_in: checked })}
+            />
+            <Label htmlFor="record-sessions">Record sessions</Label>
+          </div>
+          <div className="flex items-center gap-2">
+            <Checkbox
+              id="record-console"
+              checked={current.capture_console_log_opt_in}
+              onCheckedChange={(checked) => void change({ capture_console_log_opt_in: checked })}
+            />
+            <Label htmlFor="record-console">Keep browser console logs in recordings</Label>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Label htmlFor="recording-retention">Keep recordings for</Label>
+            <NativeSelect
+              id="recording-retention"
+              value={current.session_recording_retention_period}
+              onChange={(event) =>
+                void change({
+                  session_recording_retention_period: event.target.value as RecordingRetention,
+                })
+              }
+              className="w-32"
+            >
+              {RECORDING_RETENTION.map(({ value, label }) => (
+                <NativeSelectOption key={value} value={value}>
+                  {label}
+                </NativeSelectOption>
+              ))}
+            </NativeSelect>
+          </div>
         </div>
-        <div className="flex items-center gap-2">
-          <Checkbox
-            id="record-console"
-            checked={current.capture_console_log_opt_in}
-            onCheckedChange={(checked) => void change({ capture_console_log_opt_in: checked })}
-          />
-          <Label htmlFor="record-console">Keep browser console logs in recordings</Label>
+        <p className="mt-2 text-sm text-muted-foreground">
+          A recording keeps the period it started with, counted from the start of its day (UTC).
+          Oxtrail deletes it, with its views, within an hour of that.
+        </p>
+      </section>
+      <section aria-labelledby="logs">
+        <h2 id="logs" className="text-lg font-semibold">
+          Logs
+        </h2>
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <Label htmlFor="logs-retention">Keep logs for</Label>
+          <NativeSelect
+            id="logs-retention"
+            value={String(logsDays)}
+            onChange={(event) =>
+              void change({ logs_settings: { retention_days: Number(event.target.value) } })
+            }
+            className="w-48"
+          >
+            {logsOptions.map((days) => (
+              <NativeSelectOption key={days} value={String(days)}>
+                {logsRetentionLabel(days)}
+              </NativeSelectOption>
+            ))}
+          </NativeSelect>
         </div>
-      </div>
-      <p role="status" className="mt-2 text-sm text-muted-foreground">
-        {status}
-      </p>
-    </section>
+        <p className="mt-2 text-sm text-muted-foreground">
+          Oxtrail deletes logs older than this every hour, including logs it took before a change.
+        </p>
+        <p role="status" className="mt-2 text-sm text-muted-foreground">
+          {status}
+        </p>
+      </section>
+    </>
   );
 }
 
