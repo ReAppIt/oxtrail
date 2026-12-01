@@ -129,11 +129,16 @@ OXTRAIL_HOST=http://localhost:8000 OXTRAIL_TOKEN=phc_... vp -C examples/node run
 VITE_OXTRAIL_HOST=http://localhost:8000 VITE_OXTRAIL_TOKEN=phc_... vp -C examples/react dev
 # posthog-ios, built for macOS (no simulator): the shop's features run once
 OXTRAIL_HOST=http://localhost:8000 OXTRAIL_TOKEN=phc_... swift run --package-path examples/ios shop-runner
+# posthog-android: the app's screen tapped through on the JVM by Robolectric (no emulator)
+cd examples/android && OXTRAIL_HOST=http://localhost:8000 OXTRAIL_TOKEN=phc_... ./gradlew :app:testDebugUnitTest
 ```
 
 The mobile examples keep what the app does in shared code (`ShopFeatures` for
-iOS), so a headless runner drives it today and the app itself on a simulator
-or emulator later, for session replay.
+iOS, `Shop` for Android), so a headless runner drives it today and the app
+itself on a simulator or emulator later, for session replay. The Android
+example needs JDK 21 and the Android SDK (`ANDROID_HOME`, or `sdk.dir` in
+`examples/android/local.properties`); on an emulator it reaches Oxtrail at
+`http://10.0.2.2:8000`, or wherever `-PoxtrailHost=` says.
 
 The portal checks run each example and then find what it sent in the
 dashboard.
@@ -161,7 +166,8 @@ its dashboard in Chromium with Playwright, starting with the first sign-up. CI
 builds the image and starts it from `compose.yaml` (with
 `tests/e2e/compose.ci.yaml` on top), then points them at it through
 `OXTRAIL_E2E_URL`. Without that variable they start the binary in
-`target/debug`:
+`target/debug`. The iOS check runs on macOS only, and the Android one where
+the Android SDK is:
 
 ```bash
 docker build --tag oxtrail:ci .
