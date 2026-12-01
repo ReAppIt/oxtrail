@@ -13,7 +13,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::clock::now_ms;
 use crate::http::AppState;
@@ -282,8 +282,37 @@ async fn log_out(State(state): State<AppState>, headers: HeaderMap) -> Response 
         .into_response()
 }
 
-async fn me(CurrentUser(user): CurrentUser) -> Json<UserJson> {
-    Json(UserJson::from(&user))
+/// The signed-in user, with the organization and current project PostHog's MCP server reads.
+async fn me(CurrentUser(user): CurrentUser, State(state): State<AppState>) -> Response {
+    let mut db = state.db.clone();
+    let projects = match crate::projects::list(&mut db).await {
+        Ok(projects) => projects,
+        Err(error) => return unavailable(error),
+    };
+    let team = projects.first().map(|project| {
+        json!({
+            "id": project.id,
+            "uuid": project.id,
+            "name": project.name,
+            "timezone": "UTC",
+            "organization": crate::organization::ID,
+        })
+    });
+    let mut body = serde_json::to_value(UserJson::from(&user)).unwrap_or_default();
+    if let Some(object) = body.as_object_mut() {
+        object.insert("uuid".into(), json!(user.id));
+        object.insert("distinct_id".into(), json!(user.id.to_string()));
+        object.insert("first_name".into(), json!(user.name));
+        object.insert("last_name".into(), json!(""));
+        object.insert("is_staff".into(), json!(false));
+        object.insert("organization".into(), crate::organization::json());
+        object.insert(
+            "organizations".into(),
+            json!([crate::organization::basic_json()]),
+        );
+        object.insert("team".into(), team.unwrap_or(Value::Null));
+    }
+    Json(body).into_response()
 }
 
 async fn signed_in(

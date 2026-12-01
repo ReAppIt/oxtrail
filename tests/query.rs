@@ -419,7 +419,11 @@ async fn event_and_property_names() {
             .collect()
     };
 
-    let events = get(format!("/api/projects/{}/event_definitions/", setup.project)).await;
+    let events = get(format!(
+        "/api/projects/{}/event_definitions/",
+        setup.project
+    ))
+    .await;
     let mut seen = names(&events);
     seen.sort();
     assert_eq!(seen, ["$identify", "$pageview", "signed_up"]);

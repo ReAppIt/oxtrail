@@ -308,3 +308,87 @@ async fn personal_api_keys_sign_requests_in() {
         StatusCode::UNAUTHORIZED
     );
 }
+
+#[tokio::test]
+async fn what_posthogs_mcp_server_reads_first() {
+    let app = app().await;
+    let ann = sign_up(&app, "ann@example.com", None).await.1.unwrap();
+    let (_, _, key) = call(
+        &app,
+        Method::POST,
+        "/api/personal_api_keys/",
+        Some(&ann),
+        Some(json!({ "label": "MCP" })),
+    )
+    .await;
+    let key = key["value"].as_str().unwrap().to_owned();
+    let (_, _, project) = call(
+        &app,
+        Method::POST,
+        "/api/projects/",
+        Some(&ann),
+        Some(json!({ "name": "Shop" })),
+    )
+    .await;
+
+    let (status, _, me) = call(&app, Method::GET, "/api/users/@me/", Some(&key), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(me["distinct_id"], me["id"]);
+    assert_eq!(me["team"]["id"], project["id"]);
+    let organization = me["organization"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(me["organizations"][0]["id"], organization.as_str());
+
+    let (status, _, current) = call(
+        &app,
+        Method::GET,
+        "/api/personal_api_keys/@current",
+        Some(&key),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(current["scopes"], json!(["*"]));
+    assert_eq!(current["scoped_teams"], Value::Null);
+    assert_eq!(
+        call(
+            &app,
+            Method::GET,
+            "/api/personal_api_keys/@current",
+            Some(&ann),
+            None
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND,
+        "a session isn't a key"
+    );
+
+    let (_, _, organizations) =
+        call(&app, Method::GET, "/api/organizations/", Some(&key), None).await;
+    assert_eq!(organizations["results"][0]["id"], organization.as_str());
+    let (_, _, projects) = call(
+        &app,
+        Method::GET,
+        &format!("/api/organizations/{organization}/projects/"),
+        Some(&key),
+        None,
+    )
+    .await;
+    assert_eq!(projects["results"][0]["id"], project["id"]);
+    assert_eq!(
+        projects["results"][0]["test_account_filters_default_checked"],
+        false
+    );
+    assert_eq!(
+        call(
+            &app,
+            Method::GET,
+            "/api/organizations/@current/",
+            Some(&key),
+            None
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+}

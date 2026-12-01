@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use crate::auth::{CurrentUser, problem};
 use crate::http::AppState;
 use crate::models::{PersonDistinctId, Project};
-use crate::projects;
+use crate::{organization, projects};
 use rows::{Row, cursor_after, iso};
 
 const DEFAULT_LIMIT: usize = 100;
@@ -23,6 +23,12 @@ const MAX_LIMIT: usize = 500;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route("/api/organizations/", get(list_organizations))
+        .route("/api/organizations/{organization}/", get(get_organization))
+        .route(
+            "/api/organizations/{organization}/projects/",
+            get(list_projects_of_organization),
+        )
         .route("/api/projects/", get(list_projects).post(create_project))
         .route("/api/projects/{project}/", get(get_project))
         .route("/api/projects/{project}/events/", get(list_events))
@@ -38,13 +44,52 @@ pub fn routes() -> Router<AppState> {
         )
 }
 
-fn project_json(project: &Project) -> Value {
+/// A project, with the PostHog fields its MCP server reads; projects have no timezone setting yet.
+pub(crate) fn project_json(project: &Project) -> Value {
     json!({
         "id": project.id,
+        "uuid": project.id,
+        "organization": organization::ID,
         "name": project.name,
         "api_token": project.api_token,
+        "timezone": "UTC",
+        "week_start_day": 0,
+        "test_account_filters": [],
+        "test_account_filters_default_checked": false,
         "created_at": iso(project.created_at_ms),
     })
+}
+
+async fn list_organizations(_: CurrentUser) -> Json<Value> {
+    Json(json!({ "results": [organization::basic_json()], "next": null }))
+}
+
+async fn get_organization(_: CurrentUser, Path(id): Path<String>) -> Response {
+    if organization::matches(&id) {
+        Json(organization::json()).into_response()
+    } else {
+        problem(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "There is no such organization.",
+        )
+    }
+}
+
+async fn list_projects_of_organization(
+    user: CurrentUser,
+    state: State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    if organization::matches(&id) {
+        list_projects(user, state).await
+    } else {
+        problem(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "There is no such organization.",
+        )
+    }
 }
 
 async fn list_projects(_: CurrentUser, State(state): State<AppState>) -> Response {

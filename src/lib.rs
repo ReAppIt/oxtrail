@@ -8,6 +8,7 @@ pub mod db;
 pub mod http;
 pub mod intake;
 pub mod models;
+pub mod organization;
 pub mod persons;
 pub mod projects;
 pub mod query;

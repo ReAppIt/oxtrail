@@ -112,10 +112,12 @@ need a session.
 | `POST /api/signup`, `POST /api/login`, `POST /api/logout` | Sign-up, sign-in, sign-out |
 | `GET /api/users/@me/`, `GET /api/users/` | The signed-in user; everyone who can sign in |
 | `GET`, `POST /api/invites/`, `DELETE /api/invites/:id/` | Invitations (admins) |
-| `GET`, `POST /api/personal_api_keys/`, `DELETE .../:id/` | Your personal API keys |
+| `GET`, `POST /api/personal_api_keys/`, `DELETE .../:id/`, `GET .../@current` | Your personal API keys; the one signing this request |
+| `GET /api/organizations/`, `.../:id/`, `.../:id/projects/` | The instance's one organization and its projects |
 | `GET`, `POST /api/projects/` | List and create projects |
 | `GET /api/projects/:id/events/` | Events, newest first; `event`, `distinct_id`, `person_id`, `after` and `before` filters |
 | `GET /api/projects/:id/persons/`, `.../persons/:id/` | Persons, newest first, with `search` |
+| `GET /api/projects/:id/event_definitions/`, `.../property_definitions/` | Event and property names seen |
 | `POST /api/projects/:id/query/` | PostHog's typed queries; `TrendsQuery` for now ([docs/compat/query.md](docs/compat/query.md)) |
 
 ## Examples
