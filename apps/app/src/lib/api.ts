@@ -48,7 +48,14 @@ export type ApiKey = {
   value?: string;
 };
 
-export type Project = { id: string; name: string; api_token: string; created_at: string };
+export type Project = {
+  id: string;
+  name: string;
+  api_token: string;
+  created_at: string;
+  /** The project's number in Sentry DSNs. */
+  sentry_number: number | null;
+};
 
 export type Page<T> = { results: T[]; next: string | null };
 
@@ -156,6 +163,38 @@ export type Dashboard = {
   tiles?: DashboardTile[];
 };
 
+export type IssueStatus = "active" | "resolved" | "suppressed";
+
+export type ErrorIssue = {
+  id: string;
+  name: string | null;
+  description: string | null;
+  status: IssueStatus;
+  severity: string | null;
+  first_seen: string | null;
+};
+
+export type ErrorIssueRow = ErrorIssue & {
+  last_seen: string;
+  library: string | null;
+  function: string | null;
+  source: string | null;
+  aggregations: { occurrences: number; users: number; sessions: number };
+};
+
+export type ErrorIssueDetail = ErrorIssue & {
+  last_seen: string | null;
+  impact: { occurrences: number; users: number; sessions: number };
+  trend: { direction: string; current_occurrences: number; previous_occurrences: number };
+};
+
+export type IssueEvent = {
+  uuid: string;
+  timestamp: string;
+  distinct_id: string;
+  properties: Record<string, unknown>;
+};
+
 function query(params: Record<string, string | undefined>) {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
@@ -232,6 +271,25 @@ export const api = {
     request<Dashboard>("POST", `/api/projects/${project}/dashboards/`, body),
   updateDashboard: (project: string, id: number, body: Record<string, unknown>) =>
     request<Dashboard>("PATCH", `/api/projects/${project}/dashboards/${id}/`, body),
+  issues: (project: string, body: Record<string, unknown>) =>
+    request<{ results: ErrorIssueRow[]; hasMore: boolean }>(
+      "POST",
+      `/api/projects/${project}/error_tracking/query/issues/`,
+      body,
+    ),
+  issue: (project: string, issueId: string, dateFrom: string) =>
+    request<ErrorIssueDetail>("POST", `/api/projects/${project}/error_tracking/query/issue/`, {
+      issueId,
+      dateRange: { date_from: dateFrom },
+    }),
+  issueEvents: (project: string, issueId: string, dateFrom: string) =>
+    request<{ results: IssueEvent[] }>(
+      "POST",
+      `/api/projects/${project}/error_tracking/query/issue_events/`,
+      { issueId, dateRange: { date_from: dateFrom }, limit: 1 },
+    ),
+  updateIssue: (project: string, id: string, body: Record<string, unknown>) =>
+    request<ErrorIssue>("PATCH", `/api/projects/${project}/error_tracking/issues/${id}/`, body),
   /** The page after this one: `next` from a list answer. */
   next: <T>(next: string) => request<Page<T>>("GET", next),
 };

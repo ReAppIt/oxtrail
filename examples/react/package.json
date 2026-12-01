@@ -7,6 +7,7 @@
     "build": "vp build"
   },
   "dependencies": {
+    "@sentry/react": "11.21.0",
     "posthog-js": "1.456.2",
     "react": "catalog:",
     "react-dom": "catalog:"

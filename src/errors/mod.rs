@@ -299,7 +299,11 @@ fn fingerprint_v2(exceptions: &[Exception]) -> String {
             hasher.update(normalize_message(&exception.value).as_bytes());
             continue;
         };
-        for frame in frames {
+        // Sentry's SDK drops the frames of its own event wrapper; so does this, so both SDKs' reports agree.
+        for frame in frames
+            .iter()
+            .filter(|frame| !frame.mangled_name.contains("sentryWrapped"))
+        {
             if let Some(source) = &frame.source {
                 hasher.update(normalize_source(source).as_bytes());
             }
@@ -437,6 +441,20 @@ mod tests {
         );
         assert_eq!(normalize_source("http://x.com/app.js?v=abc123"), "app.js");
         assert_eq!(normalize_source("checkout.js"), "checkout.js");
+    }
+
+    #[test]
+    fn sentry_wrapper_frames_do_not_count() {
+        let mut plain = type_error();
+        let mut wrapped = type_error();
+        wrapped["$exception_list"][0]["stacktrace"]["frames"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({ "platform": "web:javascript", "function": "HTMLDivElement.sentryWrapped",
+                "filename": "https://shop.example.com/assets/sentry.js", "lineno": 1, "colno": 14 }));
+        let fingerprint =
+            |props: &mut Map<String, Value>| prepare("$exception", props).unwrap().fingerprint;
+        assert_eq!(fingerprint(&mut plain), fingerprint(&mut wrapped));
     }
 
     #[test]

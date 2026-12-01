@@ -21,7 +21,9 @@ PostHog's SDKs send `$exception` events with `$exception_list`: items `{type, va
   PostHog's **V2**: SHA-512 hex over, per exception, its type (and its message when it has no stack trace, with
   quoted text as `'*'`, hex and ids as `*`, numbers as `#`, cut to 200 characters), then per frame its file name
   (no query, no directories, build hashes as `*`), module and resolved name (or mangled name and language). The
-  same browser `TypeError` from posthog-js and from Sentry's browser SDK gets the same fingerprint.
+  same browser `TypeError` from posthog-js and from Sentry's browser SDK gets the same fingerprint. One
+  deviation: frames whose function contains `sentryWrapped` (Sentry's event wrapper, which Sentry's own SDK strips
+  and posthog-js keeps) don't count, so an error both SDKs report lands in one issue.
 - Written back on the event: `$exception_types`, `$exception_values`, `$exception_sources` and
   `$exception_functions` (of the app's own frames), `$exception_handled`, `$exception_fingerprint`,
   `$exception_fingerprint_version` (`v2`) and, once stored, `$exception_issue_id`. What clients send under those

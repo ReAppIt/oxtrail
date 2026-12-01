@@ -1,13 +1,26 @@
+import * as Sentry from "@sentry/react";
 import posthog from "posthog-js";
 import { type FormEvent, useState } from "react";
 
 export function App({ configured }: { configured: boolean }) {
   const [cart, setCart] = useState(0);
   const [user, setUser] = useState<string>();
+  const [failed, setFailed] = useState(false);
 
   function addToCart() {
     setCart((count) => count + 1);
     posthog.capture("add_to_cart", { product: "Oxtrail mug", price: 12 });
+  }
+
+  /** One error, reported to PostHog and to Sentry: both land in the same issue. */
+  function failCheckout() {
+    try {
+      chargeCard();
+    } catch (error) {
+      posthog.captureException(error);
+      Sentry.captureException(error);
+      setFailed(true);
+    }
   }
 
   function signIn(event: FormEvent<HTMLFormElement>) {
@@ -31,6 +44,10 @@ export function App({ configured }: { configured: boolean }) {
         Add to cart
       </button>
       <p aria-live="polite">{cart === 0 ? "Your cart is empty." : `${cart} in your cart.`}</p>
+      <button type="button" onClick={failCheckout}>
+        Check out
+      </button>
+      {failed ? <p role="alert">The payment failed: it was reported.</p> : null}
       {user ? (
         <p>Signed in as {user}.</p>
       ) : (
@@ -42,4 +59,9 @@ export function App({ configured }: { configured: boolean }) {
       )}
     </main>
   );
+}
+
+/** Stands for a payment provider that is down. */
+function chargeCard(): never {
+  throw new Error("Payment provider unreachable");
 }
