@@ -12,10 +12,12 @@ on:
       - apps/app/src/components/replay-player.tsx
       - examples/android/**
       - examples/flutter/**
+      - examples/ios/**
       - examples/react-native/**
       - tests/e2e/15-android-replay.spec.ts
       - tests/e2e/16-flutter-replay.spec.ts
       - tests/e2e/17-react-native-replay.spec.ts
+      - tests/e2e/18-ios-replay.spec.ts
       - .github/workflows/devices.yml
 
 permissions:
@@ -239,3 +241,62 @@ jobs:
           retention-days: 7
       - if: always()
         run: $COMPOSE down --volumes
+
+  ios:
+    # Oxtrail built natively, as in CI's macos job (no Docker on macOS); the spec's Playwright config starts it.
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      MAESTRO_VERSION: 2.12.1
+      # Maestro's own iOS CI on macos-26 waits this long for its driver on a cold simulator.
+      MAESTRO_DRIVER_STARTUP_TIMEOUT: 240000
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # It boots while Oxtrail and the app build.
+      - name: Boot an iPhone simulator for the default Xcode's iOS
+        run: |
+          udid=$(xcrun simctl create shop "iPhone 17" "iOS$(xcrun --sdk iphonesimulator --show-sdk-version)")
+          xcrun simctl boot "$udid"
+          echo "SIMULATOR=$udid" >> "$GITHUB_ENV"
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+      - run: vp run build
+      - run: cargo build --locked
+      - run: vp -C tests/e2e exec playwright install chromium
+      # The spec builds again with the same command; this leaves it nothing to do.
+      - name: Build the iOS example for the simulator
+        run: >-
+          xcodebuild build -quiet -project App/Shop.xcodeproj -scheme Shop
+          -destination 'generic/platform=iOS Simulator' -derivedDataPath .build/xcode ARCHS=arm64
+        working-directory: examples/ios
+      - name: Install Maestro
+        run: |
+          curl --fail --location --silent --show-error --output "$RUNNER_TEMP/maestro.zip" \
+            "https://github.com/mobile-dev-inc/maestro/releases/download/cli-$MAESTRO_VERSION/maestro.zip"
+          unzip -q "$RUNNER_TEMP/maestro.zip" -d "$HOME"
+          echo "$HOME/maestro/bin" >> "$GITHUB_PATH"
+      # On a fresh simulator the keyboard's swipe-typing introduction covers it at the first text entry.
+      - name: Wait for the simulator, its keyboard introduction marked as shown
+        run: |
+          xcrun simctl bootstatus "$SIMULATOR"
+          xcrun simctl spawn "$SIMULATOR" defaults write com.apple.keyboard.preferences DidShowContinuousPathIntroduction -bool YES
+      - name: Record the iOS shop on a simulator and play it in the portal
+        run: vp -C tests/e2e exec playwright test 01-sign-in 18-ios-replay
+        env:
+          OXTRAIL_DEVICE: ios
+      - if: failure()
+        name: Keep the app's system log
+        run: xcrun simctl spawn "$SIMULATOR" log show --last 30m --style compact --predicate 'process == "Shop"' > "$RUNNER_TEMP/shop.log"
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-playwright-results
+          path: |
+            tests/e2e/test-results
+            ~/.maestro/tests
+            ${{ runner.temp }}/shop.log
+          retention-days: 7

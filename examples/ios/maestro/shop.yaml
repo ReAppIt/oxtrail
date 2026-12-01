@@ -1,0 +1,27 @@
+# The iOS shop on a simulator, tapped through as a person would: CI's devices workflow runs it.
+# `maestro test -e OXTRAIL_HOST=http://127.0.0.1:8000 -e OXTRAIL_TOKEN=phc_… maestro/shop.yaml`
+appId: com.oxtrail.shop
+---
+- launchApp:
+    clearState: true
+    arguments:
+      oxtrailHost: ${OXTRAIL_HOST}
+      oxtrailToken: ${OXTRAIL_TOKEN}
+# The first launch on a fresh simulator is slow.
+- extendedWaitUntil:
+    visible: "Your cart is empty."
+    timeout: 60000
+- tapOn:
+    id: "add_to_cart"
+- assertVisible: "1 in your cart."
+- tapOn:
+    id: "add_to_cart"
+- assertVisible: "2 in your cart."
+- tapOn:
+    id: "email"
+- inputText: "ios-device@example.com"
+- tapOn:
+    id: "sign_in"
+- assertVisible: "Signed in as ios-device@example.com."
+# In the background, posthog-ios sends what it has queued.
+- pressKey: Home

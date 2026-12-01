@@ -1,6 +1,6 @@
 // swift-tools-version:6.0
-// posthog-ios, unchanged. ShopFeatures is what the example shop does; shop-runner runs it on macOS
-// without a simulator, the way the portal tests drive it.
+// posthog-ios, unchanged. ShopFeatures is what the example shop does: App/Shop.xcodeproj is the iPhone
+// app around it, and shop-runner runs it on macOS without a simulator.
 import PackageDescription
 
 let package = Package(
