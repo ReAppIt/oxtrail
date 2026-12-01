@@ -39,21 +39,21 @@ impl Compression {
 }
 
 /// What a legacy capture request carried, as found in its path, query and headers.
-pub struct LegacyInput<'a> {
-    pub body: &'a [u8],
+pub struct LegacyInput {
+    pub body: axum::body::Bytes,
     /// The `data` query parameter, if present.
-    pub query_data: Option<&'a str>,
+    pub query_data: Option<String>,
     /// The `compression` query parameter, if present.
-    pub query_compression: Option<&'a str>,
-    pub content_type: Option<&'a str>,
-    pub content_encoding: Option<&'a str>,
+    pub query_compression: Option<String>,
+    pub content_type: Option<String>,
+    pub content_encoding: Option<String>,
     /// `/e`, `/capture`, `/engage` and `/track` decode base64 once more at the end.
     pub second_base64_pass: bool,
 }
 
 /// Decodes a legacy (v0) capture payload into JSON text, at most `limit` bytes once decoded.
-pub fn legacy(input: &LegacyInput<'_>, limit: usize) -> Result<String, DecodeError> {
-    let mut payload: Vec<u8> = match input.query_data {
+pub fn legacy(input: &LegacyInput, limit: usize) -> Result<String, DecodeError> {
+    let mut payload: Vec<u8> = match input.query_data.as_deref() {
         Some(data) if !data.is_empty() => data.as_bytes().to_vec(),
         _ => input.body.to_vec(),
     };
@@ -68,7 +68,7 @@ pub fn legacy(input: &LegacyInput<'_>, limit: usize) -> Result<String, DecodeErr
     }
 
     let mut form_compression = None;
-    if input.content_type == Some("application/x-www-form-urlencoded") {
+    if input.content_type.as_deref() == Some("application/x-www-form-urlencoded") {
         if !is_form_like(&payload) {
             return Err(DecodeError::Invalid("form body expected".into()));
         }
@@ -91,8 +91,9 @@ pub fn legacy(input: &LegacyInput<'_>, limit: usize) -> Result<String, DecodeErr
 
     let hint = input
         .query_compression
+        .as_deref()
         .or(form_compression.as_deref())
-        .or(input.content_encoding)
+        .or(input.content_encoding.as_deref())
         .map(Compression::from_hint)
         .unwrap_or(Compression::None);
     if hint == Compression::Base64 && is_base64_like(&payload) {
@@ -104,7 +105,7 @@ pub fn legacy(input: &LegacyInput<'_>, limit: usize) -> Result<String, DecodeErr
     let mut text = if hint == Compression::Gzip || is_gzip(&payload) {
         gunzip(&payload, limit)?
     } else if hint == Compression::LzString {
-        lz_string(&payload)?
+        lz_string(&payload, limit)?
     } else {
         utf8(payload, limit)?
     };
@@ -178,11 +179,15 @@ fn read_limited(reader: impl Read, limit: usize, what: &str) -> Result<String, D
     utf8(out, limit)
 }
 
-fn lz_string(payload: &[u8]) -> Result<String, DecodeError> {
+fn lz_string(payload: &[u8], limit: usize) -> Result<String, DecodeError> {
     let text = std::str::from_utf8(payload)
         .map_err(|_| DecodeError::Invalid("lz-string: not text".into()))?;
-    let units = lz_str::decompress_from_base64(text)
-        .ok_or_else(|| DecodeError::Invalid("lz-string: cannot decompress".into()))?;
+    let units = super::lz64::decompress(text, limit).map_err(|error| match error {
+        super::lz64::Lz64Error::TooLarge => DecodeError::TooLarge,
+        super::lz64::Lz64Error::Invalid => {
+            DecodeError::Invalid("lz-string: cannot decompress".into())
+        }
+    })?;
     String::from_utf16(&units).map_err(|_| DecodeError::Invalid("lz-string: bad UTF-16".into()))
 }
 
@@ -202,9 +207,9 @@ mod tests {
 
     use super::*;
 
-    fn input(body: &[u8]) -> LegacyInput<'_> {
+    fn input(body: &[u8]) -> LegacyInput {
         LegacyInput {
-            body,
+            body: axum::body::Bytes::copy_from_slice(body),
             query_data: None,
             query_compression: None,
             content_type: None,
@@ -239,8 +244,8 @@ mod tests {
             .finish()
             .replace("%2B", "+");
         let mut request = input(body.as_bytes());
-        request.content_type = Some("application/x-www-form-urlencoded");
-        request.query_compression = Some("base64");
+        request.content_type = Some("application/x-www-form-urlencoded".into());
+        request.query_compression = Some("base64".into());
         assert_eq!(legacy(&request, 1_000).unwrap(), json);
     }
 
@@ -252,8 +257,19 @@ mod tests {
             .append_pair("compression", "lz64")
             .finish();
         let mut request = input(body.as_bytes());
-        request.content_type = Some("application/x-www-form-urlencoded");
+        request.content_type = Some("application/x-www-form-urlencoded".into());
         assert_eq!(legacy(&request, 1_000).unwrap(), json);
+    }
+
+    #[test]
+    fn lz_string_output_is_limited() {
+        let body: String = form_urlencoded::Serializer::new(String::new())
+            .append_pair("data", &lz_str::compress_to_base64(&"x ".repeat(2_500)))
+            .append_pair("compression", "lz64")
+            .finish();
+        let mut request = input(body.as_bytes());
+        request.content_type = Some("application/x-www-form-urlencoded".into());
+        assert_eq!(legacy(&request, 1_000), Err(DecodeError::TooLarge));
     }
 
     #[test]

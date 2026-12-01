@@ -45,7 +45,8 @@ export async function waitForLog(page: Page, body: string, service: string) {
   const row = page
     .getByRole("list", { name: "Logs" })
     .getByRole("listitem")
-    .filter({ hasText: body });
+    .filter({ hasText: body })
+    .first();
   await expect(async () => {
     await page.reload();
     await expect(row).toContainText(service, { timeout: 1_000 });

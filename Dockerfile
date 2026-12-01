@@ -9,6 +9,7 @@ COPY --chown=vp:vp apps/web/package.json apps/web/
 COPY --chown=vp:vp packages/config/package.json packages/config/
 COPY --chown=vp:vp packages/ui/package.json packages/ui/
 COPY --chown=vp:vp tests/e2e/package.json tests/e2e/
+COPY --chown=vp:vp tests/mcp/package.json tests/mcp/
 COPY --chown=vp:vp tests/sdk/package.json tests/sdk/
 RUN vp install --frozen-lockfile --filter "@oxtrail/app..."
 COPY --chown=vp:vp packages/ packages/

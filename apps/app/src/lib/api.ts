@@ -59,7 +59,13 @@ export type Project = {
   session_recording_opt_in: boolean;
   /** Recordings keep browser console logs. */
   capture_console_log_opt_in: boolean;
+  /** How long new recordings are kept. */
+  session_recording_retention_period: RecordingRetention;
+  /** `null` keeps logs for the default 14 days. */
+  logs_settings: { retention_days?: number } | null;
 };
+
+export type RecordingRetention = "30d" | "90d" | "1y" | "5y";
 
 export type Recording = {
   id: string;
@@ -265,7 +271,14 @@ export const api = {
   updateProject: (
     id: string,
     changes: Partial<
-      Pick<Project, "name" | "session_recording_opt_in" | "capture_console_log_opt_in">
+      Pick<
+        Project,
+        | "name"
+        | "session_recording_opt_in"
+        | "capture_console_log_opt_in"
+        | "session_recording_retention_period"
+        | "logs_settings"
+      >
     >,
   ) => request<Project>("PATCH", `/api/projects/${id}/`, changes),
   recordings: (project: string, filters: { date_from?: string; limit?: string; after?: string }) =>

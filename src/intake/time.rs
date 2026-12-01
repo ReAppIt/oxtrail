@@ -50,6 +50,23 @@ pub fn correct_skew(timestamp_ms: i64, client_sent_at_ms: Option<i64>, received_
     }
 }
 
+/// The range of chrono's `DateTime<Utc>`, which PostHog's capture computes `offset` in.
+const OFFSET_RANGE_MS: std::ops::RangeInclusive<i64> =
+    -8_334_632_851_200_000..=8_210_298_412_799_999;
+
+/// `received_at - offset`, clamped as other timestamps are; `None` (ignored, as PostHog does) when
+/// it falls outside the range PostHog can compute it in.
+pub fn from_offset(received_at_ms: i64, offset_ms: i64) -> Option<i64> {
+    let at = received_at_ms
+        .checked_sub(offset_ms)
+        .filter(|at| OFFSET_RANGE_MS.contains(at))?;
+    Some(if at - received_at_ms > MAX_FUTURE_MS {
+        received_at_ms
+    } else {
+        at
+    })
+}
+
 /// Unix milliseconds as RFC 3339, for messages and tests.
 pub fn format_ms(ms: i64) -> String {
     Timestamp::from_millisecond(ms)

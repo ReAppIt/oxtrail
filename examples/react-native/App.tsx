@@ -1,6 +1,6 @@
 import PostHog, { PostHogProvider, usePostHog } from "posthog-react-native";
 import { useState } from "react";
-import { Button, StyleSheet, Text, TextInput, View } from "react-native";
+import { Button, KeyboardAvoidingView, StyleSheet, Text, TextInput } from "react-native";
 
 import { addToCart, signIn } from "./src/shop";
 
@@ -18,11 +18,13 @@ function Shop() {
   const [email, setEmail] = useState("");
   const [user, setUser] = useState<string>();
 
+  // Android 15 draws apps under the system bars and the keyboard: centred and lifted, the shop stays clear.
   return (
-    <View style={styles.screen}>
+    <KeyboardAvoidingView behavior="padding" style={styles.screen}>
       <Text style={styles.title}>Example shop</Text>
       <Text>Oxtrail mug, 12 €</Text>
       <Button
+        testID="add-to-cart"
         title="Add to cart"
         onPress={() => {
           setCart((count) => count + 1);
@@ -43,9 +45,11 @@ function Shop() {
             inputMode="email"
             onChangeText={setEmail}
             style={styles.input}
+            testID="email"
             value={email}
           />
           <Button
+            testID="sign-in"
             title="Sign in"
             onPress={() => {
               const trimmed = email.trim();
@@ -56,7 +60,7 @@ function Shop() {
           />
         </>
       )}
-    </View>
+    </KeyboardAvoidingView>
   );
 }
 

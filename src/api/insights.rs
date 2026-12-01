@@ -787,6 +787,8 @@ async fn dashboard_json(state: &AppState, dashboard: &Dashboard, compute: bool) 
         sentry_number: None,
         session_recording_opt_in: None,
         capture_console_log_opt_in: None,
+        session_recording_retention_period: None,
+        logs_retention_days: None,
     };
     let (context, insights) = match (
         context(&mut db, &project).await,

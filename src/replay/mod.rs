@@ -12,12 +12,15 @@ use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use serde_json::{Map, Value, json};
+use serde::Deserialize;
+use serde_json::value::RawValue;
+use serde_json::{Value, json};
 
 use crate::clock::now_ms;
 use crate::http::AppState;
 use crate::intake::decode::{self, DecodeError, LegacyInput};
 use crate::intake::time::parse_lenient;
+use crate::intake::{cpu, raw};
 use crate::intake::{normalize_distinct_id, token};
 use crate::models::{Recording, RecordingBlock, RecordingView};
 
@@ -43,6 +46,8 @@ pub struct Snapshot {
     pub source: String,
     pub library: Option<String>,
     pub received_ms: i64,
+    /// Days its project keeps new recordings, stamped on the recording its first block creates.
+    pub retention_days: i64,
     pub summary: Summary,
     /// Gzipped JSON lines of `[windowId, event]`.
     pub block: Vec<u8>,
@@ -100,25 +105,19 @@ pub async fn intake(
     };
     let header = |name: header::HeaderName| headers.get(name).and_then(|value| value.to_str().ok());
     let input = LegacyInput {
-        body: &body,
-        query_data: param("data"),
-        query_compression: param("compression"),
-        content_type: header(header::CONTENT_TYPE),
-        content_encoding: header(header::CONTENT_ENCODING),
+        body,
+        query_data: param("data").map(str::to_owned),
+        query_compression: param("compression").map(str::to_owned),
+        content_type: header(header::CONTENT_TYPE).map(str::to_owned),
+        content_encoding: header(header::CONTENT_ENCODING).map(str::to_owned),
         second_base64_pass: false,
     };
     let query_sent_at = param("_")
         .or_else(|| param("sent_at"))
         .and_then(|value| value.parse::<i64>().ok());
     let received_ms = now_ms();
-    let result = accept(
-        &state,
-        &input,
-        header(header::USER_AGENT),
-        query_sent_at,
-        received_ms,
-    )
-    .await;
+    let user_agent = header(header::USER_AGENT).map(str::to_owned);
+    let result = accept(&state, input, user_agent, query_sent_at, received_ms).await;
     match result {
         Ok(()) if param("beacon") == Some("1") => StatusCode::NO_CONTENT.into_response(),
         Ok(()) => Json(json!({"status": "Ok"})).into_response(),
@@ -126,28 +125,16 @@ pub async fn intake(
     }
 }
 
+/// Reads the first event's token, session and ids; the project, then whether it records, decide
+/// whether the snapshots are read at all.
 async fn accept(
     state: &AppState,
-    input: &LegacyInput<'_>,
-    user_agent: Option<&str>,
+    input: LegacyInput,
+    user_agent: Option<String>,
     query_sent_at: Option<i64>,
     received_ms: i64,
 ) -> Result<(), Rejection> {
-    let text = decode::legacy(input, MAX_DECODED_BYTES).map_err(|error| match error {
-        DecodeError::Empty => {
-            Rejection::bad("failed to parse request: request missing data payload")
-        }
-        DecodeError::Invalid(message) => {
-            Rejection::bad(format!("failed to parse request: {message}"))
-        }
-        DecodeError::TooLarge => Rejection(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "maximum event size exceeded: decoded payload too large".into(),
-        ),
-    })?;
-    let payload: Value = serde_json::from_str(&text)
-        .map_err(|error| Rejection::bad(format!("failed to parse request: {error}")))?;
-    let request = parse(payload, user_agent)?;
+    let request = cpu::run(move || Request::read(&input, user_agent.as_deref())).await?;
     token::validate(&request.token).map_err(|reason| {
         Rejection(
             StatusCode::UNAUTHORIZED,
@@ -165,10 +152,11 @@ async fn accept(
                 "transient error, please retry".into(),
             )
         })?;
-    let Some(project) = project else {
+    // An unknown project's recordings, and a project's with recording off, are dropped, as PostHog does.
+    let Some(project) = project.filter(|project| project.session_recording_opt_in == Some(true))
+    else {
         return Ok(());
     };
-
     let sent_at = request
         .sent_at
         .as_deref()
@@ -177,25 +165,50 @@ async fn accept(
     let skew = sent_at.map_or(0, |sent_at| {
         ((sent_at - received_ms) as f64 / SKEW_STEP_MS as f64).round() as i64 * SKEW_STEP_MS
     });
-    let events = valid_events(request.events, skew, received_ms);
-    if events.is_empty() {
-        return Ok(());
-    }
     let console = project.capture_console_log_opt_in.unwrap_or(true);
-    let (summary, lines) = summarize(&events, &request.window_id, console);
-    let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
-    gzip.write_all(&lines)
-        .and_then(|()| gzip.try_finish())
-        .map_err(|error| Rejection::bad(error.to_string()))?;
-    let snapshot = Snapshot {
-        project_id: project.id,
-        session_id: request.session_id,
-        distinct_id: request.distinct_id,
-        source: request.source,
-        library: request.library,
-        received_ms,
-        summary,
-        block: gzip.finish().unwrap_or_default(),
+    let retention_days = crate::retention::project_recording_days(&project);
+    let project_id = project.id;
+    let snapshot = cpu::run(move || {
+        let mut block = Block::new(
+            GzEncoder::new(Vec::new(), Compression::default()),
+            &request.window_id,
+            console,
+        );
+        request.split.each(&request.text, |event| {
+            snapshots(event, |item| {
+                let event = serde_json::from_str::<Value>(item.get())
+                    .ok()
+                    .and_then(|event| valid_event(event, skew, received_ms));
+                match event {
+                    Some(event) => block
+                        .add(&event)
+                        .map_err(|error| Rejection::bad(error.to_string())),
+                    None => Ok(()),
+                }
+            })
+        })?;
+        let (summary, gzip) = block.finish();
+        if summary.event_count == 0 {
+            return Ok(None);
+        }
+        let block = gzip
+            .finish()
+            .map_err(|error| Rejection::bad(error.to_string()))?;
+        Ok(Some(Snapshot {
+            project_id,
+            session_id: request.session_id,
+            distinct_id: request.distinct_id,
+            source: request.source,
+            library: request.library,
+            received_ms,
+            retention_days,
+            summary,
+            block,
+        }))
+    })
+    .await?;
+    let Some(snapshot) = snapshot else {
+        return Ok(());
     };
     state.events.store_recording(snapshot).await.map_err(|_| {
         Rejection(
@@ -215,137 +228,237 @@ struct Request {
     source: String,
     library: Option<String>,
     sent_at: Option<String>,
-    events: Vec<Value>,
+    /// The decoded body, and where its events are.
+    text: String,
+    split: raw::Split,
 }
 
-fn parse(payload: Value, user_agent: Option<&str>) -> Result<Request, Rejection> {
-    let raw: Vec<Map<String, Value>> = match payload {
-        Value::Array(items) => items
-            .into_iter()
-            .map(|item| match item {
-                Value::Object(object) => Ok(object),
-                _ => Err(Rejection::bad(
-                    "failed to parse request: event is not an object",
-                )),
-            })
-            .collect::<Result<_, _>>()?,
-        Value::Object(object) => vec![object],
-        _ => return Err(Rejection::bad("failed to parse request: not an event")),
-    };
-    let Some(first) = raw.first() else {
-        return Err(Rejection::bad("request holds no event"));
-    };
-    let empty = Map::new();
-    let properties = first
-        .get("properties")
-        .and_then(Value::as_object)
-        .unwrap_or(&empty);
-    let text = |object: &Map<String, Value>, keys: &[&str]| {
-        keys.iter()
-            .find_map(|key| object.get(*key).and_then(Value::as_str).map(str::to_owned))
-    };
+#[derive(Deserialize)]
+struct First<'a> {
+    #[serde(borrow, default)]
+    token: Option<&'a RawValue>,
+    #[serde(borrow, default, rename = "$token")]
+    dollar_token: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    api_key: Option<&'a RawValue>,
+    #[serde(borrow, default, deserialize_with = "raw::present")]
+    distinct_id: Option<&'a RawValue>,
+    #[serde(
+        borrow,
+        default,
+        rename = "$distinct_id",
+        deserialize_with = "raw::present"
+    )]
+    dollar_distinct_id: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    sent_at: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    properties: Option<&'a RawValue>,
+}
 
-    let token = text(first, &["token", "$token", "api_key"])
-        .or_else(|| text(properties, &["token"]))
-        .ok_or_else(|| {
-            Rejection(
-                StatusCode::UNAUTHORIZED,
-                "event submitted without an api_key".into(),
-            )
-        })?;
-    let distinct_id = ["distinct_id", "$distinct_id"]
-        .iter()
-        .find_map(|key| first.get(*key))
-        .or_else(|| properties.get("distinct_id"))
-        .and_then(|value| match value {
-            Value::Null => None,
-            Value::String(text) => Some(text.clone()),
-            other => Some(other.to_string()),
-        })
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| Rejection::bad("event submitted without a distinct_id"))?;
-    let session_id = match properties.get("$session_id") {
-        None | Some(Value::Null) => {
-            return Err(Rejection::bad("replay event submitted without session id"));
-        }
-        Some(Value::String(id))
-            if !id.is_empty()
-                && id.len() <= MAX_SESSION_ID_BYTES
-                && id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') =>
-        {
-            id.clone()
-        }
-        Some(_) => return Err(Rejection::bad("replay event has invalid session id")),
-    };
-    let window_id = text(properties, &["$window_id"]).unwrap_or_else(|| session_id.clone());
-    let source = text(properties, &["$snapshot_source"]).unwrap_or_else(|| "web".into());
-    let library = text(properties, &["$lib"]).or_else(|| {
-        user_agent
-            .filter(|agent| agent.contains("posthog"))
-            .and_then(|agent| agent.split('/').next())
-            .map(str::to_owned)
-    });
-    let sent_at = text(first, &["sent_at"]);
+#[derive(Default, Deserialize)]
+struct FirstProperties<'a> {
+    #[serde(borrow, default)]
+    token: Option<&'a RawValue>,
+    #[serde(borrow, default, deserialize_with = "raw::present")]
+    distinct_id: Option<&'a RawValue>,
+    #[serde(
+        borrow,
+        default,
+        rename = "$session_id",
+        deserialize_with = "raw::present"
+    )]
+    session_id: Option<&'a RawValue>,
+    #[serde(borrow, default, rename = "$window_id")]
+    window_id: Option<&'a RawValue>,
+    #[serde(borrow, default, rename = "$snapshot_source")]
+    source: Option<&'a RawValue>,
+    #[serde(borrow, default, rename = "$lib")]
+    lib: Option<&'a RawValue>,
+}
 
-    let mut events = Vec::new();
-    for mut event in raw {
-        let data = event
-            .get_mut("properties")
-            .and_then(Value::as_object_mut)
-            .and_then(|properties| properties.remove("$snapshot_data"));
-        match data {
-            Some(Value::Array(items)) => events.extend(items),
-            Some(item @ Value::Object(_)) => events.push(item),
-            _ => {
-                return Err(Rejection::bad(
-                    "replay event submitted without snapshot data",
-                ));
+impl Request {
+    /// Decodes the body and reads its first event; the snapshots stay unread.
+    fn read(input: &LegacyInput, user_agent: Option<&str>) -> Result<Self, Rejection> {
+        let text = decode::legacy(input, MAX_DECODED_BYTES).map_err(|error| match error {
+            DecodeError::Empty => {
+                Rejection::bad("failed to parse request: request missing data payload")
             }
+            DecodeError::Invalid(message) => {
+                Rejection::bad(format!("failed to parse request: {message}"))
+            }
+            DecodeError::TooLarge => Rejection(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "maximum event size exceeded: decoded payload too large".into(),
+            ),
+        })?;
+        let split = raw::split(&text, false).map_err(|message| match message.as_str() {
+            "an event is not an object" => {
+                Rejection::bad("failed to parse request: event is not an object")
+            }
+            "payload is not an object or array" => {
+                Rejection::bad("failed to parse request: not an event")
+            }
+            _ => Rejection::bad(format!("failed to parse request: {message}")),
+        })?;
+        let mut first = None;
+        let _ = split.each(&text, |event| {
+            first = Some(raw::range_in(&text, event));
+            Err(())
+        });
+        let Some(first) = first else {
+            return Err(Rejection::bad("request holds no event"));
+        };
+        let first: First = serde_json::from_str(&text[first])
+            .map_err(|error| Rejection::bad(format!("failed to parse request: {error}")))?;
+        let properties: FirstProperties = first
+            .properties
+            .and_then(|properties| serde_json::from_str(properties.get()).ok())
+            .unwrap_or_default();
+
+        let token = raw::any_string(first.token)
+            .or_else(|| raw::any_string(first.dollar_token))
+            .or_else(|| raw::any_string(first.api_key))
+            .or_else(|| raw::any_string(properties.token))
+            .ok_or_else(|| {
+                Rejection(
+                    StatusCode::UNAUTHORIZED,
+                    "event submitted without an api_key".into(),
+                )
+            })?;
+        let distinct_id = first
+            .distinct_id
+            .or(first.dollar_distinct_id)
+            .or(properties.distinct_id)
+            .and_then(id_text)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| Rejection::bad("event submitted without a distinct_id"))?;
+        let session_id = match properties.session_id {
+            None => return Err(Rejection::bad("replay event submitted without session id")),
+            Some(raw) if raw.get() == "null" => {
+                return Err(Rejection::bad("replay event submitted without session id"));
+            }
+            Some(raw) => raw::any_string(Some(raw))
+                .filter(|id| {
+                    !id.is_empty()
+                        && id.len() <= MAX_SESSION_ID_BYTES
+                        && id
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                })
+                .ok_or_else(|| Rejection::bad("replay event has invalid session id"))?,
+        };
+        let window_id = raw::any_string(properties.window_id).unwrap_or_else(|| session_id.clone());
+        let source = raw::any_string(properties.source).unwrap_or_else(|| "web".into());
+        let library = raw::any_string(properties.lib).or_else(|| {
+            user_agent
+                .filter(|agent| agent.contains("posthog"))
+                .and_then(|agent| agent.split('/').next())
+                .map(str::to_owned)
+        });
+        let sent_at = raw::any_string(first.sent_at);
+        Ok(Self {
+            token,
+            distinct_id: normalize_distinct_id(&distinct_id),
+            session_id,
+            window_id,
+            source,
+            library,
+            sent_at,
+            text,
+            split,
+        })
+    }
+}
+
+/// A distinct id as text: a string as it is, `null` as none, anything else as its JSON.
+fn id_text(raw: &RawValue) -> Option<String> {
+    match raw.get() {
+        "null" => None,
+        text if text.starts_with('"') => raw::any_string(Some(raw)),
+        text if text.len() <= MAX_URL_BYTES => serde_json::from_str::<Value>(text)
+            .ok()
+            .map(|value| value.to_string()),
+        text => Some(text.to_owned()),
+    }
+}
+
+#[derive(Deserialize)]
+struct SnapshotEvent<'a> {
+    #[serde(borrow, default)]
+    properties: Option<SnapshotProperties<'a>>,
+}
+
+#[derive(Deserialize)]
+struct SnapshotProperties<'a> {
+    #[serde(borrow, default, rename = "$snapshot_data")]
+    data: Option<&'a RawValue>,
+}
+
+/// Calls `f` with each of one `$snapshot` event's `$snapshot_data`: an array of snapshots, or one.
+fn snapshots<'a>(
+    event: &'a str,
+    mut f: impl FnMut(&'a RawValue) -> Result<(), Rejection>,
+) -> Result<(), Rejection> {
+    let missing = || Rejection::bad("replay event submitted without snapshot data");
+    let data = serde_json::from_str::<SnapshotEvent>(event)
+        .ok()
+        .and_then(|event| event.properties)
+        .and_then(|properties| properties.data)
+        .ok_or_else(missing)?;
+    match data.get().as_bytes().first() {
+        Some(b'[') => raw::each(data.get(), f).map_err(|stopped| match stopped {
+            raw::Stopped::By(rejection) => rejection,
+            raw::Stopped::Json(_) => missing(),
+        }),
+        Some(b'{') => f(data),
+        _ => Err(missing()),
+    }
+}
+
+/// An object with a positive numeric `timestamp` within 7 days of now, corrected for clock skew.
+fn valid_event(mut event: Value, skew: i64, now: i64) -> Option<Value> {
+    let timestamp = event.get("timestamp")?.as_f64().filter(|ms| *ms > 0.0)?;
+    let corrected = timestamp - skew as f64;
+    if (corrected - now as f64).abs() > MAX_EVENT_AGE_MS as f64 {
+        return None;
+    }
+    if skew != 0 {
+        event["timestamp"] = json!(corrected);
+    }
+    Some(event)
+}
+
+/// A block's events, summed into what they add to their recording and written out as JSON lines.
+pub struct Block<W> {
+    out: W,
+    window_id: Value,
+    console: bool,
+    summary: Summary,
+    first: f64,
+    last: f64,
+    segmentation: Vec<(f64, bool)>,
+}
+
+impl<W: Write> Block<W> {
+    /// Console logs count only when `console`.
+    pub fn new(out: W, window_id: &str, console: bool) -> Self {
+        Self {
+            out,
+            window_id: Value::String(window_id.to_owned()),
+            console,
+            summary: Summary::default(),
+            first: f64::MAX,
+            last: f64::MIN,
+            segmentation: Vec::new(),
         }
     }
-    Ok(Request {
-        token,
-        distinct_id: normalize_distinct_id(&distinct_id),
-        session_id,
-        window_id,
-        source,
-        library,
-        sent_at,
-        events,
-    })
-}
 
-/// Objects with a positive numeric `timestamp` within 7 days of now, corrected for clock skew.
-fn valid_events(events: Vec<Value>, skew: i64, now: i64) -> Vec<Value> {
-    events
-        .into_iter()
-        .filter_map(|mut event| {
-            let timestamp = event.get("timestamp")?.as_f64().filter(|ms| *ms > 0.0)?;
-            let corrected = timestamp - skew as f64;
-            if (corrected - now as f64).abs() > MAX_EVENT_AGE_MS as f64 {
-                return None;
-            }
-            if skew != 0 {
-                event["timestamp"] = json!(corrected);
-            }
-            Some(event)
-        })
-        .collect()
-}
-
-/// The block's JSON lines and what they add to the recording; console logs count only when `console`.
-pub fn summarize(events: &[Value], window_id: &str, console: bool) -> (Summary, Vec<u8>) {
-    let mut summary = Summary::default();
-    let mut lines = Vec::new();
-    let mut first = f64::MAX;
-    let mut last = f64::MIN;
-    let mut segmentation = Vec::with_capacity(events.len());
-    for event in events {
+    pub fn add(&mut self, event: &Value) -> std::io::Result<()> {
+        let summary = &mut self.summary;
         let timestamp = event["timestamp"].as_f64().unwrap_or_default();
-        first = first.min(timestamp);
-        last = last.max(timestamp);
+        self.first = self.first.min(timestamp);
+        self.last = self.last.max(timestamp);
         let kind = event["type"].as_i64();
         let data = &event["data"];
         let source = data["source"].as_i64();
@@ -364,7 +477,7 @@ pub fn summarize(events: &[Value], window_id: &str, console: bool) -> (Summary, 
         if summary.first_url.is_none() {
             summary.first_url = href(event);
         }
-        if console && kind == Some(6) && data["plugin"] == "rrweb/console@1" {
+        if self.console && kind == Some(6) && data["plugin"] == "rrweb/console@1" {
             match data["payload"]["level"].as_str() {
                 Some("warn" | "countReset") => summary.console_warn += 1,
                 Some("error" | "assert") => summary.console_error += 1,
@@ -372,17 +485,30 @@ pub fn summarize(events: &[Value], window_id: &str, console: bool) -> (Summary, 
             }
         }
         let active = kind == Some(3) && matches!(source, Some(1..=7 | 12));
-        segmentation.push((timestamp, active));
-        let line = json!([window_id, event]).to_string();
-        lines.extend_from_slice(line.as_bytes());
-        lines.push(b'\n');
+        self.segmentation.push((timestamp, active));
+        let mut line = serde_json::to_vec(&[&self.window_id, event])?;
+        line.push(b'\n');
+        self.out.write_all(&line)?;
+        summary.size += line.len() as i64;
+        summary.event_count += 1;
+        Ok(())
     }
-    summary.first_ms = first as i64;
-    summary.last_ms = last as i64;
-    summary.active_ms = active_ms(segmentation);
-    summary.size = lines.len() as i64;
-    summary.event_count = events.len() as i64;
-    (summary, lines)
+
+    pub fn finish(mut self) -> (Summary, W) {
+        self.summary.first_ms = self.first as i64;
+        self.summary.last_ms = self.last as i64;
+        self.summary.active_ms = active_ms(self.segmentation);
+        (self.summary, self.out)
+    }
+}
+
+/// The block's JSON lines and what they add to the recording; console logs count only when `console`.
+pub fn summarize(events: &[Value], window_id: &str, console: bool) -> (Summary, Vec<u8>) {
+    let mut block = Block::new(Vec::new(), window_id, console);
+    for event in events {
+        block.add(event).expect("a Vec takes every write");
+    }
+    block.finish()
 }
 
 /// The page or screen an event names: a meta event's `href`, or a custom event's `payload.href`.
@@ -478,6 +604,9 @@ pub(crate) async fn store(db: &mut toasty::Db, snapshot: &Snapshot) -> toasty::R
             let size = recording.size + summary.size;
             let event_count = recording.event_count + summary.event_count;
             let message_count = recording.message_count + 1;
+            let retention_period_days = recording
+                .retention_period_days
+                .or(Some(snapshot.retention_days));
             let mut recording = recording;
             toasty::update!(recording {
                 start_ms: start_ms,
@@ -494,6 +623,7 @@ pub(crate) async fn store(db: &mut toasty::Db, snapshot: &Snapshot) -> toasty::R
                 event_count: event_count,
                 message_count: message_count,
                 received_ms: snapshot.received_ms,
+                retention_period_days: retention_period_days,
             })
             .exec(&mut tx)
             .await?;
@@ -519,6 +649,7 @@ pub(crate) async fn store(db: &mut toasty::Db, snapshot: &Snapshot) -> toasty::R
                 snapshot_source: snapshot.source.clone(),
                 snapshot_library: snapshot.library.clone(),
                 received_ms: snapshot.received_ms,
+                retention_period_days: Some(snapshot.retention_days),
             })
             .exec(&mut tx)
             .await?;
@@ -549,6 +680,33 @@ pub(crate) async fn delete(
             .await?;
     }
     tx.commit().await
+}
+
+/// Deletes up to `limit` of the project's recordings whose expiry passed at `now_ms`, oldest first,
+/// with their blocks and views; only the writer calls it. Returns how many it deleted.
+pub(crate) async fn expire(
+    db: &mut toasty::Db,
+    project: uuid::Uuid,
+    default_days: i64,
+    now_ms: i64,
+    limit: u64,
+) -> toasty::Result<u64> {
+    let mut binds = crate::api::rows::Binds::new(project);
+    let statement = format!(
+        "SELECT CAST(r.session_id AS TEXT) FROM recordings r \
+         WHERE r.project_id = ?1 AND r.start_ms < {} AND {} < {} ORDER BY r.start_ms LIMIT {limit}",
+        binds.int(crate::retention::recording_start_cutoff(now_ms)),
+        crate::retention::expiry_sql(default_days),
+        binds.int(now_ms),
+    );
+    let rows = binds
+        .query(db, &statement, &[toasty::stmt::Type::String])
+        .await?;
+    let sessions: Vec<String> = rows.iter().map(|row| row.text(0)).collect();
+    if !sessions.is_empty() {
+        delete(db, project, &sessions).await?;
+    }
+    Ok(sessions.len() as u64)
 }
 
 #[cfg(test)]
@@ -608,6 +766,33 @@ mod tests {
         assert_eq!(summarize(&events, "w", false).0.console_error, 0);
     }
 
+    fn parse(body: Value, user_agent: Option<&str>) -> Result<Request, Rejection> {
+        let input = LegacyInput {
+            body: body.to_string().into(),
+            query_data: None,
+            query_compression: None,
+            content_type: None,
+            content_encoding: None,
+            second_base64_pass: false,
+        };
+        Request::read(&input, user_agent)
+    }
+
+    fn count(request: &Request) -> usize {
+        let mut count = 0;
+        request
+            .split
+            .each(&request.text, |event| {
+                snapshots(event, |_| {
+                    count += 1;
+                    Ok(())
+                })
+            })
+            .ok()
+            .unwrap();
+        count
+    }
+
     #[test]
     fn capture_rules() {
         let request = json!([{
@@ -633,7 +818,7 @@ mod tests {
             (parsed.window_id.as_str(), parsed.source.as_str()),
             ("w-1", "web")
         );
-        assert_eq!(parsed.events.len(), 2);
+        assert_eq!(count(&parsed), 2);
 
         let mobile = json!([{ "event": "$snapshot", "api_key": "phc_x", "distinct_id": "d",
             "properties": { "$session_id": "s", "$snapshot_source": "mobile", "$snapshot_data": [] } }]);
@@ -670,10 +855,12 @@ mod tests {
             ),
             Some((400, "replay event has invalid session id".into()))
         );
+        let missing =
+            json!({ "api_key": "phc_x", "distinct_id": "d", "properties": { "$session_id": "s" } });
         assert_eq!(
-            reject(
-                json!({ "api_key": "phc_x", "distinct_id": "d", "properties": { "$session_id": "s" } })
-            ),
+            snapshots(&missing.to_string(), |_| Ok(()))
+                .err()
+                .map(|Rejection(status, message)| (status.as_u16(), message)),
             Some((400, "replay event submitted without snapshot data".into()))
         );
     }
@@ -681,14 +868,20 @@ mod tests {
     #[test]
     fn events_need_a_recent_timestamp() {
         let now = 10 * MAX_EVENT_AGE_MS;
-        let events = vec![
+        let events = [
             json!({ "timestamp": now - 1_000 }),
             json!({ "timestamp": 0 }),
             json!({ "timestamp": "1" }),
             json!({ "timestamp": now - 2 * MAX_EVENT_AGE_MS }),
         ];
-        assert_eq!(valid_events(events.clone(), 0, now).len(), 1);
-        let corrected = valid_events(events, SKEW_STEP_MS, now);
+        let valid = |skew: i64| -> Vec<Value> {
+            events
+                .iter()
+                .filter_map(|event| valid_event(event.clone(), skew, now))
+                .collect()
+        };
+        assert_eq!(valid(0).len(), 1);
+        let corrected = valid(SKEW_STEP_MS);
         assert_eq!(
             corrected[0]["timestamp"],
             json!((now - 1_000 - SKEW_STEP_MS) as f64)

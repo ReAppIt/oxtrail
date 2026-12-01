@@ -1,0 +1,410 @@
+import { writeFileSync } from "node:fs";
+import type { Client } from "@modelcontextprotocol/client";
+import { afterAll, beforeAll, describe, expect, test } from "vite-plus/test";
+import { connect, type Exchange, type Harness, startHarness } from "./harness.ts";
+
+let harness: Harness;
+let tools: Client;
+const calls: object[] = [];
+
+/** The server's own lookups around a tool call: a 404 there only skips an optional hint. */
+const background =
+  /\/(integrations|business_knowledge\/sources\/availability|data_catalog\/metric_availability|mcp_server_installations\/available_tools)\//;
+
+type Answer = { text: string; isError: boolean; exchanges: Exchange[] };
+
+beforeAll(async () => {
+  harness = await startHarness();
+  tools = await connect(harness, "tools");
+});
+
+afterAll(async () => {
+  await tools?.close();
+  await harness?.stop();
+  // MCP_CHECK_REPORT: a JSON file of every call, its requests to Oxtrail and the answers.
+  if (process.env.MCP_CHECK_REPORT) {
+    writeFileSync(process.env.MCP_CHECK_REPORT, JSON.stringify(calls, null, 2));
+  }
+});
+
+/** Calls `tool` as an agent would; returns its text and the requests it made to Oxtrail. */
+async function call(tool: string, args: object = {}, client = tools): Promise<Answer> {
+  const first = harness.exchanges.length;
+  const result = await client.callTool({
+    name: tool,
+    arguments: { context: "Oxtrail compatibility check", ...args },
+  });
+  const parts = result.content as { type: string; text?: string }[];
+  const text = parts.map((part) => part.text ?? "").join("\n");
+  const exchanges = harness.exchanges.slice(first);
+  const isError = result.isError === true;
+  calls.push({
+    tool,
+    args,
+    isError,
+    text: text.slice(0, 600),
+    requests: exchanges.map(({ method, path, status, answer }) => ({
+      method,
+      path,
+      status,
+      answer: answer.slice(0, 300),
+    })),
+  });
+  return { text, isError, exchanges };
+}
+
+/** Calls `tool`, expecting success, every request answered, and the text to show each of `shows`. */
+async function answers(tool: string, args: object, ...shows: (string | RegExp)[]) {
+  const answer = await call(tool, args);
+  expect(answer.isError, answer.text).toBe(false);
+  const failed = answer.exchanges.filter(
+    ({ status, path }) => status >= 400 && !background.test(path),
+  );
+  expect(failed.map(({ status, method, path }) => `${status} ${method} ${path}`)).toEqual([]);
+  for (const shown of shows) expect(answer.text).toMatch(shown);
+  return answer;
+}
+
+/** Oxtrail's JSON answer to the request whose path matches `path`. */
+function oxtrailSaid(answer: Answer, path: RegExp) {
+  const exchange = answer.exchanges.find((exchange) => path.test(exchange.path));
+  expect(exchange, `no request to ${path}`).toBeDefined();
+  return JSON.parse(exchange?.answer ?? "null");
+}
+
+describe("bootstrap", () => {
+  test("the server signs in with the personal API key and lists the tools", async () => {
+    const { tools: listed } = await tools.listTools();
+    const names = listed.map((tool) => tool.name);
+    for (const name of ["switch-project", "query-trends", "query-logs", "session-recording-get"]) {
+      expect(names).toContain(name);
+    }
+    const signIn = harness.exchanges
+      .filter(({ path }) => ["/api/users/@me/", "/api/personal_api_keys/@current"].includes(path))
+      .map(({ path, status }) => `${status} ${path}`);
+    expect(new Set(signIn)).toEqual(
+      new Set(["200 /api/users/@me/", "200 /api/personal_api_keys/@current"]),
+    );
+  });
+
+  test("organizations-get", () => answers("organizations-get", {}, harness.seed.organization));
+  test("organizations-list", () => answers("organizations-list", {}, "Oxtrail"));
+  test("organization-get", () => answers("organization-get", {}, "membership_level"));
+  test("projects-get", () => answers("projects-get", {}, "Shop"));
+  test("switch-organization", () =>
+    answers(
+      "switch-organization",
+      { orgId: harness.seed.organization },
+      "Switched to organization",
+    ));
+
+  test("exec, the default cli mode, runs the same tools", async () => {
+    const cli = await connect(harness, "cli");
+    try {
+      const answer = await call("exec", { command: "call insights-list {}" }, cli);
+      expect(answer.isError, answer.text).toBe(false);
+      expect(answer.text).toMatch("Pageviews");
+    } finally {
+      await cli.close();
+    }
+  });
+
+  test.fails("project-get — waits for GET /api/organizations/:org/projects/:id/", () =>
+    answers("project-get", {}, "Shop"));
+
+  test.fails("switch-project — waits for numeric project ids (sentry_number as id)", async () => {
+    const listed = oxtrailSaid(await call("projects-get"), /\/projects\/$/);
+    const shop = listed.results.find((project: { name: string }) => project.name === "Shop");
+    await answers("switch-project", { projectId: shop.id }, "Switched to project");
+  });
+
+  test.fails("project-get by id — waits for numeric project ids and the org-scoped route", async () => {
+    const listed = oxtrailSaid(await call("projects-get"), /\/projects\/$/);
+    await answers("project-get", { id: listed.results[0].id }, "api_token");
+  });
+});
+
+describe("persons", () => {
+  test("persons-list", () => answers("persons-list", { search: "alice" }, "alice@example.com"));
+  test("persons-retrieve", () =>
+    answers("persons-retrieve", { id: harness.seed.person }, "alice@example.com"));
+});
+
+describe("event and property definitions", () => {
+  test.fails("event-definition-get — waits for GET event_definitions/by_name/?name=", async () => {
+    const answer = await answers("event-definition-get", { eventName: "$pageview" }, "$pageview");
+    expect(answer.text).not.toMatch("found: false");
+  });
+
+  test.fails("event-definition-update — waits for by_name and PATCH event_definitions/:id/ with stored metadata", () =>
+    answers(
+      "event-definition-update",
+      { eventName: "purchase", data: { description: "An order was paid", tags: ["checkout"] } },
+      "An order was paid",
+    ));
+
+  test.fails("property-definition-update — waits for ?properties= and PATCH property_definitions/:id/", () =>
+    answers(
+      "property-definition-update",
+      { propertyName: "price", data: { description: "Unit price" } },
+      "Unit price",
+    ));
+
+  test.fails("read-data-schema events — waits for POST mcp_tools/read_taxonomy/", () =>
+    answers("read-data-schema", { query: { kind: "events" } }, "purchase"));
+
+  test.fails("read-data-schema event_properties — waits for POST mcp_tools/read_taxonomy/", () =>
+    answers(
+      "read-data-schema",
+      { query: { kind: "event_properties", event_name: "purchase" } },
+      "price",
+    ));
+});
+
+describe("insights and dashboards", () => {
+  let insight = 0;
+  let dashboard = 0;
+  let tile = 0;
+
+  test("insights-list", () =>
+    answers("insights-list", {}, "Pageviews", harness.seed.insight.short_id));
+  test("insight-get by id", () =>
+    answers("insight-get", { id: harness.seed.insight.id }, "Pageviews"));
+  test("insight-get by short_id", () =>
+    answers("insight-get", { id: harness.seed.insight.short_id }, "Pageviews"));
+
+  test("insight-query", async () => {
+    const answer = await answers(
+      "insight-query",
+      { insightId: harness.seed.insight.id },
+      "$pageview",
+    );
+    expect(oxtrailSaid(answer, /\/query\/$/).results[0].count).toBe(9);
+  });
+
+  test("insight-query as json, by short_id", () =>
+    answers(
+      "insight-query",
+      { insightId: harness.seed.insight.short_id, output_format: "json" },
+      /"count":\s*9/,
+    ));
+
+  test("insight-create", async () => {
+    const answer = await answers(
+      "insight-create",
+      {
+        name: "Purchases",
+        query: {
+          kind: "InsightVizNode",
+          source: {
+            kind: "TrendsQuery",
+            series: [{ kind: "EventsNode", event: "purchase", math: "total" }],
+            dateRange: { date_from: "-7d" },
+          },
+        },
+      },
+      "Purchases",
+    );
+    insight = oxtrailSaid(answer, /\/insights\/$/).id;
+  });
+
+  test("insight-update", () =>
+    answers(
+      "insight-update",
+      { id: insight, name: "Purchases this week", dashboards: [harness.seed.dashboard] },
+      "Purchases this week",
+    ));
+
+  test("insight-delete", async () => {
+    const answer = await answers("insight-delete", { id: insight });
+    expect(oxtrailSaid(answer, /\/insights\/\d+\/$/).deleted).toBe(true);
+  });
+
+  test("dashboards-get-all", () => answers("dashboards-get-all", {}, "Shop overview"));
+  test("dashboard-get", () =>
+    answers("dashboard-get", { id: harness.seed.dashboard }, "Pageviews"));
+
+  test("dashboard-insights-run", async () => {
+    const answer = await answers(
+      "dashboard-insights-run",
+      { id: harness.seed.dashboard },
+      "Pageviews",
+    );
+    expect(oxtrailSaid(answer, /\/run_insights\//).results).toHaveLength(1);
+  });
+
+  test("dashboard-insights-run as json", () =>
+    answers(
+      "dashboard-insights-run",
+      { id: harness.seed.dashboard, output_format: "json" },
+      /"count":\s*9/,
+    ));
+
+  test("dashboard-create", async () => {
+    const answer = await answers("dashboard-create", { name: "Checkout" }, "Checkout");
+    dashboard = oxtrailSaid(answer, /\/dashboards\/$/).id;
+  });
+
+  test("dashboard-update", () =>
+    answers(
+      "dashboard-update",
+      { id: dashboard, name: "Checkout health", pinned: true },
+      "Checkout health",
+    ));
+
+  test("dashboard-create-tile", async () => {
+    const answer = await answers(
+      "dashboard-create-tile",
+      { id: dashboard, type: "text", body: "## Notes" },
+      "## Notes",
+    );
+    tile = oxtrailSaid(answer, /\/create_text_tile\/$/).id;
+  });
+
+  test("dashboard-delete-tile", () =>
+    answers("dashboard-delete-tile", { id: dashboard, tile_id: tile }));
+
+  test("dashboard-delete", async () => {
+    const answer = await answers("dashboard-delete", { id: dashboard });
+    expect(oxtrailSaid(answer, /\/dashboards\/\d+\/$/).deleted).toBe(true);
+  });
+});
+
+describe("queries", () => {
+  const week = { date_from: "-7d" };
+
+  test("query-trends", async () => {
+    const answer = await answers(
+      "query-trends",
+      { series: [{ kind: "EventsNode", event: "$pageview", math: "total" }], dateRange: week },
+      "$pageview",
+    );
+    expect(oxtrailSaid(answer, /\/query\/$/).results[0].count).toBe(9);
+  });
+
+  test("query-trends with daily actives and a breakdown", async () => {
+    const answer = await answers(
+      "query-trends",
+      {
+        series: [{ kind: "EventsNode", event: "$pageview", math: "dau" }],
+        dateRange: week,
+        breakdownFilter: { breakdowns: [{ property: "$browser", type: "event" }] },
+      },
+      "Chrome",
+    );
+    expect(oxtrailSaid(answer, /\/query\/$/).results[0].breakdown_value).toEqual(["Chrome"]);
+  });
+
+  test("query-funnel", async () => {
+    const steps = ["$pageview", "add_to_cart", "purchase"].map((event) => ({
+      kind: "EventsNode",
+      event,
+    }));
+    const answer = await answers("query-funnel", { series: steps, dateRange: week }, "add_to_cart");
+    const counts = oxtrailSaid(answer, /\/query\/$/).results.map(
+      (step: { count: number }) => step.count,
+    );
+    expect(counts).toEqual([3, 2, 1]);
+  });
+
+  test("query-retention", async () => {
+    const pageview = { id: "$pageview", type: "events" };
+    const answer = await answers(
+      "query-retention",
+      {
+        retentionFilter: {
+          targetEntity: pageview,
+          returningEntity: pageview,
+          period: "Day",
+          totalIntervals: 7,
+        },
+        dateRange: week,
+      },
+      "Day 0",
+    );
+    expect(oxtrailSaid(answer, /\/query\/$/).results.length).toBeGreaterThan(0);
+  });
+
+  test("query-web-overview", async () => {
+    const answer = await answers("query-web-overview", { dateRange: week }, "visitors");
+    const visitors = oxtrailSaid(answer, /\/query\/$/).results.find(
+      (metric: { key: string }) => metric.key === "visitors",
+    );
+    expect(visitors.value).toBe(3);
+  });
+
+  test("query-web-stats", () =>
+    answers("query-web-stats", { breakdownBy: "Page", dateRange: week }, "/"));
+});
+
+describe("error tracking", () => {
+  test("query-error-tracking-issues-list", () =>
+    answers("query-error-tracking-issues-list", {}, "TypeError", harness.seed.issue));
+  test("query-error-tracking-issue", () =>
+    answers("query-error-tracking-issue", { issueId: harness.seed.issue }, "addToCart"));
+  test("query-error-tracking-issue-events", () =>
+    answers("query-error-tracking-issue-events", { issueId: harness.seed.issue }, "bob"));
+
+  test("error-tracking-issues-partial-update", async () => {
+    await answers(
+      "error-tracking-issues-partial-update",
+      { id: harness.seed.issue, status: "resolved", severity: "high" },
+      "resolved",
+    );
+    await answers("query-error-tracking-issues-list", { status: "resolved" }, harness.seed.issue);
+  });
+});
+
+describe("logs", () => {
+  const hour = { dateRange: { date_from: "-1h" } };
+
+  test("query-logs", () =>
+    answers("query-logs", { query: hour }, "payment failed", "payment retried"));
+
+  test("query-logs by severity and service", async () => {
+    const query = { ...hour, severityLevels: ["error"], serviceNames: ["checkout"] };
+    const answer = await answers("query-logs", { query }, "payment failed");
+    expect(answer.text).not.toMatch("payment retried");
+  });
+
+  test("logs-count", async () => {
+    const answer = await answers("logs-count", { query: hour });
+    expect(oxtrailSaid(answer, /\/count\/$/).count).toBe(2);
+  });
+
+  test("logs-count-ranges", () => answers("logs-count-ranges", { query: hour }, "date_from"));
+  test("logs-sparkline-query", () => answers("logs-sparkline-query", { query: hour }, "error"));
+  test("logs-attributes-list", () => answers("logs-attributes-list", {}, "http.status_code"));
+  test("logs-attributes-list for resources", () =>
+    answers("logs-attributes-list", { attribute_type: "resource" }, "service.name"));
+  test("logs-attribute-values-list", () =>
+    answers("logs-attribute-values-list", { key: "http.status_code" }, "502"));
+  test("logs-attribute-values-list for resources", () =>
+    answers(
+      "logs-attribute-values-list",
+      { key: "service.name", attribute_type: "resource" },
+      "checkout",
+    ));
+});
+
+describe("session recordings", () => {
+  test("query-session-recordings-list", () =>
+    answers("query-session-recordings-list", { date_from: "-1d" }, harness.seed.session));
+  test("session-recording-get", () =>
+    answers("session-recording-get", { id: harness.seed.session }, "https://shop.example/"));
+  test("session-recording-console-logs-list", () =>
+    answers("session-recording-console-logs-list", { id: harness.seed.session }, "Payment failed"));
+
+  test("session-recording-delete", async () => {
+    await answers("session-recording-delete", { id: harness.seed.session });
+    const answer = await answers("query-session-recordings-list", { date_from: "-1d" });
+    expect(oxtrailSaid(answer, /\/query\/$/).results).toEqual([]);
+  });
+});
+
+describe("tools Oxtrail has no endpoint for", () => {
+  test.fails("feature-flag-get-all — waits for unserved /api routes to answer a JSON 404 with a detail", async () => {
+    const answer = await call("feature-flag-get-all");
+    expect(answer.text).toMatch("posthog-error-detail");
+  });
+});

@@ -3,19 +3,25 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use super::spool::{self, Spool};
 
 use crate::errors::ExceptionStep;
 use crate::errors::store::Linked;
-use crate::models::{Event, LogRecord};
+use crate::models::Event;
 use crate::persons::PersonStep;
 use crate::persons::store::{self, EventRef};
 
-/// Most events written in one transaction.
+/// Most events written in one transaction…
 const MAX_BATCH: usize = 1_000;
+/// …and most of their bytes, as [`NewEvent::weight`] counts them.
+const MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
+/// Bytes of events, logs and recordings waiting in memory; past it intake answers 503.
+pub const MAX_QUEUED_BYTES: usize = 256 * 1024 * 1024;
+/// The queue's budget is counted in units of this many bytes.
+const BUDGET_UNIT: usize = 1024;
 
 /// An event accepted by intake, waiting to be written.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -34,6 +40,14 @@ pub struct NewEvent {
     pub exception: Option<ExceptionStep>,
 }
 
+impl NewEvent {
+    /// Roughly the memory it takes while queued: twice its properties, for the person changes
+    /// read from them, and its other fields.
+    pub fn weight(&self) -> usize {
+        256 + 2 * self.properties.len() + self.event.len() + self.distinct_id.len()
+    }
+}
+
 /// Intake can't take the events now (queue full, or the spool unwritable): answer 503 so the SDK retries.
 #[derive(Debug, PartialEq, Eq)]
 pub struct QueueFull;
@@ -44,25 +58,45 @@ pub struct EventWriter {
     sender: mpsc::Sender<Queued>,
     jobs: mpsc::Sender<Job>,
     spool: Option<Arc<Mutex<Spool>>>,
+    /// [`MAX_QUEUED_BYTES`] in [`BUDGET_UNIT`]s; what's queued holds its share until written.
+    budget: Arc<Semaphore>,
 }
 
-/// An event and the spool segment holding it.
+/// An event, the spool segment holding it, and its request's share of the queue's budget.
 struct Queued {
     event: NewEvent,
     segment: Option<u64>,
+    _budget: Option<Arc<OwnedSemaphorePermit>>,
 }
 
 /// A write that waits its turn between event batches.
 enum Write {
-    Logs(Vec<LogRecord>),
+    /// A request's logs, of which the first `stored` records are written.
+    Logs {
+        rows: crate::logs::Rows,
+        stored: usize,
+    },
     Recording(Box<crate::replay::Snapshot>),
     DeleteRecordings(uuid::Uuid, Vec<String>),
+    /// A batch of the project's logs from before `before_us`.
+    ExpireLogs {
+        project: uuid::Uuid,
+        before_us: i64,
+    },
+    /// A batch of the project's recordings expired at `now_ms`.
+    ExpireRecordings {
+        project: uuid::Uuid,
+        default_days: i64,
+        now_ms: i64,
+    },
 }
 
-/// A write, and the request waiting to hear it was stored.
+/// A write, the request waiting to hear it was stored and how many rows it deleted, and its share
+/// of the queue's budget.
 struct Job {
     write: Write,
-    stored: oneshot::Sender<Result<(), QueueFull>>,
+    stored: oneshot::Sender<Result<u64, QueueFull>>,
+    _budget: Option<OwnedSemaphorePermit>,
 }
 
 /// Requests waiting for the writer; more answer 503.
@@ -72,7 +106,7 @@ impl EventWriter {
     /// Starts the writer task with the queue in memory only. It ends once every `EventWriter`
     /// clone is dropped and the queue is empty.
     pub fn start(db: toasty::Db, capacity: usize) -> (Self, JoinHandle<()>) {
-        Self::spawn(db, capacity, None)
+        Self::spawn(db, capacity, MAX_QUEUED_BYTES, None)
     }
 
     /// Starts the writer task with every accepted event spooled in `dir` until stored.
@@ -83,25 +117,39 @@ impl EventWriter {
         dir: &Path,
     ) -> std::io::Result<(Self, JoinHandle<()>)> {
         let spool = Arc::new(Mutex::new(Spool::open(dir)?));
-        Ok(Self::spawn(db, capacity, Some(spool)))
+        Ok(Self::spawn(db, capacity, MAX_QUEUED_BYTES, Some(spool)))
     }
 
     fn spawn(
         db: toasty::Db,
         capacity: usize,
+        budget_bytes: usize,
         spool: Option<Arc<Mutex<Spool>>>,
     ) -> (Self, JoinHandle<()>) {
         let (sender, receiver) = mpsc::channel(capacity);
         let (jobs, job_receiver) = mpsc::channel(WAITING_JOBS);
         let task = tokio::spawn(run(db, receiver, job_receiver, spool.clone()));
+        let units = (budget_bytes / BUDGET_UNIT).clamp(1, Semaphore::MAX_PERMITS);
         (
             Self {
                 sender,
                 jobs,
                 spool,
+                budget: Arc::new(Semaphore::new(units)),
             },
             task,
         )
+    }
+
+    /// `bytes` of the queue's budget, or [`QueueFull`] when they aren't free now.
+    fn reserve(&self, bytes: usize) -> Result<OwnedSemaphorePermit, QueueFull> {
+        let total = (MAX_QUEUED_BYTES / BUDGET_UNIT).min(Semaphore::MAX_PERMITS);
+        let units = bytes.div_ceil(BUDGET_UNIT).clamp(1, total);
+        let units = u32::try_from(units).map_err(|_| QueueFull)?;
+        self.budget
+            .clone()
+            .try_acquire_many_owned(units)
+            .map_err(|_| QueueFull)
     }
 
     /// Queues all of `events` or none of them.
@@ -109,6 +157,7 @@ impl EventWriter {
         if events.is_empty() {
             return Ok(());
         }
+        let budget = Arc::new(self.reserve(events.iter().map(NewEvent::weight).sum())?);
         // One lock over spooling and queueing, so the queue keeps the spool's order.
         let mut spool = self.spool.as_ref().map(|spool| lock(spool));
         let permits = self
@@ -124,17 +173,24 @@ impl EventWriter {
             None => None,
         };
         for (permit, event) in permits.zip(events) {
-            permit.send(Queued { event, segment });
+            permit.send(Queued {
+                event,
+                segment,
+                _budget: Some(budget.clone()),
+            });
         }
         Ok(())
     }
 
-    /// Writes `rows` between event batches and waits until they are stored.
-    pub async fn store_logs(&self, rows: Vec<LogRecord>) -> Result<(), QueueFull> {
-        if rows.is_empty() {
+    /// Writes a request's logs between event batches and waits until they are stored.
+    pub async fn store_logs(&self, rows: crate::logs::Rows) -> Result<(), QueueFull> {
+        if rows.records.is_empty() {
             return Ok(());
         }
-        self.job(Write::Logs(rows)).await
+        let budget = self.reserve(rows.bytes)?;
+        self.job(Write::Logs { rows, stored: 0 }, Some(budget))
+            .await
+            .map(drop)
     }
 
     /// Writes a recording's block between event batches and waits until it is stored.
@@ -142,7 +198,10 @@ impl EventWriter {
         &self,
         snapshot: crate::replay::Snapshot,
     ) -> Result<(), QueueFull> {
-        self.job(Write::Recording(Box::new(snapshot))).await
+        let budget = self.reserve(BUDGET_UNIT + snapshot.block.len())?;
+        self.job(Write::Recording(Box::new(snapshot)), Some(budget))
+            .await
+            .map(drop)
     }
 
     /// Deletes recordings between event batches, so a delete never races a block being written.
@@ -154,13 +213,59 @@ impl EventWriter {
         if sessions.is_empty() {
             return Ok(());
         }
-        self.job(Write::DeleteRecordings(project, sessions)).await
+        self.job(Write::DeleteRecordings(project, sessions), None)
+            .await
+            .map(drop)
     }
 
-    async fn job(&self, write: Write) -> Result<(), QueueFull> {
+    /// Deletes up to [`LOGS_BATCH`](crate::retention::LOGS_BATCH) of the project's logs from
+    /// before `before_us`, oldest first; returns how many. Waits for room in the queue.
+    pub async fn expire_logs(&self, project: uuid::Uuid, before_us: i64) -> Result<u64, QueueFull> {
+        self.queued_job(Write::ExpireLogs { project, before_us })
+            .await
+    }
+
+    /// Deletes up to [`RECORDINGS_BATCH`](crate::retention::RECORDINGS_BATCH) of the project's
+    /// recordings expired at `now_ms`; returns how many. Waits for room in the queue.
+    pub async fn expire_recordings(
+        &self,
+        project: uuid::Uuid,
+        default_days: i64,
+        now_ms: i64,
+    ) -> Result<u64, QueueFull> {
+        self.queued_job(Write::ExpireRecordings {
+            project,
+            default_days,
+            now_ms,
+        })
+        .await
+    }
+
+    async fn job(
+        &self,
+        write: Write,
+        budget: Option<OwnedSemaphorePermit>,
+    ) -> Result<u64, QueueFull> {
         let (stored, done) = oneshot::channel();
         self.jobs
-            .try_send(Job { write, stored })
+            .try_send(Job {
+                write,
+                stored,
+                _budget: budget,
+            })
+            .map_err(|_| QueueFull)?;
+        done.await.unwrap_or(Err(QueueFull))
+    }
+
+    async fn queued_job(&self, write: Write) -> Result<u64, QueueFull> {
+        let (stored, done) = oneshot::channel();
+        self.jobs
+            .send(Job {
+                write,
+                stored,
+                _budget: None,
+            })
+            .await
             .map_err(|_| QueueFull)?;
         done.await.unwrap_or(Err(QueueFull))
     }
@@ -170,13 +275,33 @@ fn lock(spool: &Mutex<Spool>) -> std::sync::MutexGuard<'_, Spool> {
     spool.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Stores the events a previous run spooled but may not have written, then deletes its segments.
-/// Events already stored are skipped, so their person changes don't apply twice.
+/// Stores the events a previous run spooled but may not have written, a segment at a time and a
+/// few megabytes at a time, deleting each segment once stored. Stored events are skipped, so
+/// their person changes don't apply twice.
 pub async fn recover(db: &mut toasty::Db, dir: &Path) -> anyhow::Result<usize> {
-    let (events, files) = spool::leftovers(dir)?;
+    let mut recovered = 0;
+    for path in spool::segments(dir)? {
+        let mut chunk = Vec::new();
+        let mut bytes = 0;
+        for event in spool::read(&path)? {
+            bytes += event.weight();
+            chunk.push(event);
+            if chunk.len() >= MAX_BATCH || bytes >= MAX_BATCH_BYTES {
+                recovered += store_fresh(db, std::mem::take(&mut chunk)).await?;
+                bytes = 0;
+            }
+        }
+        recovered += store_fresh(db, chunk).await?;
+        std::fs::remove_file(&path)?;
+    }
+    Ok(recovered)
+}
+
+/// Writes the events of `chunk` not stored yet, each uuid once; returns how many.
+async fn store_fresh(db: &mut toasty::Db, chunk: Vec<NewEvent>) -> anyhow::Result<usize> {
     let mut seen = HashSet::new();
     let mut fresh = Vec::new();
-    for event in events {
+    for event in chunk {
         if seen.insert(event.uuid)
             && Event::filter_by_uuid(event.uuid)
                 .first()
@@ -187,21 +312,19 @@ pub async fn recover(db: &mut toasty::Db, dir: &Path) -> anyhow::Result<usize> {
             fresh.push(Queued {
                 event,
                 segment: None,
+                _budget: None,
             });
         }
     }
-    for chunk in fresh.chunks(MAX_BATCH) {
-        write(db, chunk).await?;
-    }
-    for file in files {
-        std::fs::remove_file(file)?;
+    if !fresh.is_empty() {
+        write(db, &fresh).await?;
     }
     Ok(fresh.len())
 }
 
-/// Writes event batches in order, and log requests between them. A failed batch is retried with
-/// backoff, never dropped, so a full queue makes intake answer 503 meanwhile; after [`ATTEMPTS`]
-/// it's written one event at a time.
+/// Writes event batches in order, and jobs between them, waiting events going between a job's
+/// transactions too. A failed batch is retried with backoff, never dropped (intake answers 503 while
+/// the queue is full); after [`ATTEMPTS`] it's written one event at a time.
 async fn run(
     mut db: toasty::Db,
     mut receiver: mpsc::Receiver<Queued>,
@@ -213,8 +336,26 @@ async fn run(
         tokio::select! {
             biased;
             Some(job) = jobs.recv() => {
-                let stored = write_job(&mut db, &job.write).await;
-                let _ = job.stored.send(stored);
+                let Job { mut write, stored, _budget } = job;
+                let result = loop {
+                    match write_step(&mut db, &mut write).await {
+                        Ok(Some(count)) => break Ok(count),
+                        Ok(None) => {
+                            take_waiting(&mut receiver, &mut batch);
+                            if !batch.is_empty() {
+                                write_events(&mut db, &batch, spool.as_deref()).await;
+                                batch.clear();
+                            }
+                        }
+                        Err(full) => break Err(full),
+                    }
+                };
+                let _ = stored.send(result);
+                take_waiting(&mut receiver, &mut batch);
+                if !batch.is_empty() {
+                    write_events(&mut db, &batch, spool.as_deref()).await;
+                    batch.clear();
+                }
             }
             count = receiver.recv_many(&mut batch, MAX_BATCH) => {
                 if count == 0 {
@@ -232,13 +373,36 @@ async fn run(
     }
 }
 
+/// Moves the events already waiting into `batch`, up to [`MAX_BATCH`].
+fn take_waiting(receiver: &mut mpsc::Receiver<Queued>, batch: &mut Vec<Queued>) {
+    while batch.len() < MAX_BATCH
+        && let Ok(queued) = receiver.try_recv()
+    {
+        batch.push(queued);
+    }
+}
+
 async fn write_events(db: &mut toasty::Db, batch: &[Queued], spool: Option<&Mutex<Spool>>) {
     if let Some(spool) = spool
         && let Err(error) = lock(spool).sync()
     {
         tracing::warn!(%error, "could not flush the spool");
     }
-    write_with_retries(db, batch).await;
+    let mut rest = batch;
+    while !rest.is_empty() {
+        let mut bytes = 0;
+        let size = rest
+            .iter()
+            .take_while(|queued| {
+                bytes += queued.event.weight();
+                bytes <= MAX_BATCH_BYTES
+            })
+            .count()
+            .max(1);
+        let (transaction, after) = rest.split_at(size);
+        write_with_retries(db, transaction).await;
+        rest = after;
+    }
     if let Some(spool) = spool {
         let mut stored: HashMap<u64, u64> = HashMap::new();
         for queued in batch {
@@ -253,23 +417,49 @@ async fn write_events(db: &mut toasty::Db, batch: &[Queued], spool: Option<&Mute
     }
 }
 
-/// Tries of a job before it's refused, so the SDK sends it again later.
+/// Tries of a job's transaction before the job is refused, so the SDK sends it again later.
 const JOB_ATTEMPTS: u32 = 3;
 
-async fn write_job(db: &mut toasty::Db, write: &Write) -> Result<(), QueueFull> {
+/// Runs the next transaction of `write`: `Some(rows deleted)` once it's all done, `None` while
+/// more remain.
+async fn write_step(db: &mut toasty::Db, write: &mut Write) -> Result<Option<u64>, QueueFull> {
     let mut delay = Duration::from_millis(100);
     for attempt in 1..=JOB_ATTEMPTS {
         let result = match write {
-            Write::Logs(rows) => crate::logs::store(db, rows).await,
-            Write::Recording(snapshot) => crate::replay::store(db, snapshot).await,
-            Write::DeleteRecordings(project, sessions) => {
-                crate::replay::delete(db, *project, sessions).await
+            Write::Logs { rows, stored } => crate::logs::store(db, rows, stored)
+                .await
+                .map(|done| done.then_some(0)),
+            Write::Recording(snapshot) => {
+                crate::replay::store(db, snapshot).await.map(|()| Some(0))
             }
+            Write::DeleteRecordings(project, sessions) => {
+                crate::replay::delete(db, *project, sessions)
+                    .await
+                    .map(|()| Some(sessions.len() as u64))
+            }
+            Write::ExpireLogs { project, before_us } => {
+                crate::logs::expire(db, *project, *before_us, crate::retention::LOGS_BATCH)
+                    .await
+                    .map(Some)
+            }
+            Write::ExpireRecordings {
+                project,
+                default_days,
+                now_ms,
+            } => crate::replay::expire(
+                db,
+                *project,
+                *default_days,
+                *now_ms,
+                crate::retention::RECORDINGS_BATCH,
+            )
+            .await
+            .map(Some),
         };
         match result {
-            Ok(()) => return Ok(()),
+            Ok(done) => return Ok(done),
             Err(error) => {
-                tracing::error!(%error, attempt, "storing logs or a recording failed");
+                tracing::error!(%error, attempt, "a writer job failed");
                 if attempt < JOB_ATTEMPTS {
                     tokio::time::sleep(delay).await;
                     delay *= 2;
@@ -377,4 +567,178 @@ fn with_issue(properties: &str, issue: uuid::Uuid) -> String {
         serde_json::Value::String(issue.to_string()),
     );
     serde_json::Value::Object(object).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+    use crate::logs::Rows;
+    use crate::models::{LogRecord, Project};
+
+    fn log_row() -> LogRecord {
+        LogRecord {
+            uuid: uuid::Uuid::now_v7(),
+            project_id: uuid::Uuid::nil(),
+            timestamp_us: 0,
+            observed_us: 0,
+            body: "line".into(),
+            severity_text: "info".into(),
+            severity_number: 9,
+            service_name: String::new(),
+            attributes: "{}".into(),
+            resource_attributes: String::new(),
+            resource_fingerprint: String::new(),
+            instrumentation_scope: String::new(),
+            event_name: String::new(),
+            trace_id: String::new(),
+            span_id: String::new(),
+        }
+    }
+
+    fn logs(count: usize) -> Rows {
+        Rows {
+            records: (0..count).map(|_| log_row()).collect(),
+            resources: Vec::new(),
+            bytes: count * 256,
+        }
+    }
+
+    fn pageview(properties: String) -> NewEvent {
+        NewEvent {
+            uuid: uuid::Uuid::now_v7(),
+            project_id: uuid::Uuid::nil(),
+            event: "$pageview".into(),
+            distinct_id: "d".into(),
+            timestamp_ms: 0,
+            received_at_ms: 0,
+            properties,
+            ip: None,
+            person: PersonStep::Personless,
+            exception: None,
+        }
+    }
+
+    async fn count(db: &toasty::Db, table: &str) -> i64 {
+        let rows = toasty::sql::query(format!("SELECT CAST(count(*) AS INTEGER) FROM {table}"))
+            .column_types([toasty::stmt::Type::I64])
+            .exec(&mut db.clone())
+            .await
+            .unwrap();
+        match &rows[0] {
+            toasty::stmt::Value::Record(record) => match record.fields[0] {
+                toasty::stmt::Value::I64(count) => count,
+                _ => 0,
+            },
+            _ => 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn jobs_without_pause_leave_events_their_turn() {
+        let db = crate::db::open("turso::memory:").await.unwrap();
+        let (writer, _task) = EventWriter::start(db.clone(), 10);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut senders = Vec::new();
+        for _ in 0..4 {
+            let (writer, stop) = (writer.clone(), stop.clone());
+            senders.push(tokio::spawn(async move {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = writer.store_logs(logs(1)).await;
+                }
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let event = pageview("{}".into());
+        let uuid = event.uuid;
+        writer.try_send_all(vec![event]).unwrap();
+        let stored = tokio::time::timeout(Duration::from_secs(5), async {
+            while Event::filter_by_uuid(uuid)
+                .first()
+                .exec(&mut db.clone())
+                .await
+                .unwrap()
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        stop.store(true, Ordering::Relaxed);
+        for sender in senders {
+            sender.await.unwrap();
+        }
+        assert!(stored.is_ok(), "the event waited behind the jobs");
+    }
+
+    /// The review's stall: one big log request held the database, and every other write failed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_big_log_job_lets_other_writes_in() {
+        let dir = std::env::temp_dir().join(format!("oxtrail-writer-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = format!("turso:{}", dir.join("oxtrail.db").display());
+        let db = crate::db::open(&url).await.unwrap();
+        let (writer, _task) = EventWriter::start(db.clone(), 10);
+        let job = tokio::spawn({
+            let writer = writer.clone();
+            async move { writer.store_logs(logs(20_000)).await }
+        });
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while count(&db, "log_records").await == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("no log transaction committed");
+        let event = pageview("{}".into());
+        let uuid = event.uuid;
+        writer.try_send_all(vec![event]).unwrap();
+        toasty::create!(Project {
+            name: "Shop".to_owned(),
+            api_token: "phc_shop".to_owned(),
+            created_at_ms: 0,
+        })
+        .exec(&mut db.clone())
+        .await
+        .unwrap();
+        while Event::filter_by_uuid(uuid)
+            .first()
+            .exec(&mut db.clone())
+            .await
+            .unwrap()
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            !job.is_finished(),
+            "the write and the event waited for the whole job"
+        );
+        job.await.unwrap().unwrap();
+        assert_eq!(count(&db, "log_records").await, 20_000);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_queue_is_bounded_by_bytes() {
+        let mut db = crate::db::open("turso::memory:").await.unwrap();
+        let (writer, task) = EventWriter::spawn(db.clone(), 1_000, 100 * 1024, None);
+        // An open transaction stalls the writer, as a long job did.
+        let tx = db.transaction().await.unwrap();
+        let properties = format!("{{\"blob\":\"{}\"}}", "x".repeat(10_000));
+        let mut queued = 0;
+        while writer
+            .try_send_all(vec![pageview(properties.clone())])
+            .is_ok()
+        {
+            queued += 1;
+            assert!(queued < 100, "the queue took more than its bytes");
+        }
+        assert!((4..=5).contains(&queued), "{queued} events queued");
+        tx.commit().await.unwrap();
+        drop(writer);
+        task.await.unwrap();
+        assert_eq!(Event::all().exec(&mut db).await.unwrap().len(), queued);
+    }
 }

@@ -47,8 +47,9 @@ One unparseable event fails the whole request (400). `$performance_event` is rem
 4. Compression hint: query `compression`, else form `compression`, else `Content-Encoding`. Case-insensitive:
    `gzip`/`gzip-js` → gzip, `lz64`/`lz-string` → lz-string, `base64`/`b64` → base64, other → none.
 5. Hint `base64` and base64-like `data` → decode.
-6. Gzip when hinted **or the bytes start with `1f 8b`**; lz-string when hinted (`compressToBase64` format,
-   unconfirmed: decoder in `rust/common/compression`, not read); else UTF-8.
+6. Gzip when hinted **or the bytes start with `1f 8b`**; lz-string when hinted (`compressToBase64` format),
+   decoded as PostHog's `decompress_lz64_capped` (`rust/common/compression/src/lz64.rs`) decodes it: the output
+   is counted in UTF-8 bytes as it grows and refused (413) once past the decoded limit; else UTF-8.
 7. Only on `/e`, `/capture`, `/engage`, `/track` (not `/i/v0/e`, not `/batch`): text still base64-like → decode again.
 
 posthog-js today sends gzip as raw bytes, `Content-Type: text/plain`, **with no hint at all** (magic-byte sniffing is
@@ -73,7 +74,8 @@ routes. Valid: non-empty, ≤ 64 bytes, ASCII, no NUL, not `phx_` (personal key)
 naive as UTC, `+HH` → `+HH:00`). Computed timestamp:
 1. `timestamp` and `sent_at` known: `timestamp - (sent_at - now)`; without `sent_at`: `timestamp`.
 2. `timestamp` absent or unparseable: `now` (not an error).
-3. `offset` present: `now - offset` ms, overriding the above.
+3. `offset` present: `now - offset` ms, overriding the above; ignored, as PostHog ignores it, when that falls
+   outside the years chrono can hold (±262,000).
 4. `properties.$ignore_sent_at: true` skips the `sent_at` correction.
 5. More than 23 h ahead of `now` → `now`; year outside 0–9999 → Unix epoch.
 
@@ -322,9 +324,38 @@ posthog-js `packages/browser/src/posthog-core.ts`, `packages/browser/src/extensi
   queue, or a spool that can't be written, answers 503 (V1: with `Retry-After: 1`). A failed batch write is
   retried with backoff, never dropped; after 10 tries it's written one event at a time, and only an event that
   still fails is lost (logged). On startup, events a crash left in the spool are stored, skipping stored ones.
-- Properties over 1 MiB: legacy capture answers 413 for the request; Capture V1 stores the event with `{}`.
+- Properties over 1 MiB: legacy capture answers 413 for the request; Capture V1 stores the event with `{}`
+  (without its person changes when the properties as sent are over 1 MiB).
+- The token, and whether it names a project, are checked before any event is read (§8). So a request without
+  a token answers 401 even when its events are malformed, and one whose token names no project answers 200
+  without its events being read, even when they are malformed (PostHog reads them first and answers 400).
+- A `{"api_key", "batch"}` wrapper, a Capture V1 body or batch item with a key repeated is refused (400): it is
+  read without building it, and that reader refuses repeated fields. PostHog keeps the last.
 - No feature flags yet: `/flags` and `/decide` always answer "no flags", and remote config says `hasFeatureFlags: false`.
 - No 408 for stalled bodies and no quota or rate limits.
+
+## 8. Limits
+
+Taken from PostHog's capture (`rust/capture/src/{router,setup,config}.rs`, `payload/decompression.rs`) where it
+has them; Oxtrail's own otherwise. An SDK sending as PostHog's SDKs do stays far below every one.
+
+| What | Limit | Past it | From |
+| --- | --- | --- | --- |
+| Legacy capture body | 20 MiB on the wire, 100 MiB decoded (gzip, base64 and lz-string alike) | 413 | PostHog: `BATCH_BODY_SIZE`, `EVENT_PAYLOAD_MAX_BYTES` (5 × it) |
+| One legacy event | 1 MiB of JSON as sent, checked before it's read; 1 MiB of properties once prepared | 413 for the request | PostHog: its Kafka message limit (`1000000`) |
+| Capture V1 body | 10 MiB on the wire, 50 MiB decoded | 413 `payload_too_large` | PostHog: `V1_MAX_COMPRESSED_BODY_BYTES`, `V1_MAX_DECOMPRESSED_BODY_BYTES` |
+| One Capture V1 event | 1 MiB of properties | stored with `{}` | Oxtrail |
+| Decoding | 2 to 4 requests (the cores) decode and read their events at once, off the threads that answer requests; the others wait | waits | Oxtrail (PostHog: an optional `CONCURRENCY_LIMIT`) |
+| Waiting to be written | 100,000 events, and 256 MiB of events, logs and recordings (an event counts twice its properties) | 503 (V1 with `Retry-After: 1`) | Oxtrail |
+| One write transaction | 1,000 events or 16 MiB of them | the rest go in the next | Oxtrail |
+
+The spool on disk holds what waits to be written, so it is bounded by the same 256 MiB (as JSON lines, at most
+about twice that) plus a segment. A restart reads it a segment at a time, 1,000 events or 16 MiB at a time.
+
+Order of checks on legacy capture: decode (400, 413), find the events (400), the token (401: missing, mixed or
+invalid), each event's size (413), the project (unknown: 200, nothing read), each event (400). Capture V1 checks
+its headers and token first, as PostHog does, then decodes. Writes from outside the writer (sign-in, dashboard
+edits) wait their turn for the database instead of failing while it writes.
 - `/static/` is not hosted: `GET /static/<version>/<file>.js` and `/static/<file>.js?v=<version>` answer 302 to
   `https://cdn.jsdelivr.net/npm/posthog-js@<version>/dist/<file>.js`, the same file from npm (its hashes match the
   SDK's `integrity.json`). Without a version (the snippet's `array.js`) the target is the posthog-js release the tests

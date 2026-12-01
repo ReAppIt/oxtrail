@@ -28,8 +28,15 @@ jobs:
       - run: cargo test --locked
 
   web:
-    # The UI, built into the binary, and the official SDKs, unchanged, against a running Oxtrail.
+    # The UI, built into the binary, and the official SDKs and MCP server, unchanged, against a running Oxtrail.
     runs-on: ubuntu-24.04
+    services:
+      # PostHog's MCP server keeps its sessions in Redis.
+      redis:
+        image: redis:8.8.3
+        ports:
+          - 6379:6379
+        options: --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 2s --health-retries 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,6 +50,36 @@ jobs:
       - run: vp run build
       - run: vp -C tests/sdk exec playwright install --with-deps chromium
       - run: cargo test --locked --test ui --test sdk_node --test sdk_browser -- --include-ignored
+      # PostHog's MCP server, built from its MIT sources (never ee/) at master of 2026-11-16 (tests/mcp).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: PostHog/posthog
+          ref: 5be523f1f4d7dcd5f2afa525830d8b67f65e8f01
+          path: posthog
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/*/
+            /packages/
+            /patches/
+            /tools/openapi-codegen/
+            /services/mcp/
+            /products/*/mcp/
+            /products/product_analytics/frontend/
+            /products/notebooks/
+            /products/posthog_ai/skills/querying-posthog-data/
+            /products/ai_observability/backend/prompts/
+      - run: vp install --frozen-lockfile --filter '@posthog/mcp...'
+        working-directory: posthog
+      - run: vp exec tsx scripts/build-hono.ts
+        working-directory: posthog/services/mcp
+      - run: vp test run
+        working-directory: tests/mcp
+        env:
+          OXTRAIL_BIN: ${{ github.workspace }}/target/debug/oxtrail
+          POSTHOG_MCP_SERVER: ${{ github.workspace }}/posthog/services/mcp/dist/hono-server.mjs
+          REDIS_URL: redis://127.0.0.1:6379
 
   image:
     # The image, started from compose.yaml as Coolify, Dokploy or a self-hoster would, driven in Chromium (tests/e2e).

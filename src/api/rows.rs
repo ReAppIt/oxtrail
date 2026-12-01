@@ -20,6 +20,7 @@ pub const EVENT_COLUMNS: &[Type] = &[
 /// `id, properties, is_identified, created_at_ms`.
 pub const PERSON_COLUMNS: &[Type] = &[Type::Bytes, Type::String, Type::Bool, Type::I64];
 
+#[derive(Clone)]
 enum Bind {
     Text(String),
     Int(i64),
@@ -28,6 +29,7 @@ enum Bind {
 }
 
 /// The parameters of one statement; `?1` is always the project.
+#[derive(Clone)]
 pub struct Binds(Vec<Bind>);
 
 impl Binds {

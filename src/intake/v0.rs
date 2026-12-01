@@ -9,10 +9,11 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 
 use super::decode::{self, DecodeError, LegacyInput};
-use super::time::{correct_skew, parse_lenient};
+use super::time::{correct_skew, from_offset, parse_lenient};
 use super::token;
 use super::writer::NewEvent;
 use super::{MAX_EVENT_BYTES, client_ip, normalize_distinct_id, now_v7_at};
+use super::{cpu, raw};
 use crate::clock::now_ms;
 use crate::http::AppState;
 use crate::persons::{self, PersonStep};
@@ -89,11 +90,11 @@ pub async fn handle(
 
     let received_at_ms = now_ms();
     let input = LegacyInput {
-        body: &body,
-        query_data: param("data"),
-        query_compression: param("compression"),
-        content_type: header(header::CONTENT_TYPE),
-        content_encoding: header(header::CONTENT_ENCODING),
+        body,
+        query_data: param("data").map(str::to_owned),
+        query_compression: param("compression").map(str::to_owned),
+        content_type: header(header::CONTENT_TYPE).map(str::to_owned),
+        content_encoding: header(header::CONTENT_ENCODING).map(str::to_owned),
         second_base64_pass: !matches!(route, Route::Plain),
     };
     let ip = client_ip(&headers, peer);
@@ -101,7 +102,8 @@ pub async fn handle(
         .or_else(|| param("sent_at"))
         .and_then(|value| value.parse::<i64>().ok())
         .filter(|ms| *ms > EARLIEST_SENT_AT_MS);
-    let result = accept(&state, route, &input, query_sent_at, received_at_ms, ip).await;
+    let engage = matches!(route, Route::Engage);
+    let result = accept(&state, engage, input, query_sent_at, received_at_ms, ip).await;
 
     match result {
         Ok(Accepted::Stored | Accepted::UnknownProject) if param("beacon") == Some("1") => {
@@ -125,61 +127,22 @@ enum Accepted {
     QueueFull,
 }
 
+/// Decodes and splits the body, checks its token and project, and only then reads its events.
 async fn accept(
     state: &AppState,
-    route: Route,
-    input: &LegacyInput<'_>,
+    engage: bool,
+    input: LegacyInput,
     query_sent_at: Option<i64>,
     received_at_ms: i64,
     ip: Option<String>,
 ) -> Result<Accepted, Rejection> {
-    let text = decode::legacy(input, MAX_DECODED_BYTES).map_err(|error| match error {
-        DecodeError::Empty => Rejection::BadRequest("request missing data payload".into()),
-        DecodeError::Invalid(message) => Rejection::BadRequest(message),
-        DecodeError::TooLarge => Rejection::TooLarge("decoded payload too large".into()),
-    })?;
-    let payload: Value =
-        serde_json::from_str(&text).map_err(|error| Rejection::BadRequest(error.to_string()))?;
-    let batch = Batch::from_payload(payload, matches!(route, Route::Engage))?;
-    let sent_at_ms = batch
-        .sent_at
-        .as_deref()
-        .and_then(parse_lenient)
-        .or(query_sent_at);
-
-    let mut events = Vec::with_capacity(batch.events.len());
-    let mut event_tokens = Vec::new();
-    for raw in batch.events {
-        let event = parse_event(raw)?;
-        if event.name == "$performance_event" {
-            continue;
-        }
-        if let Some(token) = &event.token {
-            event_tokens.push(token.clone());
-        }
-        events.push(event);
-    }
-
-    let token = match batch.token {
-        Some(token) => token,
-        None => {
-            if event_tokens.windows(2).any(|pair| pair[0] != pair[1]) {
-                return Err(Rejection::Unauthorized(
-                    "batch submitted with inconsistent api_key values".into(),
-                ));
-            }
-            event_tokens.into_iter().next().ok_or_else(|| {
-                Rejection::Unauthorized("event submitted without an api_key".into())
-            })?
-        }
-    };
-    token::validate(&token)
+    let batch = cpu::run(move || Batch::read(&input)).await?;
+    token::validate(&batch.token)
         .map_err(|reason| Rejection::Unauthorized(format!("API key is not valid: {reason}")))?;
-    if events.is_empty() {
+    if batch.events == 0 {
         return Ok(Accepted::Stored);
     }
-
-    let project_id = match state.tokens.project_id(&token).await {
+    let project_id = match state.tokens.project_id(&batch.token).await {
         Ok(Some(id)) => id,
         Ok(None) => return Ok(Accepted::UnknownProject),
         Err(error) => {
@@ -187,62 +150,102 @@ async fn accept(
             return Ok(Accepted::QueueFull);
         }
     };
-
-    let new_events = events
-        .into_iter()
-        .map(|event| event.into_new_event(project_id, sent_at_ms, received_at_ms, ip.clone()))
-        .collect();
-    Ok(match state.events.try_send_all(new_events) {
-        Ok(()) => Accepted::Stored,
-        Err(_) => Accepted::QueueFull,
+    let writer = state.events.clone();
+    cpu::run(move || {
+        let sent_at_ms = batch
+            .split
+            .sent_at
+            .as_deref()
+            .and_then(parse_lenient)
+            .or(query_sent_at);
+        let mut new_events = Vec::with_capacity(batch.events);
+        batch.split.each(&batch.text, |event| {
+            let mut raw: Map<String, Value> = serde_json::from_str(event)
+                .map_err(|error| Rejection::BadRequest(error.to_string()))?;
+            if engage && batch.split.single && !raw.contains_key("event") {
+                raw.insert("event".into(), Value::String("$identify".into()));
+            }
+            let event = parse_event(raw)?;
+            if event.name != "$performance_event" {
+                new_events.push(event.into_new_event(
+                    project_id,
+                    sent_at_ms,
+                    received_at_ms,
+                    ip.clone(),
+                ));
+            }
+            Ok(())
+        })?;
+        drop(batch);
+        Ok(match writer.try_send_all(new_events) {
+            Ok(()) => Accepted::Stored,
+            Err(_) => Accepted::QueueFull,
+        })
     })
+    .await
 }
 
+/// A decoded body, its events found but not read, and its token.
 struct Batch {
-    token: Option<String>,
-    sent_at: Option<String>,
-    events: Vec<Map<String, Value>>,
+    text: String,
+    split: raw::Split,
+    events: usize,
+    token: String,
 }
 
 impl Batch {
-    fn from_payload(payload: Value, engage: bool) -> Result<Self, Rejection> {
-        match payload {
-            Value::Array(items) => Ok(Self {
-                token: None,
-                sent_at: None,
-                events: items.into_iter().map(as_object).collect::<Result<_, _>>()?,
-            }),
-            Value::Object(mut object) => {
-                let token = string_field(&object, &["api_key", "token"]);
-                if let (Some(token), Some(Value::Array(_))) = (&token, object.get("batch")) {
-                    let Some(Value::Array(items)) = object.remove("batch") else {
-                        unreachable!()
-                    };
-                    return Ok(Self {
-                        token: Some(token.clone()),
-                        sent_at: string_field(&object, &["sent_at"]),
-                        events: items.into_iter().map(as_object).collect::<Result<_, _>>()?,
-                    });
+    /// Refuses, in order: an undecodable body, a missing or mixed token, and an event over 1 MiB.
+    fn read(input: &LegacyInput) -> Result<Self, Rejection> {
+        let text = decode::legacy(input, MAX_DECODED_BYTES).map_err(|error| match error {
+            DecodeError::Empty => Rejection::BadRequest("request missing data payload".into()),
+            DecodeError::Invalid(message) => Rejection::BadRequest(message),
+            DecodeError::TooLarge => Rejection::TooLarge("decoded payload too large".into()),
+        })?;
+        let split = raw::split(&text, true).map_err(Rejection::BadRequest)?;
+        let (mut events, mut too_large) = (0, false);
+        let (mut first, mut mixed) = (None::<String>, false);
+        let _ = split.each(&text, |event| {
+            events += 1;
+            too_large |= event.len() > MAX_EVENT_BYTES;
+            if split.token.is_none()
+                && let (name, Some(token)) = raw::name_and_token(event)
+                && name.as_deref() != Some("$performance_event")
+            {
+                match &first {
+                    None => first = Some(token),
+                    Some(first) => mixed |= *first != token,
                 }
-                if engage && !object.contains_key("event") {
-                    object.insert("event".into(), Value::String("$identify".into()));
-                }
-                Ok(Self {
-                    token: None,
-                    sent_at: None,
-                    events: vec![object],
-                })
             }
-            _ => Err(Rejection::BadRequest(
-                "payload is not an object or array".into(),
-            )),
+            Ok::<_, ()>(())
+        });
+        let token = match (&split.token, first) {
+            (Some(token), _) => token.clone(),
+            (None, _) if mixed => {
+                return Err(Rejection::Unauthorized(
+                    "batch submitted with inconsistent api_key values".into(),
+                ));
+            }
+            (None, Some(token)) => token,
+            (None, None) => {
+                return Err(Rejection::Unauthorized(
+                    "event submitted without an api_key".into(),
+                ));
+            }
+        };
+        if too_large {
+            return Err(Rejection::TooLarge("one event is larger than 1 MiB".into()));
         }
+        Ok(Self {
+            text,
+            split,
+            events,
+            token,
+        })
     }
 }
 
 struct LegacyEvent {
     name: String,
-    token: Option<String>,
     distinct_id: String,
     uuid: Option<uuid::Uuid>,
     /// The `properties` object as JSON text.
@@ -274,8 +277,11 @@ impl LegacyEvent {
             ),
             None => received_at_ms,
         };
-        if let Some(offset) = self.offset_ms {
-            timestamp_ms = received_at_ms - offset;
+        if let Some(at) = self
+            .offset_ms
+            .and_then(|offset| from_offset(received_at_ms, offset))
+        {
+            timestamp_ms = at;
         }
         NewEvent {
             uuid: self.uuid.unwrap_or_else(|| now_v7_at(timestamp_ms)),
@@ -306,9 +312,6 @@ fn parse_event(mut raw: Map<String, Value>) -> Result<LegacyEvent, Rejection> {
         Some(Value::Object(properties)) => properties,
         Some(_) => return Err(Rejection::BadRequest("properties is not an object".into())),
     };
-    let token = string_field(&raw, &["token", "$token", "api_key"])
-        .or_else(|| string_field(&properties, &["token"]));
-
     let distinct_id = ["distinct_id", "$distinct_id"]
         .iter()
         .find_map(|key| raw.get(*key).filter(|value| !value.is_null()))
@@ -354,7 +357,6 @@ fn parse_event(mut raw: Map<String, Value>) -> Result<LegacyEvent, Rejection> {
 
     Ok(LegacyEvent {
         name,
-        token,
         distinct_id: normalize_distinct_id(&distinct_id),
         uuid,
         properties,
@@ -366,16 +368,52 @@ fn parse_event(mut raw: Map<String, Value>) -> Result<LegacyEvent, Rejection> {
     })
 }
 
-fn as_object(value: Value) -> Result<Map<String, Value>, Rejection> {
-    match value {
-        Value::Object(object) => Ok(object),
-        _ => Err(Rejection::BadRequest("an event is not an object".into())),
-    }
-}
-
 fn string_field(object: &Map<String, Value>, keys: &[&str]) -> Option<String> {
     keys.iter().find_map(|key| match object.get(*key) {
         Some(Value::String(text)) if !text.is_empty() => Some(text.clone()),
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_672_574_400_000; // 2023-01-01T12:00:00Z
+
+    fn event(timestamp: Option<&str>, offset_ms: Option<i64>) -> LegacyEvent {
+        LegacyEvent {
+            name: "x".into(),
+            distinct_id: "d".into(),
+            uuid: None,
+            properties: "{}".into(),
+            person: PersonStep::Personless,
+            exception: None,
+            ignore_sent_at: false,
+            timestamp: timestamp.map(str::to_owned),
+            offset_ms,
+        }
+    }
+
+    fn timestamp(event: LegacyEvent) -> i64 {
+        event
+            .into_new_event(uuid::Uuid::nil(), None, NOW, None)
+            .timestamp_ms
+    }
+
+    /// PostHog's `an_offset_out_of_range_is_ignored_rather_than_fatal`.
+    #[test]
+    fn an_offset_out_of_range_is_ignored_rather_than_fatal() {
+        for offset in [i64::MIN, i64::MIN + 1, i64::MAX, -8_300_000_000_000_000] {
+            assert_eq!(timestamp(event(None, Some(offset))), NOW, "offset={offset}");
+            assert_eq!(
+                timestamp(event(Some("2023-01-01T11:00:00Z"), Some(offset))),
+                NOW - 3_600_000,
+                "offset={offset}"
+            );
+        }
+        assert_eq!(timestamp(event(None, Some(1_000))), NOW - 1_000);
+        // An offset into the far future is clamped as any timestamp is.
+        assert_eq!(timestamp(event(None, Some(-48 * 3_600_000))), NOW);
+    }
 }

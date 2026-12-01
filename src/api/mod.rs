@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 use crate::auth::{CurrentUser, problem};
 use crate::http::AppState;
 use crate::models::{PersonDistinctId, Project};
-use crate::{organization, projects};
+use crate::{organization, projects, retention};
 use rows::{Row, cursor_after, iso};
 
 const DEFAULT_LIMIT: usize = 100;
@@ -64,6 +64,10 @@ pub(crate) fn project_json(project: &Project) -> Value {
         "test_account_filters_default_checked": false,
         "session_recording_opt_in": project.session_recording_opt_in.unwrap_or(false),
         "capture_console_log_opt_in": project.capture_console_log_opt_in.unwrap_or(true),
+        "session_recording_retention_period": retention::recording_period(project),
+        "logs_settings": project
+            .logs_retention_days
+            .map(|days| json!({ "retention_days": days })),
         "created_at": iso(project.created_at_ms),
     })
 }
@@ -153,6 +157,37 @@ struct ProjectChanges {
     name: Option<String>,
     session_recording_opt_in: Option<bool>,
     capture_console_log_opt_in: Option<bool>,
+    session_recording_retention_period: Option<String>,
+    /// `null` clears it; of the object, only `retention_days` is kept.
+    #[serde(default, deserialize_with = "present")]
+    logs_settings: Option<Value>,
+}
+
+/// A field that was sent, `null` included.
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
+/// The logs retention `logs_settings` asks for (`None`: the default), or PostHog's refusal.
+fn logs_retention(settings: &Value) -> Result<Option<i64>, String> {
+    let days = match settings {
+        Value::Null => return Ok(None),
+        Value::Object(settings) => settings.get("retention_days").unwrap_or(&Value::Null),
+        _ => return Err("logs_settings must be an object or null.".into()),
+    };
+    match days {
+        Value::Null => Ok(None),
+        Value::Number(number) => {
+            let days = number
+                .as_i64()
+                .ok_or_else(|| "retention_days must be an integer".to_owned())?;
+            match retention::logs_days_error(days) {
+                Some(error) => Err(error),
+                None => Ok(Some(days)),
+            }
+        }
+        _ => Err("retention_days must be an integer".into()),
+    }
 }
 
 async fn update_project(
@@ -182,11 +217,36 @@ async fn update_project(
     let console = changes
         .capture_console_log_opt_in
         .or(project.capture_console_log_opt_in);
+    let recording_period = match changes.session_recording_retention_period {
+        Some(period) if retention::recording_days(&period).is_none() => {
+            let options: Vec<String> = retention::RECORDING_PERIODS
+                .iter()
+                .map(|(name, _)| format!("'{name}'"))
+                .collect();
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "invalid_input",
+                &format!(
+                    "Must provide a valid retention period. Options are: [{}].",
+                    options.join(", ")
+                ),
+            );
+        }
+        Some(period) => Some(period),
+        None => project.session_recording_retention_period.clone(),
+    };
+    let logs_days = match changes.logs_settings.as_ref().map(logs_retention) {
+        Some(Ok(days)) => days,
+        Some(Err(error)) => return problem(StatusCode::BAD_REQUEST, "invalid_input", &error),
+        None => project.logs_retention_days,
+    };
     let mut db = state.db.clone();
     let updated = toasty::update!(project {
         name: name,
         session_recording_opt_in: recording,
         capture_console_log_opt_in: console,
+        session_recording_retention_period: recording_period,
+        logs_retention_days: logs_days,
     })
     .exec(&mut db)
     .await;

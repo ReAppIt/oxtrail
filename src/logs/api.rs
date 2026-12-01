@@ -23,6 +23,17 @@ use crate::query::filters::{OTHER_VALUE, Sql};
 
 const DEFAULT_LIMIT: i64 = 1_000;
 const MAX_LIMIT: i64 = 2_000;
+/// The largest offset SQL takes; any beyond it is past every row anyway.
+const MAX_OFFSET: usize = i64::MAX as usize;
+
+/// A record's resource attributes: its own copy (rows from before `log_resources`), else its resource's.
+macro_rules! resource_attributes {
+    () => {
+        "COALESCE(NULLIF(l.resource_attributes, ''), (SELECT r.attributes FROM log_resources r \
+         WHERE r.project_id = l.project_id AND r.fingerprint = l.resource_fingerprint), '{}')"
+    };
+}
+pub(crate) const RESOURCE_ATTRIBUTES: &str = resource_attributes!();
 /// Where PostHog's SDKs put the session id.
 const SESSION_KEYS: &[&str] = &[
     "session.id",
@@ -175,7 +186,7 @@ fn conditions(
         let matches: Vec<String> = SESSION_KEYS
             .iter()
             .flat_map(|key| {
-                ["l.attributes", "l.resource_attributes"]
+                ["l.attributes", RESOURCE_ATTRIBUTES]
                     .map(|json| format!("json_extract({json}, '$.\"{key}\"') = {value}"))
             })
             .collect();
@@ -204,9 +215,12 @@ fn upper_hex(text: &str, size: usize) -> String {
     }
 }
 
-const COLUMNS: &str = "l.uuid, CAST(l.timestamp_us AS INTEGER), CAST(l.observed_us AS INTEGER), l.body, l.severity_text, \
-     CAST(l.severity_number AS INTEGER), l.attributes, l.resource_attributes, l.resource_fingerprint, \
-     l.instrumentation_scope, l.event_name, l.trace_id, l.span_id";
+const COLUMNS: &str = concat!(
+    "l.uuid, CAST(l.timestamp_us AS INTEGER), CAST(l.observed_us AS INTEGER), l.body, l.severity_text, \
+     CAST(l.severity_number AS INTEGER), l.attributes, ",
+    resource_attributes!(),
+    ", l.resource_fingerprint, l.instrumentation_scope, l.event_name, l.trace_id, l.span_id"
+);
 
 fn row_json(row: &Row, exclude_attributes: bool, checkpoint: &str) -> Value {
     let object = |index: usize| {
@@ -575,7 +589,7 @@ impl ListParams {
 
     fn column(&self) -> (&'static str, &'static str) {
         match self.attribute_type.as_deref() {
-            Some("resource") => ("l.resource_attributes", "log_resource_attribute"),
+            Some("resource") => (RESOURCE_ATTRIBUTES, "log_resource_attribute"),
             _ => ("l.attributes", "log_attribute"),
         }
     }
@@ -611,26 +625,35 @@ async fn attributes(
         );
     }
     let limit = params.limit.unwrap_or(100).clamp(1, 1_000);
-    let offset = params.offset.unwrap_or(0);
-    let statement = format!(
-        "SELECT DISTINCT j.key FROM log_records l, json_each({column}) j WHERE {condition} ORDER BY 1"
+    let offset = params.offset.unwrap_or(0).min(MAX_OFFSET);
+    let keys = format!(
+        "SELECT DISTINCT j.key FROM log_records l, json_each({column}) j WHERE {condition}"
     );
-    match sql
+    let count = format!("SELECT CAST(count(*) AS INTEGER) FROM ({keys})");
+    let page = format!("{keys} ORDER BY 1 LIMIT {limit} OFFSET {offset}");
+    let rows = match sql
         .binds
-        .query(&state.db, &statement, &[Type::String])
+        .clone()
+        .query(&state.db, &page, &[Type::String])
         .await
     {
-        Ok(rows) => {
-            let results: Vec<Value> = rows
-                .iter()
-                .skip(offset)
-                .take(limit)
-                .map(|row| json!({ "name": row.text(0), "propertyFilterType": kind, "matchedOn": "key" }))
-                .collect();
-            Json(json!({ "results": results, "count": rows.len() })).into_response()
+        Ok(rows) => rows,
+        Err(problem) => return unavailable(problem),
+    };
+    // A first page that isn't full already counts them all.
+    let count = if offset == 0 && rows.len() < limit {
+        rows.len() as i64
+    } else {
+        match sql.binds.query(&state.db, &count, &[Type::I64]).await {
+            Ok(count) => count.first().map_or(0, |row| row.int(0)),
+            Err(problem) => return unavailable(problem),
         }
-        Err(problem) => unavailable(problem),
-    }
+    };
+    let results: Vec<Value> = rows
+        .iter()
+        .map(|row| json!({ "name": row.text(0), "propertyFilterType": kind, "matchedOn": "key" }))
+        .collect();
+    Json(json!({ "results": results, "count": count })).into_response()
 }
 
 /// An attribute's values in the range, most frequent first, `?value=` narrowing them.
@@ -672,7 +695,7 @@ async fn values(
         );
     }
     let limit = params.limit.unwrap_or(100).clamp(1, 1_000);
-    let offset = params.offset.unwrap_or(0);
+    let offset = params.offset.unwrap_or(0).min(MAX_OFFSET);
     let statement = format!(
         "SELECT {text}, CAST(count(*) AS INTEGER) FROM log_records l WHERE {condition} GROUP BY 1 \
          ORDER BY 2 DESC, 1 LIMIT {limit} OFFSET {offset}"

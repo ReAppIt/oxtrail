@@ -15,4 +15,5 @@ pub mod persons;
 pub mod projects;
 pub mod query;
 pub mod replay;
+pub mod retention;
 pub mod ui;

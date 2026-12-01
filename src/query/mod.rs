@@ -142,7 +142,14 @@ pub async fn run(db: &toasty::Db, project: uuid::Uuid, query: &Value) -> Result<
         Some("WebStatsTableQuery") => web::stats(db, project, &parse(source)?, &now).await?,
         Some("RecordingsQuery") => {
             let query = parse(source)?;
-            let mut answer = crate::replay::api::run(db, project, &query, None).await?;
+            let Some(project) = crate::models::Project::filter_by_id(project)
+                .first()
+                .exec(&mut db.clone())
+                .await?
+            else {
+                return Err(QueryError::new("There is no such project.").into());
+            };
+            let mut answer = crate::replay::api::run(db, &project, &query, None).await?;
             answer["next_cursor"] = answer.get("next_cursor").cloned().unwrap_or(Value::Null);
             answer["query"] = source.clone();
             answer["is_cached"] = json!(false);
