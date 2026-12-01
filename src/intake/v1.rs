@@ -16,6 +16,7 @@ use super::writer::NewEvent;
 use super::{MAX_EVENT_BYTES, client_ip, is_placeholder_distinct_id, normalize_distinct_id};
 use crate::clock::now_ms;
 use crate::http::AppState;
+use crate::persons;
 
 /// Request bodies larger than this are refused before decoding.
 pub const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
@@ -419,6 +420,7 @@ fn to_new_event(
     if person_processing_disabled {
         properties.insert("$process_person_profile".into(), Value::Bool(false));
     }
+    let person = persons::prepare(&event.event, &mut properties);
     let mut properties = Value::Object(properties).to_string();
     if properties.len() > MAX_EVENT_BYTES {
         tracing::warn!(uuid = %event.uuid, "event properties over 1 MiB were replaced by {{}}");
@@ -434,6 +436,7 @@ fn to_new_event(
         received_at_ms,
         properties,
         ip,
+        person,
     }
 }
 

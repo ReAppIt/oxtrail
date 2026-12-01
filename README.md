@@ -60,9 +60,10 @@ Set the SDK's host to Oxtrail's address and its API key to the project token.
 | Any other `GET` page | The UI |
 
 [`docs/compat/intake.md`](docs/compat/intake.md) is the exact contract, taken
-from PostHog's own capture and flags services. Not yet: persons (`$identify`
-and `$set` are stored but not processed), session replay, error grouping and
-logs.
+from PostHog's own capture and flags services. Persons (`$identify`, aliases,
+`$set`, merges) follow PostHog's ingestion rules, written down in
+[`docs/compat/persons.md`](docs/compat/persons.md). Not yet: a query API,
+session replay, error grouping and logs.
 
 ## Tests
 

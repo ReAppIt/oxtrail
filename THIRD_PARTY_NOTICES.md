@@ -4,6 +4,37 @@ Oxtrail is MIT licensed (see `LICENSE`). Code copied or adapted from another
 project keeps that project's license: each such source is listed here with its
 license text, and each copied file starts with a line naming its source.
 
+## PostHog
+
+`src/persons/mod.rs` and `src/persons/store.rs` adapt the person rules of
+[PostHog](https://github.com/PostHog/posthog)'s ingestion
+(`nodejs/src/ingestion/common/persons/`, `nodejs/src/common/persons/`,
+`nodejs/src/common/utils/`): property lists, distinct-ID rules, merge and
+property-update logic, and the person UUID namespace. Nothing comes from
+PostHog's `ee/` directory, which is not under this license.
+
+```text
+Copyright (c) 2020-2026 PostHog Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ## shadcn/ui
 
 `packages/ui/src/components/*.tsx` and `packages/ui/src/styles/globals.css`

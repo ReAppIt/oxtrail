@@ -43,3 +43,35 @@ pub struct Event {
     /// The client's IP address, when known.
     pub ip: Option<String>,
 }
+
+/// A person: one user across every distinct ID merged into them.
+#[derive(Debug, toasty::Model)]
+#[index(project_id, created_at_ms)]
+pub struct Person {
+    /// A UUIDv5 of the project and the distinct ID the person was created for.
+    #[key]
+    pub id: uuid::Uuid,
+
+    pub project_id: uuid::Uuid,
+
+    /// Person properties, a JSON object as text.
+    pub properties: String,
+
+    /// Set once an `$identify`, `$create_alias` or `$merge_dangerously` names the person.
+    pub is_identified: bool,
+
+    /// Unix time in milliseconds of the first event; a merge keeps the earlier one.
+    pub created_at_ms: i64,
+}
+
+/// Which person a distinct ID belongs to.
+#[derive(Debug, toasty::Model)]
+#[key(project_id, distinct_id)]
+#[index(person_id)]
+pub struct PersonDistinctId {
+    pub project_id: uuid::Uuid,
+
+    pub distinct_id: String,
+
+    pub person_id: uuid::Uuid,
+}

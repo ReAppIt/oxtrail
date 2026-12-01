@@ -3,7 +3,8 @@
 
 use oxtrail::http::{AppState, router};
 use oxtrail::intake::writer::EventWriter;
-use oxtrail::models::Event;
+use oxtrail::models::{Event, PersonDistinctId};
+use oxtrail::persons::store;
 
 #[tokio::test]
 #[ignore = "needs Vite+ and the tests/sdk dependencies"]
@@ -51,4 +52,23 @@ async fn posthog_node_events_are_stored() {
             ("signed_up".to_owned(), "user-1".to_owned()),
         ]
     );
+
+    // identify set the email; alias attached the other ID and identified the person.
+    let person = store::find(&mut db, project.id, "user-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(person.is_identified);
+    let properties: serde_json::Value = serde_json::from_str(&person.properties).unwrap();
+    assert_eq!(properties["email"], "user@example.com");
+    assert_eq!(properties["$initial_current_url"], "https://example.com/");
+    let mut ids: Vec<String> = PersonDistinctId::filter_by_person_id(person.id)
+        .exec(&mut db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|link| link.distinct_id)
+        .collect();
+    ids.sort();
+    assert_eq!(ids, ["anonymous-1", "user-1"]);
 }

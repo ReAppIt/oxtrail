@@ -293,8 +293,9 @@ Capture does no person logic. Per event keep: project token, `distinct_id`, uuid
 | `$feature_flag_called` | `$feature_flag`, `$feature_flag_response`, `$feature_flag_request_id`, ... |
 | `$performance_event` | dropped (v0 filter, V1 `dropped_performance_event`) |
 
-Read `$set` in both places; whether PostHog's ingestion merges a top-level `$set` into `properties.$set` was not
-checked (`nodejs/` not read): unconfirmed.
+Read `$set` in both places: PostHog's ingestion merges a top-level `$set`/`$set_once` into `properties`, the
+top-level value winning (`nodejs/src/common/utils/event.ts`, `sanitizeEvent`). What happens next is in
+`persons.md`.
 
 **Replay (`$snapshot`) never comes through capture.** Browser and mobile send it to `POST /s/` (or
 `sessionRecording.endpoint`): a gzipped JSON array of `$snapshot` events (`$snapshot_data`, `$session_id`,

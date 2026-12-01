@@ -28,7 +28,7 @@ tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "s
 toasty = { git = "https://github.com/tokio-rs/toasty", rev = "90a9094272f49675e94e5c37b8e60dda1ca93c4c", features = ["migration", "turso"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-uuid = { version = "1.29.3", features = ["v4", "v7"] }
+uuid = { version = "1.29.3", features = ["v4", "v5", "v7"] }
 
 [dev-dependencies]
 http-body-util = "0.1.5"
