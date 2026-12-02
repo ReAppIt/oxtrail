@@ -352,6 +352,7 @@ has them; Oxtrail's own otherwise. An SDK sending as PostHog's SDKs do stays far
 | In flight | 256 MiB, shared by every intake request: bodies as they arrive (one of more than 25 MiB is left to its route's 413), then what they decode to and the events made from them | 503, which the SDKs retry (V1: its JSON error) | Oxtrail |
 | Waiting to be written | 100,000 events, and 256 MiB of events, logs and recordings (an event counts twice its properties) | 503 (V1 with `Retry-After: 1`) | Oxtrail |
 | One write transaction | 1,000 events or 16 MiB of them | the rest go in the next | Oxtrail |
+| Resolving an `$exception`'s frames against source maps ([errors.md](errors.md) §6) | done with the event's preparation, above; one map parsed at a time on its own thread, at most 64 MiB decompressed; 128 MiB of parsed maps kept; an event waits 2 s at most for its sets | its frames stay unresolved, and the event is stored | Oxtrail (cymbal: 512 MiB a map) |
 
 The spool on disk holds what waits to be written, so it is bounded by the same 256 MiB (as JSON lines, at most
 about twice that) plus a segment. A restart reads it a segment at a time, 1,000 events or 16 MiB at a time.

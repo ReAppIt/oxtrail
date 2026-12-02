@@ -21,6 +21,11 @@ summary and activity segmenter (`nodejs/src/ingestion/pipelines/sessionreplay/`)
 (`posthog/session_recordings/data_retention.py`, `posthog/models/team/logs_retention.py`).
 `src/definitions.rs` adapts the property definitions service (`rust/property-defs-rs`):
 what each event defines, the properties it skips and how a property's type is decided.
+`src/errors/symbols.rs` adapts cymbal's JavaScript frame resolution (`rust/cymbal`): the
+resolved frame, its context lines, the failures and the release an exception belongs to.
+`src/errors/container.rs` adapts the symbol data format of `posthog-symbol-data`
+(`rust/common/symbol_data`). `src/errors/symbols.rs` and `tests/symbols.rs` include a test
+case of PostHog's CLI (`cli/tests/_cases/inject`).
 Nothing comes from
 PostHog's `ee/` directory, which is not under this license.
 

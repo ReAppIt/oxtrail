@@ -12,7 +12,7 @@ publish = false
 anyhow = "1.0.105"
 argon2 = "0.5.3"
 async-trait = "0.1.92"
-axum = "0.8.9"
+axum = { version = "0.8.9", features = ["multipart"] }
 base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive"] }
 flate2 = "1.1.11"
@@ -26,7 +26,7 @@ serde_json = { version = "1.0.154", features = ["raw_value"] }
 sha2 = "0.11.3"
 tower-http = { version = "0.7.1", features = ["catch-panic", "cors"] }
 tower = { version = "0.5.3", features = ["util"] }
-tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal"] }
+tokio = { version = "1.54.1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal"] }
 # Toasty 0.11 is on Turso 0.7; Turso 0.8 support is only on main so far.
 toasty = { git = "https://github.com/tokio-rs/toasty", rev = "90a9094272f49675e94e5c37b8e60dda1ca93c4c", features = ["migration", "turso"] }
 toasty-core = { git = "https://github.com/tokio-rs/toasty", rev = "90a9094272f49675e94e5c37b8e60dda1ca93c4c" }
@@ -35,10 +35,13 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = { version = "1.29.3", features = ["serde", "v4", "v5", "v7"] }
 regex = "1.13.2"
+ruzstd = "0.9.1"
+sourcemap = "9.3.2"
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "logs", "with-serde"] }
 prost = "0.14.6"
 
 [dev-dependencies]
 http-body-util = { version = "0.1.5", features = ["channel"] }
 lz-str = "0.2.1"
+posthog-symbol-data = "0.5.2"
 tokio = { version = "1.54.1", features = ["process", "test-util"] }

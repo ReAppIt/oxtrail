@@ -3,8 +3,13 @@
 //! without symbol files, the V2 fingerprint, and the properties written back on the event.
 
 pub mod api;
+pub mod container;
+pub mod frames;
+pub mod releases;
 pub mod sentry;
 pub mod store;
+pub mod symbol_sets;
+pub mod symbols;
 
 use std::sync::LazyLock;
 
@@ -21,6 +26,16 @@ pub struct ExceptionStep {
     pub name: String,
     pub description: String,
     pub severity: Option<String>,
+    /// Frames resolved against a symbol set, for the writer to keep with their source context.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frames: Vec<frames::FrameRecord>,
+}
+
+impl ExceptionStep {
+    /// Bytes its frame records take while queued.
+    pub fn weight(&self) -> usize {
+        self.frames.iter().map(frames::FrameRecord::weight).sum()
+    }
 }
 
 /// Properties only the server writes: what clients send under these names is dropped.
@@ -36,14 +51,74 @@ const SERVER_ONLY: &[&str] = &[
     "$exception_issue_id",
 ];
 
-/// A frame after resolution, as the fingerprint reads it.
-struct Frame {
-    source: Option<String>,
-    module: Option<String>,
-    resolved_name: Option<String>,
-    mangled_name: String,
-    lang: String,
-    in_app: bool,
+/// A frame after resolution, as the fingerprint reads it and a resolved stack trace keeps it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Frame {
+    pub source: Option<String>,
+    pub module: Option<String>,
+    pub resolved_name: Option<String>,
+    pub mangled_name: String,
+    pub lang: String,
+    pub in_app: bool,
+    pub line: Option<u64>,
+    pub column: Option<u64>,
+    pub resolved: bool,
+    pub resolve_failure: Option<String>,
+    pub suspicious: bool,
+}
+
+impl Frame {
+    /// cymbal's resolved frame, keeping `raw` in its `junk_drawer`.
+    pub fn to_json(&self, raw: &Value) -> Value {
+        let mut out = Map::new();
+        out.insert("raw_id".into(), json!(raw_id(raw)));
+        out.insert("mangled_name".into(), json!(self.mangled_name));
+        for (key, value) in [("line", self.line), ("column", self.column)] {
+            if let Some(value) = value {
+                out.insert(key.into(), json!(value));
+            }
+        }
+        for (key, value) in [("source", &self.source), ("module", &self.module)] {
+            if let Some(value) = value {
+                out.insert(key.into(), json!(value));
+            }
+        }
+        out.insert("in_app".into(), json!(self.in_app));
+        if let Some(name) = &self.resolved_name {
+            out.insert("resolved_name".into(), json!(name));
+        }
+        out.insert("lang".into(), json!(self.lang));
+        out.insert("resolved".into(), json!(self.resolved));
+        if let Some(failure) = &self.resolve_failure {
+            out.insert("resolve_failure".into(), json!(failure));
+        }
+        let synthetic = raw.get("synthetic").and_then(Value::as_bool) == Some(true);
+        out.insert("synthetic".into(), json!(synthetic));
+        out.insert("suspicious".into(), json!(self.suspicious));
+        out.insert("junk_drawer".into(), json!({ "raw_frame": raw }));
+        Value::Object(out)
+    }
+}
+
+/// cymbal's frame id: SHA-512 hex of the function, line, column and file name, then the part (0).
+pub(crate) fn raw_id(raw: &Value) -> String {
+    let text = |key: &str| raw.get(key).and_then(Value::as_str).unwrap_or_default();
+    let mut hasher = Sha512::new();
+    hasher.update(
+        raw.get("function")
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+            .as_bytes(),
+    );
+    if let (Some(line), Some(column)) = (
+        raw.get("lineno").and_then(Value::as_u64),
+        raw.get("colno").and_then(Value::as_u64),
+    ) {
+        hasher.update(line.to_string().as_bytes());
+        hasher.update(column.to_string().as_bytes());
+    }
+    hasher.update(text("filename").as_bytes());
+    format!("{}/0", hex(&hasher.finalize()))
 }
 
 /// One exception of the list: its type, message and resolved frames (`None` without a stack trace).
@@ -56,12 +131,25 @@ struct Exception {
 /// For an `$exception` event, writes back what PostHog does and returns what its issue needs.
 /// `None` for other events, and for an `$exception` without a usable `$exception_list`.
 pub fn prepare(event: &str, properties: &mut Map<String, Value>) -> Option<ExceptionStep> {
+    prepare_with(event, properties, None)
+}
+
+/// [`prepare`], resolving frames against the symbol sets of `project` first, as cymbal does before
+/// it fingerprints. Call it off the async workers: it may wait for the database and for a parse.
+pub fn prepare_with(
+    event: &str,
+    properties: &mut Map<String, Value>,
+    symbols: Option<(&symbols::Symbols, uuid::Uuid)>,
+) -> Option<ExceptionStep> {
     if event != "$exception" {
         return None;
     }
     for key in SERVER_ONLY {
         properties.remove(*key);
     }
+    let records = symbols
+        .map(|(symbols, project)| symbols.resolve(project, properties))
+        .unwrap_or_default();
     let items = properties.get("$exception_list")?.as_array()?;
     if items.is_empty() {
         return None;
@@ -147,6 +235,7 @@ pub fn prepare(event: &str, properties: &mut Map<String, Value>) -> Option<Excep
         description: proposed("$issue_description")
             .unwrap_or_else(|| cut_chars(&exceptions[0].value, 255)),
         severity,
+        frames: records,
     })
 }
 
@@ -189,10 +278,14 @@ fn exception(item: &Value) -> Option<Exception> {
         .get("stacktrace")
         .filter(|stack| !stack.is_null())
         .map(|stack| {
+            let read = match stack.get("type").and_then(Value::as_str) {
+                Some("resolved") => resolved_frame,
+                _ => frame,
+            };
             stack
                 .get("frames")
                 .and_then(Value::as_array)
-                .map(|frames| frames.iter().map(frame).collect())
+                .map(|frames| frames.iter().map(read).collect())
                 .unwrap_or_default()
         });
     Some(Exception {
@@ -202,12 +295,31 @@ fn exception(item: &Value) -> Option<Exception> {
     })
 }
 
+/// A frame of a stack trace that resolution already wrote, as cymbal stores it.
+fn resolved_frame(stored: &Value) -> Frame {
+    let text = |key: &str| stored.get(key).and_then(Value::as_str).map(str::to_owned);
+    Frame {
+        source: text("source"),
+        module: text("module"),
+        resolved_name: text("resolved_name"),
+        mangled_name: text("mangled_name").unwrap_or_else(|| "?".to_owned()),
+        lang: text("lang").unwrap_or_else(|| "custom".to_owned()),
+        in_app: stored
+            .get("in_app")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        ..Frame::default()
+    }
+}
+
 /// Resolves a raw frame as cymbal does without source maps or symbol files.
-fn frame(raw: &Value) -> Frame {
+pub(crate) fn frame(raw: &Value) -> Frame {
     let text = |key: &str| raw.get(key).and_then(Value::as_str).map(str::to_owned);
     let function = text("function").unwrap_or_else(|| "?".to_owned());
     let platform = text("platform").unwrap_or_else(|| "custom".to_owned());
     let in_app = raw.get("in_app").and_then(Value::as_bool).unwrap_or(true);
+    let line = raw.get("lineno").and_then(Value::as_u64);
+    let column = raw.get("colno").and_then(Value::as_u64);
     let resolved = |source: Option<String>, lang: &str, module: Option<String>| Frame {
         source,
         module,
@@ -215,22 +327,25 @@ fn frame(raw: &Value) -> Frame {
         mangled_name: function.clone(),
         lang: lang.to_owned(),
         in_app,
+        line,
+        column,
+        resolved: true,
+        ..Frame::default()
     };
     match platform.as_str() {
         "web:javascript" | "javascript" | "hermes" => {
             let filename = text("filename");
             let url_path = filename.as_deref().and_then(url_path);
             let in_app = in_app && filename.as_deref() != Some("<anonymous>");
-            let column = raw.get("colno").and_then(Value::as_i64);
             // Without a source map a frame reads as minified when its column is past 300.
             let minified = url_path.is_some() && column.is_some_and(|column| column > 300);
             Frame {
                 source: url_path,
-                module: None,
                 resolved_name: (!minified).then(|| function.clone()),
-                mangled_name: function.clone(),
                 lang: "javascript".to_owned(),
                 in_app,
+                resolved: !minified,
+                ..resolved(None, "javascript", None)
             }
         }
         "node:javascript" => {
@@ -245,12 +360,9 @@ fn frame(raw: &Value) -> Frame {
             }
         }
         "java" => Frame {
-            source: None,
-            module: text("module"),
             resolved_name: None,
-            mangled_name: function.clone(),
-            lang: "java".to_owned(),
-            in_app,
+            resolved: false,
+            ..resolved(None, "java", text("module"))
         },
         "dart" => resolved(text("abs_path"), "dart", None),
         "custom" => {
@@ -258,6 +370,7 @@ fn frame(raw: &Value) -> Frame {
             let mut frame = resolved(text("filename"), &lang, text("module"));
             if raw.get("resolved").and_then(Value::as_bool) == Some(false) {
                 frame.resolved_name = None;
+                frame.resolved = false;
             }
             frame
         }
@@ -267,7 +380,7 @@ fn frame(raw: &Value) -> Frame {
 }
 
 /// The path of an `http(s)` URL, which is what cymbal keeps as a JavaScript frame's source.
-fn url_path(filename: &str) -> Option<String> {
+pub(crate) fn url_path(filename: &str) -> Option<String> {
     let rest = filename
         .strip_prefix("https://")
         .or_else(|| filename.strip_prefix("http://"))?;
@@ -359,11 +472,11 @@ fn cut_bytes(text: &str, limit: usize) -> String {
     format!("{}...", &text[..end])
 }
 
-fn cut_chars(text: &str, limit: usize) -> String {
+pub(crate) fn cut_chars(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect()
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 

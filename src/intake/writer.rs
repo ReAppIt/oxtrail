@@ -45,7 +45,10 @@ impl NewEvent {
     /// Roughly the memory it takes while queued: twice its properties, for the person changes
     /// read from them, and its other fields.
     pub fn weight(&self) -> usize {
-        256 + 2 * self.properties.len() + self.event.len() + self.distinct_id.len()
+        256 + 2 * self.properties.len()
+            + self.event.len()
+            + self.distinct_id.len()
+            + self.exception.as_ref().map_or(0, ExceptionStep::weight)
     }
 }
 
@@ -539,6 +542,24 @@ async fn write(db: &mut toasty::Db, batch: &[Queued], known: &mut Known) -> toas
             }
         }
         let mut properties = std::borrow::Cow::Borrowed(event.properties.as_str());
+        if let Some(step) = event
+            .exception
+            .as_ref()
+            .filter(|step| !step.frames.is_empty())
+        {
+            // A savepoint, so failed frame records never cost the event.
+            let mut savepoint = tx.transaction().await?;
+            let now = crate::clock::now_ms();
+            match crate::errors::frames::store(&mut savepoint, event.project_id, &step.frames, now)
+                .await
+            {
+                Ok(()) => savepoint.commit().await?,
+                Err(error) => {
+                    tracing::error!(%error, uuid = %event.uuid, "storing resolved frames failed");
+                    savepoint.rollback().await?;
+                }
+            }
+        }
         if let Some(step) = &event.exception {
             let mut savepoint = tx.transaction().await?;
             let now = crate::clock::now_ms();

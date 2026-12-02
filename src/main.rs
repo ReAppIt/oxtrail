@@ -1,6 +1,7 @@
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use oxtrail::config::Config;
+use oxtrail::errors::symbols::Symbols;
 use oxtrail::intake::writer::{self, EventWriter};
 use oxtrail::{db, http, projects, retention};
 use tracing_subscriber::EnvFilter;
@@ -102,7 +103,13 @@ async fn serve(config: Config, db: toasty::Db) -> anyhow::Result<()> {
         trusted_proxies = ?config.proxies,
         "oxtrail started"
     );
+    let symbols = Symbols::open(
+        db.clone(),
+        config.data_dir.join("symbol_sets"),
+        config.symbol_sets_max_bytes,
+    )?;
     let mut state = http::AppState::new(db, events);
+    state.symbols = symbols;
     state.allow_registration = config.allow_registration;
     state.https = config.https;
     state.proxies = config.proxies;

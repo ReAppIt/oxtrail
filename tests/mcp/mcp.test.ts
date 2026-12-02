@@ -444,6 +444,26 @@ describe("error tracking", () => {
     );
     await answers("query-error-tracking-issues-list", { status: "resolved" }, harness.seed.issue);
   });
+
+  test("error-tracking-symbol-sets-list", () =>
+    answers(
+      "error-tracking-symbol-sets-list",
+      { ref: harness.seed.symbolSet.ref },
+      harness.seed.symbolSet.id,
+    ));
+  test("error-tracking-symbol-sets-retrieve", () =>
+    answers(
+      "error-tracking-symbol-sets-retrieve",
+      { id: harness.seed.symbolSet.id },
+      harness.seed.symbolSet.ref,
+    ));
+  test("error-tracking-symbol-sets-download-retrieve", async () => {
+    const answer = await answers("error-tracking-symbol-sets-download-retrieve", {
+      id: harness.seed.symbolSet.id,
+    });
+    const { url } = oxtrailSaid(answer, /\/download\/$/);
+    expect((await fetch(url)).ok).toBe(true);
+  });
 });
 
 describe("logs", () => {

@@ -9,8 +9,8 @@ PostHog's MCP server or Convex's PostHog log streams at Oxtrail's address,
 and they work unchanged.
 
 > **Status:** early development. Events, persons, trends, funnels, retention,
-> dashboards, web analytics, error issues, logs and web session replay work, in
-> the dashboard and through PostHog's API. Feature flags and surveys are not yet
+> dashboards, web analytics, error issues (with source maps uploaded by PostHog's
+> CLI), logs and web session replay work, in the dashboard and through PostHog's API. Feature flags and surveys are not yet
 > there. Mobile replays are checked on devices in CI: Android, Flutter and React
 > Native on an emulator, iOS on a simulator.
 
@@ -82,6 +82,12 @@ docker compose start oxtrail
   be written, and past that intake answers 503, which the SDKs retry. The
   spool on disk holds the same, so it stays about that size. Every limit, and
   where it comes from, is in [docs/compat](docs/compat/intake.md#8-limits).
+- **Source maps.** PostHog's CLI uploads them (below); each set is a file under
+  `OXTRAIL_DATA_DIR/symbol_sets/`, at most 100 MiB as PostHog takes, and all of them together
+  at most 10 GiB unless `OXTRAIL_SYMBOL_SETS_MAX_GB` says otherwise (past it, uploads are
+  refused). They stay until deleted in the project's Settings. Resolving errors against them
+  parses one map at a time (at most 64 MiB decompressed) and keeps 128 MiB of parsed maps in
+  memory ([docs/compat/errors.md](docs/compat/errors.md#6-resolving-javascript-frames)).
 - **Request memory.** Intake requests share 256 MiB for their bodies and what they decode to; past
   that, intake answers 503, which the SDKs retry. Sign-in runs Argon2 (19 MiB each) for 2 to 4
   requests at once, lets 32 more wait and answers 503 to the rest.
@@ -126,13 +132,27 @@ at a time.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `OXTRAIL_LISTEN` | `0.0.0.0:8000` | Address to listen on |
-| `OXTRAIL_DATA_DIR` | `data` | Directory of the database file and the spool of accepted events not yet stored |
+| `OXTRAIL_DATA_DIR` | `data` | Directory of the database file, the spool of accepted events not yet stored, and uploaded source maps |
 | `OXTRAIL_ALLOW_REGISTRATION` | `false` | `true`: anyone may sign up, not only the first user, and sees every project |
 | `OXTRAIL_HTTPS` | `auto` | `auto`: browsers use HTTPS unless they reach Oxtrail at `localhost`, `127.0.0.1` or `[::1]`; `true` or `false` to say so |
 | `OXTRAIL_TRUSTED_PROXIES` | `auto` | How many proxies append to `X-Forwarded-For`; `auto`: one when the peer is on this machine or a private network, none otherwise |
+| `OXTRAIL_SYMBOL_SETS_MAX_GB` | `10` | GiB that uploaded source maps may take on disk, all projects together |
 | `RUST_LOG` | `info` | Log filter |
 
 Set the SDK's host to Oxtrail's address and its API key to the project token.
+
+To see errors from a minified production build at their original file, line and function,
+upload the build's source maps with PostHog's CLI, unchanged, after each build (or let
+`@posthog/rollup-plugin` or `@posthog/webpack-plugin` run it):
+
+```bash
+POSTHOG_CLI_HOST=https://oxtrail.example.com POSTHOG_CLI_PROJECT_ID=<the project's number> \
+  POSTHOG_CLI_API_KEY=phx_... npx @posthog/cli sourcemap process --directory dist
+```
+
+The project's number is in its Settings, a personal API key under Account → API keys. Build with
+source maps (Vite: `build.sourcemap`, `"hidden"` keeps them off the site), and serve the files the
+CLI rewrote: it injects each chunk's id, which posthog-js sends with the error.
 
 ## Sign-in
 
@@ -207,6 +227,7 @@ need a session.
 | `POST .../mcp_tools/read_taxonomy/` | What PostHog's MCP tool `read-data-schema` reads: events, properties and their values |
 | `.../insights/`, `.../dashboards/` and their items | Saved insights and dashboards ([docs/compat/insights.md](docs/compat/insights.md)) |
 | `.../error_tracking/query/issues/`, `.../issue/`, `.../issue_events/`, `.../error_tracking/issues/:id/` | Error issues ([docs/compat/errors.md](docs/compat/errors.md)) |
+| `.../error_tracking/releases/`, `.../symbol_sets/` and their uploads, `.../stack_frames/batch_get/` | Releases and source maps as PostHog's CLI uploads them, and resolved frames' source ([docs/compat/errors.md](docs/compat/errors.md#5-releases-and-symbol-sets-apiprojectsiderror_tracking)) |
 | `.../logs/query/`, `count/`, `count-ranges/`, `sparkline/`, `attributes/`, `values/`, `has_logs/` | Logs ([docs/compat/logs.md](docs/compat/logs.md)) |
 | `.../session_recordings/`, `.../:id/`, `snapshots/`, `console_logs/`, `bulk_delete/` | Session recordings ([docs/compat/replay.md](docs/compat/replay.md)) |
 | `POST /api/projects/:id/query/` | PostHog's typed queries: trends, funnels, retention, web analytics and recordings ([docs/compat/query.md](docs/compat/query.md)) |
@@ -235,6 +256,9 @@ apps would:
 OXTRAIL_HOST=http://localhost:8000 OXTRAIL_TOKEN=phc_... vp -C examples/node run start
 # posthog-js in a React page, on port 5174
 VITE_OXTRAIL_HOST=http://localhost:8000 VITE_OXTRAIL_TOKEN=phc_... vp -C examples/react dev
+# ...or built for production, its source maps uploaded by PostHog's CLI (pinned in its devDependencies)
+vp -C examples/react build && POSTHOG_CLI_HOST=http://localhost:8000 POSTHOG_CLI_PROJECT_ID=1 \
+  POSTHOG_CLI_API_KEY=phx_... vp -C examples/react exec posthog-cli sourcemap process --directory dist
 # posthog-ios, built for macOS (no simulator): the shop's features run once
 OXTRAIL_HOST=http://localhost:8000 OXTRAIL_TOKEN=phc_... swift run --package-path examples/ios shop-runner
 # posthog-android: the app's screen tapped through on the JVM by Robolectric (no emulator)
@@ -354,3 +378,12 @@ each in one transaction: a failed migration changes nothing.
 ## License
 
 MIT. See `LICENSE` and `THIRD_PARTY_NOTICES.md`.
+
+CI checks every dependency's license. `cargo-deny` checks the Rust crates
+against `deny.toml`, and the `licenses` job checks every npm package the
+workspace installs, dev dependencies included, with `pnpm licenses list` against
+the allow list in `.github/workflows/ci.yml`. Only permissive licenses pass, with
+four allowed for one package each: MPL-2.0 for lightningcss (Tailwind's CSS
+compiler, used only at build time), CC-BY-4.0 for caniuse-lite's browser data,
+Python-2.0 for argparse and OFL-1.1 for the Geist typeface. `vp env exec pnpm
+licenses list --recursive` lists them locally.
