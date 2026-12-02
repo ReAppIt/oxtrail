@@ -37,6 +37,8 @@ test("errors: one failure reported by posthog-js and Sentry, grouped into one is
     await page.reload();
     await expect(issue.getByRole("cell").first()).toHaveText("2", { timeout: 1_000 });
   }).toPass({ timeout: 30_000 });
+  // The example gives Sentry PostHog's distinct ID as the user: one user.
+  await expect(issue.getByRole("cell").nth(1)).toHaveText("1");
 
   await issue.getByRole("link").click();
   await expect(page.getByRole("heading", { name: "Error", exact: true })).toBeVisible();

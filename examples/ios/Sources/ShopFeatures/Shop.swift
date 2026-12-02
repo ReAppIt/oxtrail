@@ -34,6 +34,12 @@ public enum Shop {
             options.enableWatchdogTerminationTracking = false
             options.enableCaptureFailedRequests = false
         }
+        shareUser()
+    }
+
+    /// Makes Sentry's user PostHog's distinct ID, so both SDKs' reports count one user.
+    private static func shareUser() {
+        SentrySDK.setUser(User(userId: PostHogSDK.shared.getDistinctId()))
     }
 
     public static func addToCart() {
@@ -53,6 +59,7 @@ public enum Shop {
 
     public static func signIn(email: String) {
         PostHogSDK.shared.identify(email, userProperties: ["email": email])
+        shareUser()
     }
 
     public static func flush() {

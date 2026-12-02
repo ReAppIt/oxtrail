@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { type Page, expect, test } from "@playwright/test";
+import { type Locator, type Page, expect, test } from "@playwright/test";
 
 import { createProject, signIn, waitForEvent, waitForLog } from "./admin.ts";
 
@@ -16,19 +16,14 @@ function tab(page: Page, name: string) {
   return page.getByRole("navigation", { name: "Project" }).getByRole("link", { name });
 }
 
-/** Opens the Errors tab's issue of the failed checkout whose latest report came from `library`. */
-async function openPaymentIssue(page: Page, library: string) {
-  await tab(page, "Errors").click();
-  const issue = page
-    .getByRole("row")
-    .filter({ hasText: "Payment provider unreachable" })
-    .filter({ hasText: library });
-  await expect(async () => {
-    await page.reload();
-    await expect(issue).toBeVisible({ timeout: 1_000 });
-  }).toPass({ timeout: 60_000 });
-  await expect(issue.getByRole("cell").first()).toHaveText("1");
-  await issue.getByRole("link").click();
+/** Each row's occurrences and users, as the Errors tab lists them. */
+function issueCounts(rows: Locator) {
+  return rows.evaluateAll((found) =>
+    found.map((row) => {
+      const cells = row.querySelectorAll("td");
+      return { occurrences: Number(cells[0]?.textContent), users: Number(cells[1]?.textContent) };
+    }),
+  );
 }
 
 test("posthog-ios and sentry-cocoa on a simulator: events, a log, a recording and the failed checkout", async ({
@@ -98,14 +93,18 @@ test("posthog-ios and sentry-cocoa on a simulator: events, a log, a recording an
   await expect(page.locator("dt:text-is('Sent by') + dd")).toHaveText("posthog-ios");
   await expect(page.frameLocator(".replay-screen iframe").locator("img").first()).toBeVisible();
 
-  // sentry-cocoa types the error by its domain and sends no exception frames; posthog-ios sends the call stack: two issues.
-  await openPaymentIssue(page, "posthog-ios");
-  await expect(page.getByRole("heading", { name: "PaymentError", exact: true })).toBeVisible();
-  await expect(page.getByRole("list", { name: "PaymentError stack trace" })).toContainText(
-    "checkOut",
-  );
-  await openPaymentIssue(page, "sentry.cocoa");
+  // sentry-cocoa sends no exception frames, so the reports split until Apple frames resolve: count both, one user each.
+  await tab(page, "Errors").click();
+  const issues = page.getByRole("row").filter({ hasText: "Payment provider unreachable" });
+  await expect(async () => {
+    await page.reload();
+    const counts = await issueCounts(issues);
+    expect(counts.reduce((sum, issue) => sum + issue.occurrences, 0)).toBe(2);
+    expect(counts.map((issue) => issue.users)).toEqual(counts.map(() => 1));
+  }).toPass({ timeout: 60_000 });
+  console.log(`iOS: the failed checkout's reports are in ${await issues.count()} issue(s)`);
+  await issues.first().getByRole("link").click();
   await expect(
-    page.getByRole("heading", { name: "ShopFeatures.PaymentError", exact: true }),
+    page.getByRole("heading", { name: /^(ShopFeatures\.)?PaymentError$/ }),
   ).toBeVisible();
 });

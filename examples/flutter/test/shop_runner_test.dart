@@ -32,6 +32,7 @@ void main() {
       await Shop.start(host: host, token: token);
       // SentryFlutter.init needs Sentry's native SDK, which flutter_test doesn't load.
       await Sentry.init((options) => options.dsn = dsn);
+      await Shop.shareUser();
     });
     await tester.pumpWidget(const ShopApp());
     await tester.enterText(find.widgetWithText(TextField, 'Email'), email);

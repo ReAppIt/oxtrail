@@ -20,6 +20,7 @@ Future<void> main() async {
   await SentryFlutter.init(
     (options) => Shop.sentryOptions(options, _sentryDsn),
   );
+  await Shop.shareUser();
   runApp(const PostHogWidget(child: ShopApp()));
 }
 

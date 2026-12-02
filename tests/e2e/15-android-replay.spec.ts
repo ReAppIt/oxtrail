@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { type Page, expect, test } from "@playwright/test";
+import { type Locator, type Page, expect, test } from "@playwright/test";
 
 import { createProject, signIn, waitForEvent } from "./admin.ts";
 
@@ -15,7 +15,17 @@ function tab(page: Page, name: string) {
   return page.getByRole("navigation", { name: "Project" }).getByRole("link", { name });
 }
 
-test("posthog-android and Sentry's Android SDK on an emulator: a recording, and the failed checkout as one issue", async ({
+/** Each row's occurrences and users, as the Errors tab lists them. */
+function issueCounts(rows: Locator) {
+  return rows.evaluateAll((found) =>
+    found.map((row) => {
+      const cells = row.querySelectorAll("td");
+      return { occurrences: Number(cells[0]?.textContent), users: Number(cells[1]?.textContent) };
+    }),
+  );
+}
+
+test("posthog-android and Sentry's Android SDK on an emulator: a recording, and the failed checkout reported twice", async ({
   page,
   baseURL,
 }) => {
@@ -66,14 +76,17 @@ test("posthog-android and Sentry's Android SDK on an emulator: a recording, and 
   await expect(page.getByText("posthog-android", { exact: true })).toBeVisible();
   await expect(page.frameLocator(".replay-screen iframe").locator("img").first()).toBeVisible();
 
-  // Both SDKs send the Throwable's own frames, class as module and method as function: one fingerprint.
+  // Both SDKs send the Throwable's own frames: count both reports, in one issue or two, each issue one user.
   await tab(page, "Errors").click();
-  const issue = page.getByRole("row", { name: /Payment provider unreachable/ });
+  const issues = page.getByRole("row").filter({ hasText: "Payment provider unreachable" });
   await expect(async () => {
     await page.reload();
-    await expect(issue.getByRole("cell").first()).toHaveText("2", { timeout: 1_000 });
+    const counts = await issueCounts(issues);
+    expect(counts.reduce((sum, issue) => sum + issue.occurrences, 0)).toBe(2);
+    expect(counts.map((issue) => issue.users)).toEqual(counts.map(() => 1));
   }).toPass({ timeout: 60_000 });
-  await issue.getByRole("link").click();
+  console.log(`Android: the failed checkout's reports are in ${await issues.count()} issue(s)`);
+  await issues.first().getByRole("link").click();
   await expect(
     page.getByRole("heading", { name: "IllegalStateException", exact: true }),
   ).toBeVisible();

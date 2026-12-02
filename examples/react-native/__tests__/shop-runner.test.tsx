@@ -16,7 +16,7 @@ const token = process.env.OXTRAIL_TOKEN;
   async () => {
     const run = process.env.RUN_ID ?? Date.now().toString(36);
     const client = connect(host!, token!);
-    startSentry(process.env.SENTRY_DSN ?? "");
+    await startSentry(process.env.SENTRY_DSN ?? "", client);
     const user = userEvent.setup();
     await render(<App client={client} />);
 

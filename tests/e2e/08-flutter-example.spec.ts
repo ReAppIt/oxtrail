@@ -59,8 +59,15 @@ test("posthog_flutter and sentry_flutter: events, the identified person and the 
   await page.getByRole("link", { name: email }).first().click();
   await expect(page.getByRole("heading", { name: email })).toBeVisible();
   await expect(page.getByText("Identified")).toBeVisible();
+  // Sentry's user is PostHog's distinct ID: both reports of the failure are this person's.
+  await expect(async () => {
+    await page.reload();
+    await expect(page.getByRole("button", { name: "$exception", exact: true })).toHaveCount(2, {
+      timeout: 1_000,
+    });
+  }).toPass({ timeout: 30_000 });
 
-  // Under flutter_test the two traces differ below the tap (async gaps, test_api's Chain.capture): two issues.
+  // Under flutter_test posthog_flutter reads test_api's Chain.capture chain, Sentry the bare trace: two issues.
   for (const library of ["posthog-flutter", "sentry.dart"]) {
     await openPaymentIssue(page, library);
     await expect(page.getByRole("heading", { name: "PaymentFailure", exact: true })).toBeVisible();

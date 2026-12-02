@@ -10,6 +10,6 @@ const client = connect(
   { replay: true },
 );
 
-startSentry(process.env.EXPO_PUBLIC_SENTRY_DSN ?? "");
+void startSentry(process.env.EXPO_PUBLIC_SENTRY_DSN ?? "", client);
 
 registerRootComponent(() => <App client={client} />);

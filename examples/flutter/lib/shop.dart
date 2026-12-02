@@ -56,8 +56,16 @@ class Shop {
     }
   }
 
-  static Future<void> signIn(String email) =>
-      Posthog().identify(userId: email, userProperties: {'email': email});
+  static Future<void> signIn(String email) async {
+    await Posthog().identify(userId: email, userProperties: {'email': email});
+    await shareUser();
+  }
+
+  /// Makes Sentry's user PostHog's distinct ID, so both SDKs' reports count one user.
+  static Future<void> shareUser() async {
+    final id = await Posthog().getDistinctId();
+    await Sentry.configureScope((scope) => scope.setUser(SentryUser(id: id)));
+  }
 
   static Future<void> flush() => Posthog().flush();
 

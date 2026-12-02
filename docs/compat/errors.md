@@ -71,6 +71,15 @@ PostHog's SDKs send `$exception` events with `$exception_list`: items `{type, va
   `$current_url`/`$host`/`$pathname`, contexts → `$browser`, `$os`, `$device_*`, `$app_*`, `$trace_id`, `$span_id`;
   `release`, `environment`, `tags` → `$sentry_*`. A `fingerprint` other than `{{ default }}` becomes the
   `$exception_fingerprint` (parts joined by U+001F, `{{ default }}` as `type: value`).
+- Frames as the platform's PostHog SDK sends them, before the fingerprint:
+  - Sentry's Dart SDKs (`sdk.name` `sentry.dart…`) mark an asynchronous gap with a frame that has only `abs_path:
+    "<asynchronous suspension>"`; it becomes posthog_flutter's gap frame, `{platform: "dart", abs_path:
+    "<asynchronous suspension>", in_app: false, synthetic: true}`.
+  - Sentry's JavaScript SDKs (`sentry.javascript.…`) send every frame of a recursion. posthog-js, posthog-node and
+    posthog-react-native (`@posthog/core` 1.51.1 and later) fold an exact repeated cycle of up to 10 frames (same
+    file, function, module, line and column) into one copy, drop a partial copy next to it, and start a stack that is
+    one copy at its smallest rotation; Oxtrail folds Sentry's frames the same way. A stack of more than 1,000
+    frames, more than PostHog's parser reads, is left as it is.
 - Debug ids: Sentry's browser SDK sends `debug_meta.images` of `{type: "sourcemap", code_file, debug_id}` for the
   scripts that carry one (`globalThis._sentryDebugIds` or the native `_debugIds`, from Sentry's bundler plugins).
   A JavaScript frame whose `abs_path` or `filename` is an image's `code_file` gets its `debug_id` as `chunk_id`.
@@ -83,15 +92,18 @@ PostHog's SDKs send `$exception` events with `$exception_list`: items `{type, va
   - posthog-android and sentry-android send the same Throwable's frames (class as module, method as function): one
     issue.
   - posthog-react-native and @sentry/react-native parse the same `error.stack` with the same parser; without source
-    maps only function names count, so one issue, unless the stack repeats a frame sequence, which
-    posthog-react-native folds and Sentry keeps.
-  - posthog_flutter and sentry_flutter build the same Dart frames but mark an asynchronous gap differently (a `dart`
-    frame against a frame without platform, read as `other`), so a trace with an `<asynchronous suspension>` lands
-    in two issues.
+    maps only function names count, and Sentry's frames are folded as posthog-react-native folds its own: one
+    issue. A recursion deeper than Sentry's 50 frames still splits, as Sentry sends only its innermost frames.
+  - posthog_flutter and sentry_flutter build the same Dart frames from the same chain, and Sentry's gap frames become
+    posthog_flutter's: one issue. Under `flutter test` they don't: test_api runs each test in `Chain.capture`,
+    whose whole chain posthog_flutter reads, while Sentry reads the trace alone, so the headless runner gives two.
   - sentry-cocoa's `capture(error:)` sends a Swift error with its NSError domain as the type and its stack,
     unsymbolicated, under `threads`. Oxtrail reads only exception stack traces and doesn't symbolicate Apple frames,
     so the report has no frames and lands in a different issue from posthog-ios's.
-  - Users: sentry-android and sentry-cocoa send an installation id, so their reports don't join the PostHog person.
+  - Users: each example gives Sentry PostHog's distinct ID as the user id, once the PostHog client has it and again
+    after `identify`, so both reports belong to one person (Sentry's user id is a distinct ID like any other) and
+    an issue counts one user. Without that, sentry-android and sentry-cocoa send an installation id and the
+    JavaScript and Dart SDKs no user, filed under `sentry:<event_id>`.
 
 ## 4. The API (`/api/projects/:id/error_tracking/…`, also under `/api/environments/`)
 

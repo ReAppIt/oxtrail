@@ -42,7 +42,7 @@ test("posthog-react-native and Sentry's React Native SDK: events, the person, a 
 
   await waitForLog(page, "Added to cart", "react-native-shop");
 
-  // Both SDKs parse the same error.stack with the same parser into function names only: one fingerprint.
+  // The same error.stack, parsed alike, and Sentry's user is PostHog's distinct ID: one issue, one user.
   await page
     .getByRole("navigation", { name: "Project" })
     .getByRole("link", { name: "Errors" })
@@ -52,6 +52,7 @@ test("posthog-react-native and Sentry's React Native SDK: events, the person, a 
     await page.reload();
     await expect(issue.getByRole("cell").first()).toHaveText("2", { timeout: 1_000 });
   }).toPass({ timeout: 30_000 });
+  await expect(issue.getByRole("cell").nth(1)).toHaveText("1");
   await issue.getByRole("link").click();
   await expect(page.getByRole("heading", { name: "Error", exact: true })).toBeVisible();
   await expect(page.getByRole("list", { name: "Error stack trace" })).toContainText("chargeCard");
