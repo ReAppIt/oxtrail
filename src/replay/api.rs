@@ -238,6 +238,14 @@ pub async fn run(
     {
         return Err(QueryError::new("The query kind must be RecordingsQuery.").into());
     }
+    crate::query::filters::regex_budget(
+        [&query.events, &query.actions, &query.console_log_filters]
+            .into_iter()
+            .flatten()
+            .flatten()
+            .chain(&query.properties)
+            .chain(&query.having_predicates),
+    )?;
     let default_days = retention::project_recording_days(project);
     let order = query.order.as_deref().unwrap_or("start_time");
     let order_by = order_expression(order, default_days)

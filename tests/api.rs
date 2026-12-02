@@ -388,6 +388,45 @@ async fn events_newest_first_with_filters_and_pages() {
         body["detail"],
         "The regex for \"plan\" is 1025 bytes; it can be at most 1024."
     );
+    // As PostHog's list: a pattern that doesn't compile, 4 KiB of patterns, and unparsable JSON, one shape.
+    let refusal = |detail: &str| {
+        (
+            StatusCode::BAD_REQUEST,
+            json!({ "type": "validation_error", "code": "invalid_input", "detail": detail, "attr": null }),
+        )
+    };
+    assert_eq!(
+        setup
+            .call(Method::GET, &regex("^pro$|(".into()), None)
+            .await,
+        refusal("Invalid regular expression: '^pro$|('")
+    );
+    let pro = format!("^pro$|{}", "z".repeat(1018));
+    let filters = |count: usize| {
+        let filter = json!({ "key": "plan", "operator": "regex", "value": pro, "type": "event" });
+        let group = json!({ "type": "OR", "values": vec![filter; count] });
+        format!(
+            "/api/projects/{id}/events/?properties={}",
+            form_urlencoded::byte_serialize(group.to_string().as_bytes()).collect::<String>()
+        )
+    };
+    assert_eq!(names(&setup.get(&filters(4)).await), ["signed_up"]);
+    assert_eq!(
+        setup.call(Method::GET, &filters(5), None).await,
+        refusal(
+            "The regex filters' patterns are 5120 bytes in all; one request can have at most 4096."
+        )
+    );
+    assert_eq!(
+        setup
+            .call(
+                Method::GET,
+                &format!("/api/projects/{id}/events/?properties=invalid_json"),
+                None
+            )
+            .await,
+        refusal("Properties are unparsable!")
+    );
 
     let first = setup
         .get(&format!("/api/projects/{id}/events/?limit=3"))

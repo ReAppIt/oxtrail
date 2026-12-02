@@ -312,6 +312,37 @@ async fn otlp_in_and_queries_out() {
             "{action}"
         );
     }
+    // A pattern that doesn't compile, and over 4 KiB of patterns together, likewise.
+    let long = format!("failed$|{}", "z".repeat(1016));
+    let several = |count: usize| {
+        let filter = json!({ "key": "message", "type": "log", "operator": "regex", "value": long });
+        json!({ "dateRange": range, "filterGroup": vec![filter; count] })
+    };
+    assert_eq!(rows(&setup.logs("query", several(4)).await).len(), 1);
+    for (query, error) in [
+        (
+            regex("failed$|(".into()),
+            "Invalid regular expression: 'failed$|('",
+        ),
+        (
+            several(5),
+            "The regex filters' patterns are 5120 bytes in all; one request can have at most 4096.",
+        ),
+    ] {
+        for action in ["query", "count", "count-ranges", "sparkline"] {
+            let (status, body) = setup
+                .send(
+                    Request::post(format!("/api/projects/{}/logs/{action}/", setup.project)),
+                    Some(json!({ "query": query })),
+                )
+                .await;
+            assert_eq!(
+                (status, body),
+                (StatusCode::BAD_REQUEST, json!({ "error": error })),
+                "{action}"
+            );
+        }
+    }
     let searched = setup
         .logs(
             "query",

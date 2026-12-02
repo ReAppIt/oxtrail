@@ -9,6 +9,51 @@ use crate::api::rows::{Binds, escape_like};
 
 /// The longest `regex` / `not_regex` pattern in bytes; Turso compiles it again for every row it tests.
 const MAX_REGEX_BYTES: usize = 1024;
+/// The most bytes of `regex` / `not_regex` patterns in all of one request's filters.
+const MAX_REQUEST_REGEX_BYTES: usize = 4096;
+
+/// Refuses a request whose `regex` / `not_regex` filters, found anywhere in `request`, pass 1 KiB a
+/// pattern or 4 KiB together; pass all of one request's filters in one call.
+pub fn regex_budget<'a>(request: impl IntoIterator<Item = &'a Value>) -> Result<(), QueryError> {
+    let mut stack: Vec<&Value> = request.into_iter().collect();
+    let mut total = 0;
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Array(items) => stack.extend(items),
+            Value::Object(object) => {
+                if let Some("regex" | "not_regex") = object.get("operator").and_then(Value::as_str)
+                {
+                    let key = object
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    for pattern in filter_texts(value) {
+                        total += regex_bytes(key, &pattern)?;
+                    }
+                }
+                stack.extend(object.values());
+            }
+            _ => {}
+        }
+    }
+    if total > MAX_REQUEST_REGEX_BYTES {
+        return Err(QueryError::new(format!(
+            "The regex filters' patterns are {total} bytes in all; one request can have at most {MAX_REQUEST_REGEX_BYTES}."
+        )));
+    }
+    Ok(())
+}
+
+/// A `regex` / `not_regex` pattern's length, refused over 1 KiB.
+fn regex_bytes(key: &str, pattern: &str) -> Result<usize, QueryError> {
+    if pattern.len() > MAX_REGEX_BYTES {
+        return Err(QueryError::new(format!(
+            "The regex for {key:?} is {} bytes; it can be at most {MAX_REGEX_BYTES}.",
+            pattern.len()
+        )));
+    }
+    Ok(pattern.len())
+}
 
 /// One statement under construction: its parameters, and whether it reads person properties.
 pub struct Sql {
@@ -224,11 +269,6 @@ impl Sql {
             .get("operator")
             .and_then(Value::as_str)
             .unwrap_or("exact");
-        let values: Vec<&Value> = match filter.get("value") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Array(items)) => items.iter().collect(),
-            Some(value) => vec![value],
-        };
         let property = if kind == "group" {
             let index = filter
                 .get("group_type_index")
@@ -240,17 +280,17 @@ impl Sql {
         };
         let text = property.text();
         let json_type = property.json_type();
-        let texts: Vec<String> = values
-            .iter()
-            .filter_map(|value| scalar_text(value))
-            .collect();
-        if matches!(operator, "regex" | "not_regex")
-            && let Some(long) = texts.iter().find(|text| text.len() > MAX_REGEX_BYTES)
-        {
-            return Err(QueryError::new(format!(
-                "The regex for {key:?} is {} bytes; it can be at most {MAX_REGEX_BYTES}.",
-                long.len()
-            )));
+        let texts = filter_texts(filter);
+        if matches!(operator, "regex" | "not_regex") {
+            for pattern in &texts {
+                regex_bytes(key, pattern)?;
+                // Turso's `regexp` compiles the same way, and answers NULL for a pattern that fails.
+                if regex::Regex::new(pattern).is_err() {
+                    return Err(QueryError::new(format!(
+                        "Invalid regular expression: '{pattern}'"
+                    )));
+                }
+            }
         }
 
         let condition = match operator {
@@ -353,6 +393,15 @@ impl Sql {
             .map(|text| part(&mut self.binds, text))
             .collect();
         format!("({})", parts.join(join))
+    }
+}
+
+/// The texts a filter compares with: its `value`, or each item of a list.
+fn filter_texts(filter: &Value) -> Vec<String> {
+    match filter.get("value") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items.iter().filter_map(scalar_text).collect(),
+        Some(value) => scalar_text(value).into_iter().collect(),
     }
 }
 

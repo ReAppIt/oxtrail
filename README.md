@@ -85,8 +85,9 @@ docker compose start oxtrail
   be written, and past that intake answers 503, which the SDKs retry. The
   spool on disk holds the same, so it stays about that size. Every limit, and
   where it comes from, is in [docs/compat](docs/compat/intake.md#8-limits).
-  Outside intake, a `regex` or `not_regex` filter's pattern can be at most 1 KiB, since the
-  database compiles it again for every row it tests; PostHog has no such cap
+  Outside intake, a `regex` or `not_regex` filter's pattern can be at most 1 KiB, and one
+  request's patterns 4 KiB together, since the database compiles each again for every row it
+  tests; PostHog has no such cap
   ([docs/compat](docs/compat/query.md#4-property-filters)).
 - **Source maps.** PostHog's CLI uploads them (below); each set is a file under
   `OXTRAIL_DATA_DIR/symbol_sets/`, at most 100 MiB as PostHog takes, and all of them together
