@@ -522,6 +522,28 @@ async fn saved_insights_on_dashboards() {
         (status, body["attr"].as_str()),
         (StatusCode::BAD_REQUEST, Some("query"))
     );
+
+    // A saved query whose regex doesn't compile answers its `query_status` error.
+    let invalid = json!([{ "key": "plan", "operator": "regex", "value": "(", "type": "event" }]);
+    let (status, insight) = setup
+        .post(
+            &format!("{base}/insights/"),
+            json!({ "name": "Broken", "query": signup_funnel(json!({ "properties": invalid })) }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{insight}");
+    let (_, computed) = setup
+        .call(
+            Method::GET,
+            &format!("{base}/insights/{}/?refresh=blocking", insight["id"]),
+            None,
+        )
+        .await;
+    assert_eq!(computed["result"], Value::Null);
+    assert_eq!(
+        computed["query_status"],
+        json!({ "insight_id": insight["id"], "error": true, "error_message": "Invalid regular expression: '('" })
+    );
 }
 
 fn web(kind: &str, extra: Value) -> Value {

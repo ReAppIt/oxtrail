@@ -185,8 +185,8 @@ fn conditions(
         ));
     }
     if let Some(group) = &filters.filter_group
-        && let Some(condition) = sql
-            .condition(group)
+        && let Some(condition) = crate::query::filters::regex_budget([group])
+            .and_then(|()| sql.condition(group))
             .map_err(|problem| Refusal(StatusCode::BAD_REQUEST, problem.0))?
     {
         parts.push(format!("({condition})"));

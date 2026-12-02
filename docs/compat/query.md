@@ -76,10 +76,13 @@ types answer 400. A missing or JSON-null property is "not set". Values compare a
 | `is_set` / `is_not_set` | has a non-null value / hasn't |
 
 Other operators answer 400. `filterTestAccounts` is accepted and filters nothing: there are no test-account filters yet.
-Deviation: a `regex` or `not_regex` pattern over 1 KiB (1,024 bytes) is refused wherever filters are taken, with the
-route's own 400 (queries, the events list, logs, recordings and their console filters) or a saved insight's
-`query_status` error, since Turso compiles the pattern again for every row it tests; PostHog takes any length RE2
-compiles.
+Deviation: a `regex` or `not_regex` pattern over 1 KiB (1,024 bytes), or patterns over 4 KiB (4,096 bytes) together
+in one request's filters (one query's, for each insight a dashboard computes), are refused wherever filters are taken,
+with the route's own 400 (queries, the events list, logs, recordings and their console filters) or a saved insight's
+`query_status` error, since Turso compiles each pattern again for every row it tests; PostHog takes any length RE2
+compiles. A pattern that doesn't compile is refused the same way with PostHog's `Invalid regular expression: '…'`, but
+Oxtrail compiles it with Rust's `regex`, as Turso does, not RE2, so a few compile in only one of them: `a{1001}` and
+`\<` in Rust's only, `\C`, `\Q…\E` and `[[]` in RE2's only.
 
 ## 5. Breakdowns
 

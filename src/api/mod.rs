@@ -553,18 +553,14 @@ async fn list_events(
         .as_deref()
         .map(serde_json::from_str::<Value>)
     {
-        None => None,
-        Some(Ok(properties)) => match filter.condition(&properties) {
-            Ok(condition) => condition,
-            Err(error) => return crate::query::Failure::Invalid(error).into_response(),
-        },
-        Some(Err(_)) => {
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "invalid_properties",
-                "`properties` must be a JSON list of property filters.",
-            );
-        }
+        None => Ok(None),
+        Some(Ok(properties)) => crate::query::filters::regex_budget([&properties])
+            .and_then(|()| filter.condition(&properties)),
+        Some(Err(_)) => Err(crate::query::QueryError::new("Properties are unparsable!")),
+    };
+    let condition = match condition {
+        Ok(condition) => condition,
+        Err(error) => return crate::query::Failure::Invalid(error).into_response(),
     };
     let mut sql = format!(
         "SELECT e.uuid, e.event, e.distinct_id, e.timestamp_ms, e.properties, \

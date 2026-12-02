@@ -467,6 +467,63 @@ async fn recordings_found_by_their_console_logs() {
         body["detail"],
         "The regex for \"message\" is 1025 bytes; it can be at most 1024."
     );
+    // A pattern that doesn't compile, and 4 KiB of patterns across the list's parameters together.
+    let list = |console: Value, properties: Value| {
+        let encode = |value: Value| {
+            form_urlencoded::byte_serialize(value.to_string().as_bytes()).collect::<String>()
+        };
+        format!(
+            "/api/projects/{}/session_recordings/?date_from=-1h&console_log_filters={}&properties={}",
+            setup.project,
+            encode(console),
+            encode(properties)
+        )
+    };
+    let refusal = |detail: &str| {
+        (
+            StatusCode::BAD_REQUEST,
+            json!({ "type": "validation_error", "code": "invalid_input", "detail": detail, "attr": null }),
+        )
+    };
+    let invalid = refusal("Invalid regular expression: '^Pay|('");
+    assert_eq!(
+        setup
+            .found(json!({ "console_log_filters": regex("^Pay|(".into()) }))
+            .await,
+        Err(invalid.1.clone())
+    );
+    assert_eq!(
+        setup
+            .send("GET", &list(regex("^Pay|(".into()), json!([])), Value::Null)
+            .await,
+        invalid
+    );
+    let pay = regex(format!("^Pay|{}", "z".repeat(1019)))[0].clone();
+    let not_source = |pattern: String| json!({ "type": "recording", "key": "snapshot_source", "operator": "not_regex", "value": pattern });
+    let mut properties = vec![not_source("q".repeat(1024)), not_source("q".repeat(1024))];
+    let (status, body) = setup
+        .send(
+            "GET",
+            &list(json!([pay, pay]), json!(properties)),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["results"][0]["id"], "s1");
+    assert_eq!(body["results"].as_array().unwrap().len(), 1);
+    properties.push(not_source("q".into()));
+    assert_eq!(
+        setup
+            .send(
+                "GET",
+                &list(json!([pay, pay]), json!(properties)),
+                Value::Null
+            )
+            .await,
+        refusal(
+            "The regex filters' patterns are 4097 bytes in all; one request can have at most 4096."
+        )
+    );
     // Both on one line under AND; either under OR.
     let error_slow = json!([level(json!(["error"])), message("slow")]);
     assert_eq!(

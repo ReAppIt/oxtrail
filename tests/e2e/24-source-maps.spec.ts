@@ -87,6 +87,7 @@ test("source maps: PostHog's CLI uploads a production build's maps, and its erro
 
   // A visitor of the built shop fails to check out; posthog-js reports it with the chunk's id.
   const [server, shopUrl] = await serve();
+  const issue = page.getByRole("row", { name: /Payment provider unreachable/ });
   try {
     const shop = await context.newPage();
     await shop.addInitScript(() => {
@@ -96,17 +97,17 @@ test("source maps: PostHog's CLI uploads a production build's maps, and its erro
     await shop.goto(`${shopUrl}/?host=${encodeURIComponent(baseURL ?? "")}&token=${token}`);
     await shop.getByRole("button", { name: "Check out" }).click();
     await expect(shop.getByRole("alert")).toHaveText("The payment failed: it was reported.");
+
+    // posthog-js sends the exception with its next batch, so the shop stays open until the issue is listed.
+    await tab(page, "Errors").click();
+    await expect(async () => {
+      await page.reload();
+      await expect(issue).toContainText("chargeCard in ../../src/App.tsx", { timeout: 1_000 });
+    }).toPass({ timeout: 30_000 });
     await shop.close();
   } finally {
     server.close();
   }
-
-  await tab(page, "Errors").click();
-  const issue = page.getByRole("row", { name: /Payment provider unreachable/ });
-  await expect(async () => {
-    await page.reload();
-    await expect(issue).toContainText("chargeCard in ../../src/App.tsx", { timeout: 1_000 });
-  }).toPass({ timeout: 30_000 });
 
   await issue.getByRole("link").click();
   const stack = page.getByRole("list", { name: "Error stack trace" });

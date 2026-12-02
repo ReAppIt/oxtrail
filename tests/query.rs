@@ -383,6 +383,71 @@ async fn regex_patterns_up_to_1_kib() {
 }
 
 #[tokio::test]
+async fn regex_patterns_compile_and_stop_at_4_kib_a_request() {
+    let setup = Setup::new().await;
+    let path = format!("/api/projects/{}/query/", setup.project);
+    let regex = |operator: &str, value: Value| json!({ "key": "$browser", "operator": operator, "value": value, "type": "event" });
+    let refusal = |detail: String| {
+        (
+            StatusCode::BAD_REQUEST,
+            json!({ "type": "validation_error", "code": "invalid_input", "detail": detail, "attr": null }),
+        )
+    };
+    let safari_or_firefox = setup
+        .trends(
+            pageviews("total"),
+            json!({ "properties": [regex("regex", json!("^(Saf|Fire)"))] }),
+        )
+        .await;
+    assert_eq!(
+        safari_or_firefox["results"][0]["data"],
+        json!([0, 1, 0, 2, 0, 0, 0])
+    );
+
+    // PostHog's own invalid examples, refused before Turso would answer NULL for them, also in a list.
+    for (operator, value, bad) in [
+        ("regex", json!("(unclosed"), "(unclosed"),
+        ("not_regex", json!("^foo(?!bar).+"), "^foo(?!bar).+"),
+        ("regex", json!(["^Chr", "^abc\\"]), "^abc\\"),
+    ] {
+        let query = json!({ "kind": "TrendsQuery", "series": pageviews("total"),
+            "properties": [regex(operator, value)] });
+        assert_eq!(
+            setup.call(&path, json!({ "query": query })).await,
+            refusal(format!("Invalid regular expression: '{bad}'")),
+            "{operator}"
+        );
+    }
+
+    // 4 KiB in all: across one query's filters, and across series that are separate statements.
+    let chrome = format!("^Chr|{}", "z".repeat(1019));
+    let filters = |count: usize| vec![regex("regex", json!(chrome)); count];
+    let at_limit = setup
+        .trends(pageviews("total"), json!({ "properties": filters(4) }))
+        .await;
+    assert_eq!(at_limit["results"][0]["data"], json!([2, 0, 0, 0, 0, 0, 0]));
+    let series = json!([
+        { "kind": "EventsNode", "event": "$pageview", "properties": filters(2) },
+        { "kind": "EventsNode", "event": "$pageview", "properties": filters(2) },
+    ]);
+    let two = setup.trends(series.clone(), json!({})).await;
+    assert_eq!(two["results"][1]["data"], json!([2, 0, 0, 0, 0, 0, 0]));
+    let over = refusal(
+        "The regex filters' patterns are 4097 bytes in all; one request can have at most 4096."
+            .into(),
+    );
+    let mut five = filters(4);
+    five.push(regex("not_regex", json!("z")));
+    for query in [
+        json!({ "kind": "TrendsQuery", "series": pageviews("total"), "properties": five }),
+        json!({ "kind": "TrendsQuery", "series": series,
+            "properties": [regex("regex", json!(["C"]))] }),
+    ] {
+        assert_eq!(setup.call(&path, json!({ "query": query })).await, over);
+    }
+}
+
+#[tokio::test]
 async fn the_mcp_paths_and_errors() {
     let setup = Setup::new().await;
     let query = json!({ "kind": "TrendsQuery", "series": [{ "kind": "EventsNode", "event": "$pageview" }],

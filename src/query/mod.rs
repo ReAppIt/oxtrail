@@ -122,6 +122,7 @@ pub struct Answer {
 
 /// Runs one query and wraps its rows in PostHog's response envelope.
 pub async fn run(db: &toasty::Db, project: uuid::Uuid, query: &Value) -> Result<Value, Failure> {
+    filters::regex_budget([query])?;
     let source = match query.get("kind").and_then(Value::as_str) {
         Some("InsightVizNode") => query
             .get("source")
