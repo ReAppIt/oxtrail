@@ -362,6 +362,32 @@ async fn events_newest_first_with_filters_and_pages() {
         (status, body["code"].as_str()),
         (StatusCode::BAD_REQUEST, Some("invalid_after"))
     );
+    // A regex filter's pattern stops at 1 KiB.
+    let regex = |pattern: String| {
+        let filter =
+            json!([{ "key": "plan", "operator": "regex", "value": pattern, "type": "event" }]);
+        format!(
+            "/api/projects/{id}/events/?properties={}",
+            form_urlencoded::byte_serialize(filter.to_string().as_bytes()).collect::<String>()
+        )
+    };
+    let pro = setup
+        .get(&regex(format!("^pro$|{}", "z".repeat(1018))))
+        .await;
+    assert_eq!(names(&pro), ["signed_up"]);
+    let (status, body) = setup
+        .call(
+            Method::GET,
+            &regex(format!("^pro$|{}", "z".repeat(1019))),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["type"], "validation_error");
+    assert_eq!(
+        body["detail"],
+        "The regex for \"plan\" is 1025 bytes; it can be at most 1024."
+    );
 
     let first = setup
         .get(&format!("/api/projects/{id}/events/?limit=3"))

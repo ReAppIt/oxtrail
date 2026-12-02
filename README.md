@@ -85,6 +85,9 @@ docker compose start oxtrail
   be written, and past that intake answers 503, which the SDKs retry. The
   spool on disk holds the same, so it stays about that size. Every limit, and
   where it comes from, is in [docs/compat](docs/compat/intake.md#8-limits).
+  Outside intake, a `regex` or `not_regex` filter's pattern can be at most 1 KiB, since the
+  database compiles it again for every row it tests; PostHog has no such cap
+  ([docs/compat](docs/compat/query.md#4-property-filters)).
 - **Source maps.** PostHog's CLI uploads them (below); each set is a file under
   `OXTRAIL_DATA_DIR/symbol_sets/`, at most 100 MiB as PostHog takes, and all of them together
   at most 10 GiB unless `OXTRAIL_SYMBOL_SETS_MAX_GB` says otherwise (past it, uploads are
@@ -431,7 +434,9 @@ Python-2.0 for argparse and OFL-1.1 for the Geist typeface. `vp env exec pnpm
 licenses list --recursive` lists them locally.
 
 The image also carries `/usr/share/doc/oxtrail/RUST_LICENSES.md`, listing every Rust crate in
-its binary with its license text. The image build writes it with cargo-about (`about.toml`,
+its binary with its license text, and its binary serves the same file at `/rust-licenses.md`,
+linked from Account in the dashboard; a binary built outside the image has no such file, and
+Account shows no link to it. The image build writes it with cargo-about (`about.toml`,
 `about.md.tmpl`) and fails when a crate's license is not one `deny.toml` allows or its text
 cannot be found. `about.toml` names the source of each text cargo-about cannot find on its own,
 and CI checks that it accepts exactly the licenses `deny.toml` allows. After `cargo install

@@ -26,15 +26,6 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml build.rs ./
 COPY src/ src/
 RUN cargo chef prepare --recipe-path recipe.json
 
-FROM chef AS server
-COPY --from=planner /src/recipe.json recipe.json
-RUN cargo chef cook --locked --release --recipe-path recipe.json
-COPY Cargo.toml Cargo.lock rust-toolchain.toml build.rs Toasty.toml ./
-COPY src/ src/
-COPY toasty/ toasty/
-COPY --from=app /app/apps/app/dist/ apps/app/dist/
-RUN cargo build --locked --release && cp target/release/oxtrail /oxtrail
-
 # The license texts of the crates the binary links for this platform, regenerated only when the dependencies change.
 FROM chef AS notices
 ARG CARGO_ABOUT_VERSION=0.9.3
@@ -53,6 +44,17 @@ RUN mkdir src && touch src/main.rs \
       --output-file RUST_LICENSES.md about.md.tmpl \
     && ! grep '^error:' RUST_LICENSES.md \
     && rm -rf "$CARGO_HOME/registry" "$CARGO_HOME/git"
+
+FROM chef AS server
+COPY --from=planner /src/recipe.json recipe.json
+RUN cargo chef cook --locked --release --recipe-path recipe.json
+COPY Cargo.toml Cargo.lock rust-toolchain.toml build.rs Toasty.toml ./
+COPY src/ src/
+COPY toasty/ toasty/
+COPY --from=app /app/apps/app/dist/ apps/app/dist/
+# Embedded beside the dashboard, so the binary serves it at /rust-licenses.md.
+COPY --from=notices /src/RUST_LICENSES.md apps/app/dist/rust-licenses.md
+RUN cargo build --locked --release && cp target/release/oxtrail /oxtrail
 
 FROM alpine:3.23.8
 RUN mkdir -p /var/lib/oxtrail && chown 65532:65532 /var/lib/oxtrail
