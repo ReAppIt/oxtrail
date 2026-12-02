@@ -348,6 +348,41 @@ async fn filters_compare_and_totals() {
 }
 
 #[tokio::test]
+async fn regex_patterns_up_to_1_kib() {
+    let setup = Setup::new().await;
+    let filter = |operator: &str, pattern: &str| json!({ "properties": [{ "key": "$browser", "operator": operator, "value": pattern, "type": "event" }] });
+    // 1024 bytes, `é` taking two: matches Chrome only.
+    let at_limit = format!("^Chr|{}", "é".repeat(1019 / 2)) + "z";
+    assert_eq!(at_limit.len(), 1024);
+    let chrome = setup
+        .trends(pageviews("total"), filter("regex", &at_limit))
+        .await;
+    assert_eq!(chrome["results"][0]["data"], json!([2, 0, 0, 0, 0, 0, 0]));
+    let others = setup
+        .trends(pageviews("total"), filter("not_regex", &at_limit))
+        .await;
+    assert_eq!(others["results"][0]["data"], json!([0, 1, 0, 3, 0, 0, 0]));
+
+    let too_long = format!("{at_limit}z");
+    for operator in ["regex", "not_regex"] {
+        let query = json!({ "kind": "TrendsQuery", "series": pageviews("total"),
+            "properties": filter(operator, &too_long)["properties"] });
+        let (status, body) = setup
+            .call(
+                &format!("/api/projects/{}/query/", setup.project),
+                json!({ "query": query }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["type"], "validation_error");
+        assert_eq!(
+            body["detail"],
+            "The regex for \"$browser\" is 1025 bytes; it can be at most 1024."
+        );
+    }
+}
+
+#[tokio::test]
 async fn the_mcp_paths_and_errors() {
     let setup = Setup::new().await;
     let query = json!({ "kind": "TrendsQuery", "series": [{ "kind": "EventsNode", "event": "$pageview" }],

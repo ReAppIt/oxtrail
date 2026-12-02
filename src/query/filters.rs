@@ -7,6 +7,9 @@ use serde_json::Value;
 use super::QueryError;
 use crate::api::rows::{Binds, escape_like};
 
+/// The longest `regex` / `not_regex` pattern in bytes; Turso compiles it again for every row it tests.
+const MAX_REGEX_BYTES: usize = 1024;
+
 /// One statement under construction: its parameters, and whether it reads person properties.
 pub struct Sql {
     pub binds: Binds,
@@ -241,6 +244,14 @@ impl Sql {
             .iter()
             .filter_map(|value| scalar_text(value))
             .collect();
+        if matches!(operator, "regex" | "not_regex")
+            && let Some(long) = texts.iter().find(|text| text.len() > MAX_REGEX_BYTES)
+        {
+            return Err(QueryError::new(format!(
+                "The regex for {key:?} is {} bytes; it can be at most {MAX_REGEX_BYTES}.",
+                long.len()
+            )));
+        }
 
         let condition = match operator {
             "exact" | "in" if texts.is_empty() => format!("{text} IS NULL"),

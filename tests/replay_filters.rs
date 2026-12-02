@@ -442,6 +442,31 @@ async fn recordings_found_by_their_console_logs() {
             .await,
         sessions(&["s1"])
     );
+    // A regex's pattern stops at 1 KiB, here and in the list's query parameters.
+    let regex = |pattern: String| json!([{ "type": "log_entry", "key": "message", "operator": "regex", "value": pattern }]);
+    assert_eq!(
+        setup
+            .found(json!({ "console_log_filters": regex(format!("^Pay|{}", "z".repeat(1019))) }))
+            .await,
+        sessions(&["s1"])
+    );
+    let path = format!(
+        "/api/projects/{}/session_recordings/?date_from=-1h&console_log_filters={}",
+        setup.project,
+        form_urlencoded::byte_serialize(
+            regex(format!("^Pay|{}", "z".repeat(1020)))
+                .to_string()
+                .as_bytes()
+        )
+        .collect::<String>()
+    );
+    let (status, body) = setup.send("GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["type"], "validation_error");
+    assert_eq!(
+        body["detail"],
+        "The regex for \"message\" is 1025 bytes; it can be at most 1024."
+    );
     // Both on one line under AND; either under OR.
     let error_slow = json!([level(json!(["error"])), message("slow")]);
     assert_eq!(

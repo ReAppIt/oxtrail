@@ -285,6 +285,33 @@ async fn otlp_in_and_queries_out() {
         )
         .await;
     assert_eq!(numeric["results"][0]["body"], "payment failed");
+    // A regex's pattern stops at 1 KiB, as a 400 like the endpoints' others.
+    let regex = |pattern: String| {
+        json!({ "dateRange": range, "filterGroup": [
+            { "key": "message", "type": "log", "operator": "regex", "value": pattern }
+        ] })
+    };
+    let failed = setup
+        .logs("query", regex(format!("failed$|{}", "z".repeat(1016))))
+        .await;
+    assert_eq!(failed["results"][0]["body"], "payment failed");
+    assert_eq!(rows(&failed).len(), 1);
+    for action in ["query", "count", "count-ranges", "sparkline"] {
+        let (status, body) = setup
+            .send(
+                Request::post(format!("/api/projects/{}/logs/{action}/", setup.project)),
+                Some(json!({ "query": regex(format!("failed$|{}", "z".repeat(1017))) })),
+            )
+            .await;
+        assert_eq!(
+            (status, body),
+            (
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "The regex for \"message\" is 1025 bytes; it can be at most 1024." })
+            ),
+            "{action}"
+        );
+    }
     let searched = setup
         .logs(
             "query",
