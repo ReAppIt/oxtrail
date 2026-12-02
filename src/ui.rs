@@ -32,7 +32,7 @@ pub async fn serve(method: Method, uri: Uri) -> Response {
 }
 
 fn file_response(path: &str, contents: &'static [u8], immutable: bool) -> Response {
-    // The license notices (`licenses.md`, and `rust-licenses.md` in the image) read as text in the browser.
+    // The bundled packages' licenses (`licenses.md`) read as text in the browser.
     let mime = if path.ends_with(".md") {
         "text/plain; charset=utf-8"
             .parse()

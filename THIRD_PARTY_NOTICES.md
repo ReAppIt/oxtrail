@@ -5,9 +5,8 @@ project keeps that project's license: each such source is listed here with its
 license text, and each copied file starts with a line naming its source.
 
 The Rust crates linked into the binary are listed with their license texts in `RUST_LICENSES.md`,
-which the image build generates from `Cargo.lock` with cargo-about, installs beside this file in
-`/usr/share/doc/oxtrail/` and embeds in the binary, which serves it at `/rust-licenses.md` (linked
-from Account in the dashboard).
+which the image build generates from `Cargo.lock` with cargo-about and installs beside this file in
+`/usr/share/doc/oxtrail/`.
 
 The npm packages bundled into the dashboard are listed with their license texts in the file
 `vp run build` writes to `apps/app/dist/licenses.md`, which the binary serves at `/licenses.md`
