@@ -347,6 +347,101 @@ async fn filters_compare_and_totals() {
     assert_eq!(cumulative["results"][0]["count"], json!(6.0));
 }
 
+/// Active users count a person once whichever of their distinct IDs was active, whether the statement
+/// reads each event's person (person filters and breakdowns) or each distinct ID's once (the others).
+#[tokio::test]
+async fn persons_count_once_with_or_without_person_properties() {
+    let setup = Setup::new().await;
+    let rows = |body: &Value| -> Vec<(Value, Value)> {
+        body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| (row["breakdown_value"].clone(), row["data"].clone()))
+            .collect()
+    };
+    let browser =
+        json!({ "breakdownFilter": { "breakdown": "$browser", "breakdown_type": "event" } });
+    // Day one's Chrome visits are anon-1's and user-1's: one person.
+    let dau = setup.trends(pageviews("dau"), browser.clone()).await;
+    assert_eq!(
+        rows(&dau),
+        [
+            (json!("Chrome"), json!([1, 0, 0, 0, 0, 0, 0])),
+            (json!("Firefox"), json!([0, 0, 0, 1, 0, 0, 0])),
+            (json!("Safari"), json!([0, 1, 0, 0, 0, 0, 0])),
+            (
+                json!("$$_posthog_breakdown_null_$$"),
+                json!([0, 0, 0, 1, 0, 0, 0])
+            ),
+        ]
+    );
+    let wau = setup
+        .trends(pageviews("weekly_active"), browser.clone())
+        .await;
+    assert_eq!(
+        rows(&wau),
+        [
+            (json!("Chrome"), json!([1, 1, 1, 1, 1, 1, 1])),
+            (json!("Safari"), json!([1, 1, 1, 1, 1, 1, 1])),
+            (json!("Firefox"), json!([0, 0, 0, 1, 1, 1, 1])),
+            (
+                json!("$$_posthog_breakdown_null_$$"),
+                json!([0, 0, 0, 1, 1, 1, 1])
+            ),
+        ]
+    );
+    let mut total = browser.clone();
+    total["trendsFilter"] = json!({ "display": "ActionsTable" });
+    let table = setup.trends(pageviews("dau"), total).await;
+    let totals: Vec<(Value, Value)> = table["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["breakdown_value"].clone(),
+                row["aggregated_value"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(totals.len(), 4);
+    assert!(
+        totals.iter().all(|(_, value)| *value == json!(1)),
+        "{totals:?}"
+    );
+
+    let ann = json!({ "properties": [{ "key": "email", "value": "ann@shop.example", "operator": "exact", "type": "person" }] });
+    let filtered = setup.trends(pageviews("dau"), ann).await;
+    assert_eq!(filtered["results"][0]["data"], json!([1, 0, 0, 1, 0, 0, 0]));
+    let by_email = setup
+        .trends(
+            pageviews("dau"),
+            json!({ "breakdownFilter": { "breakdown": "email", "breakdown_type": "person" } }),
+        )
+        .await;
+    assert_eq!(
+        rows(&by_email),
+        [
+            (json!("ann@shop.example"), json!([1, 0, 0, 1, 0, 0, 0])),
+            (
+                json!("$$_posthog_breakdown_null_$$"),
+                json!([0, 1, 0, 1, 0, 0, 0])
+            ),
+        ]
+    );
+    let weekly_by_email = setup
+        .trends(
+            pageviews("weekly_active"),
+            json!({ "breakdownFilter": { "breakdown": "email", "breakdown_type": "person" } }),
+        )
+        .await;
+    assert_eq!(
+        rows(&weekly_by_email)[0],
+        (json!("ann@shop.example"), json!([1, 1, 1, 1, 1, 1, 1]))
+    );
+}
+
 #[tokio::test]
 async fn regex_patterns_up_to_1_kib() {
     let setup = Setup::new().await;

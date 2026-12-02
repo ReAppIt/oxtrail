@@ -52,8 +52,6 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml build.rs Toasty.toml ./
 COPY src/ src/
 COPY toasty/ toasty/
 COPY --from=app /app/apps/app/dist/ apps/app/dist/
-# Embedded beside the dashboard, so the binary serves it at /rust-licenses.md.
-COPY --from=notices /src/RUST_LICENSES.md apps/app/dist/rust-licenses.md
 RUN cargo build --locked --release && cp target/release/oxtrail /oxtrail
 
 FROM alpine:3.23.8

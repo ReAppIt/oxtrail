@@ -527,7 +527,7 @@ export const api = {
   nextCounted: <T>(next: string) => request<CountedPage<T>>("GET", next),
   logs: (project: string, body: Record<string, unknown>, signal?: AbortSignal) =>
     request<LogsPage>("POST", `/api/projects/${project}/logs/query/`, { query: body }, signal),
-  /** The services that sent logs lately, most active first. */
+  /** The services that sent logs since the range began, most recently seen first. */
   logServices: (project: string) =>
     request<{ results: { name: string; count: number }[] }>(
       "GET",

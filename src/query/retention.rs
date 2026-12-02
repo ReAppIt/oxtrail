@@ -194,8 +194,16 @@ pub async fn run(
 
     // Per (actor, breakdown value): the periods with a start event, and those with a return event.
     let mut sql = Sql::new(project);
+    // The same entity twice (`$pageview` by default): one condition, so Turso seeks the event index.
+    let same = target.event.is_some()
+        && target.event == returning.event
+        && target.properties == returning.properties;
     let target_sql = matches(&mut sql, &target)?;
-    let returning_sql = matches(&mut sql, &returning)?;
+    let returning_sql = if same {
+        target_sql.clone()
+    } else {
+        matches(&mut sql, &returning)?
+    };
     let global = match &query.properties {
         Some(filters) => sql.condition(filters)?,
         None => None,
@@ -209,12 +217,21 @@ pub async fn run(
     };
     let bucket = format!("CAST({} AS INTEGER)", bucket_sql(interval));
     let value_column = breakdown_sql.clone().unwrap_or_else(|| "''".to_owned());
-    let mut conditions = vec![
-        "e.project_id = ?1".to_owned(),
-        format!("e.timestamp_ms >= {}", sql.binds.int(from_ms)),
-        format!("e.timestamp_ms < {}", sql.binds.int(end_ms)),
-        format!("(({target_sql}) OR ({returning_sql}))"),
-    ];
+    let in_range = format!(
+        "e.timestamp_ms >= {} AND e.timestamp_ms < {}",
+        sql.binds.int(from_ms),
+        sql.binds.int(end_ms)
+    );
+    let (flags, mut conditions) = if same {
+        ("1, 1".to_owned(), vec![format!("({target_sql})")])
+    } else {
+        let flag =
+            |condition: &str| format!("CAST(CASE WHEN {condition} THEN 1 ELSE 0 END AS INTEGER)");
+        (
+            format!("{}, {}", flag(&target_sql), flag(&returning_sql)),
+            vec![format!("(({target_sql}) OR ({returning_sql}))")],
+        )
+    };
     if let Some(global) = &global {
         conditions.push(format!("({global})"));
     }
@@ -228,17 +245,32 @@ pub async fn run(
             ""
         }
     };
-    let from_clause = |sql: &Sql| {
+    let joins = |sql: &Sql| {
         format!(
-            "FROM events e LEFT JOIN person_distinct_ids d ON d.project_id = e.project_id AND d.distinct_id = e.distinct_id{}{}",
+            "LEFT JOIN person_distinct_ids d ON d.project_id = e.project_id AND d.distinct_id = e.distinct_id{}{}",
             person_join(sql),
             sql.group_joins("e")
         )
     };
+    let from_clause = |sql: &Sql| format!("FROM events e {}", joins(sql));
+    let events = match (&target.event, &returning.event) {
+        (Some(start), Some(back)) if !same => {
+            let outside = format!(
+                "{actor} {value_column} {} {}",
+                joins(&sql),
+                conditions.join(" ")
+            );
+            let read = super::funnels::event_columns(&outside, false);
+            super::funnels::union(&mut sql, &[start.as_str(), back.as_str()], &read, &in_range)
+        }
+        _ => {
+            conditions.splice(0..0, ["e.project_id = ?1".to_owned(), in_range]);
+            "events e".to_owned()
+        }
+    };
     let statement = format!(
-        "SELECT DISTINCT {actor}, {bucket}, CAST(CASE WHEN {target_sql} THEN 1 ELSE 0 END AS INTEGER), \
-         CAST(CASE WHEN {returning_sql} THEN 1 ELSE 0 END AS INTEGER), {value_column} {} WHERE {}",
-        from_clause(&sql),
+        "SELECT DISTINCT {actor}, {bucket}, {flags}, {value_column} FROM {events} {} WHERE {}",
+        joins(&sql),
         conditions.join(" AND "),
     );
     let types = [Type::String, Type::I64, Type::I64, Type::I64, Type::String];

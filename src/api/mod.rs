@@ -22,6 +22,10 @@ use rows::{Row, cursor_after, iso};
 
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 500;
+/// The most distinct IDs of a person one statement of the events list reads, one by one.
+const PERSON_BRANCHES: usize = 50;
+/// The most distinct IDs of a person the events list reads one by one; past it, one scan of the project.
+const PERSON_IDS: usize = 1_000;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -517,7 +521,8 @@ struct EventFilters {
     properties: Option<String>,
 }
 
-/// Newest first. A person filter covers every distinct ID merged into that person.
+/// Newest first. A person filter covers every distinct ID merged into that person, each read on its own
+/// ([`PERSON_BRANCHES`] to a statement, merged here) up to [`PERSON_IDS`] of them.
 async fn list_events(
     _: CurrentUser,
     State(state): State<AppState>,
@@ -562,45 +567,79 @@ async fn list_events(
         Ok(condition) => condition,
         Err(error) => return crate::query::Failure::Invalid(error).into_response(),
     };
-    let mut sql = format!(
-        "SELECT e.uuid, e.event, e.distinct_id, e.timestamp_ms, e.properties, \
-         p.id, p.properties, p.is_identified \
-         FROM events e \
-         LEFT JOIN person_distinct_ids d ON d.project_id = e.project_id AND d.distinct_id = e.distinct_id \
-         LEFT JOIN people p ON p.id = d.person_id{} \
-         WHERE e.project_id = ?1",
-        filter.group_joins("e")
-    );
+    let select = events_select(&filter.group_joins("e"));
+    let mut terms = String::new();
     if let Some(condition) = condition {
-        sql += &format!(" AND ({condition})");
+        terms += &format!(" AND ({condition})");
     }
     let mut binds = filter.binds;
     if let Some(event) = &filters.event {
-        sql += &format!(" AND e.event = {}", binds.text(event));
+        terms += &format!(" AND e.event = {}", binds.text(event));
     }
     if let Some(distinct_id) = &filters.distinct_id {
-        sql += &format!(" AND e.distinct_id = {}", binds.text(distinct_id));
-    }
-    if let Some(person) = filters.person_id {
-        sql += &format!(" AND d.person_id = {}", binds.uuid(person));
+        terms += &format!(" AND e.distinct_id = {}", binds.text(distinct_id));
     }
     if let [Some(after), _] = range {
-        sql += &format!(" AND e.timestamp_ms > {}", binds.int(after));
+        terms += &format!(" AND e.timestamp_ms > {}", binds.int(after));
     }
     if let [_, Some(before)] = range {
-        sql += &format!(" AND e.timestamp_ms < {}", binds.int(before));
+        terms += &format!(" AND e.timestamp_ms < {}", binds.int(before));
     }
     if let Some((ms, id)) = filters.cursor.as_deref().and_then(cursor_after) {
         let (ms, id) = (binds.int(ms), binds.uuid(id));
-        sql +=
+        terms +=
             &format!(" AND (e.timestamp_ms < {ms} OR (e.timestamp_ms = {ms} AND e.uuid < {id}))");
     }
-    sql += &format!(
-        " ORDER BY e.timestamp_ms DESC, e.uuid DESC LIMIT {}",
-        limit + 1
-    );
-
-    let rows = match binds.query(&state.db, &sql, rows::EVENT_COLUMNS).await {
+    let order = newest_first(limit + 1);
+    let rows = match filters.person_id {
+        None => {
+            binds
+                .query(
+                    &state.db,
+                    &format!("{select}{terms}{order}"),
+                    rows::EVENT_COLUMNS,
+                )
+                .await
+        }
+        Some(person) => {
+            let mut db = state.db.clone();
+            let distinct_ids: Vec<String> = match PersonDistinctId::filter_by_person_id(person)
+                .exec(&mut db)
+                .await
+            {
+                Ok(links) => links
+                    .into_iter()
+                    .filter(|link| link.project_id == project.id)
+                    .map(|link| link.distinct_id)
+                    .collect(),
+                Err(error) => return unavailable(error),
+            };
+            if distinct_ids.is_empty() {
+                return Json(json!({ "results": [], "next": null })).into_response();
+            } else if distinct_ids.len() > PERSON_IDS {
+                let sql = format!(
+                    "{select} AND d.person_id = {}{terms}{order}",
+                    binds.uuid(person)
+                );
+                binds.query(&state.db, &sql, rows::EVENT_COLUMNS).await
+            } else {
+                let mut merged = Vec::new();
+                for chunk in distinct_ids.chunks(PERSON_BRANCHES) {
+                    let mut binds = binds.clone();
+                    let ids: Vec<String> = chunk.iter().map(|id| binds.text(id)).collect();
+                    let sql = by_distinct_ids(&select, &terms, &ids, limit + 1);
+                    match binds.query(&state.db, &sql, rows::EVENT_COLUMNS).await {
+                        Ok(rows) => merged.extend(rows),
+                        Err(error) => return unavailable(error),
+                    }
+                }
+                merged.sort_by_key(|row| std::cmp::Reverse((row.int(3), row.uuid(0))));
+                merged.truncate(limit + 1);
+                Ok(merged)
+            }
+        }
+    };
+    let rows = match rows {
         Ok(rows) => rows,
         Err(error) => return unavailable(error),
     };
@@ -631,6 +670,38 @@ async fn list_events(
         )
     });
     Json(json!({ "results": results, "next": next })).into_response()
+}
+
+/// The events list's rows ([`rows::EVENT_COLUMNS`]) of project `?1`, before its other conditions.
+fn events_select(group_joins: &str) -> String {
+    format!(
+        "SELECT e.uuid AS uuid, e.event AS event, e.distinct_id AS distinct_id, \
+         e.timestamp_ms AS timestamp_ms, e.properties AS properties, \
+         p.id AS person_id, p.properties AS person_properties, p.is_identified AS is_identified \
+         FROM events e \
+         LEFT JOIN person_distinct_ids d ON d.project_id = e.project_id AND d.distinct_id = e.distinct_id \
+         LEFT JOIN people p ON p.id = d.person_id{group_joins} \
+         WHERE e.project_id = ?1"
+    )
+}
+
+/// The order the event indexes keep, so the list reads no more than `rows` and sorts nothing.
+fn newest_first(rows: usize) -> String {
+    format!(" ORDER BY e.timestamp_ms DESC, e.uuid DESC LIMIT {rows}")
+}
+
+/// The newest `rows` of `select … terms` over the distinct IDs bound at `ids`: one walk of the
+/// distinct-ID index per ID, merged; Turso seeks no index once per value of an `IN` list.
+fn by_distinct_ids(select: &str, terms: &str, ids: &[String], rows: usize) -> String {
+    let order = newest_first(rows);
+    let branches: Vec<String> = ids
+        .iter()
+        .map(|id| format!("SELECT * FROM ({select} AND e.distinct_id = {id}{terms}{order})"))
+        .collect();
+    format!(
+        "SELECT * FROM ({}) ORDER BY timestamp_ms DESC, uuid DESC LIMIT {rows}",
+        branches.join(" UNION ALL ")
+    )
 }
 
 fn event_json(row: &Row) -> Value {
@@ -805,4 +876,58 @@ pub(crate) fn unavailable(error: impl std::fmt::Display) -> Response {
         "unavailable",
         "Oxtrail could not reach its database. Try again.",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn has(plan: &[String], text: &str) -> bool {
+        plan.iter().any(|step| step.contains(text))
+    }
+
+    /// The list must read the events of a project in index order: a sort reads every event first.
+    #[tokio::test]
+    async fn the_events_list_sorts_nothing() {
+        let db = crate::db::open("turso::memory:").await.unwrap();
+        let project = uuid::Uuid::now_v7();
+        let select = events_select("");
+        let list = rows::Binds::new(project)
+            .plan(&db, &format!("{select}{}", newest_first(101)))
+            .await;
+        assert!(
+            has(
+                &list,
+                "index_events_by_project_id_and_timestamp_ms_and_uuid "
+            ),
+            "{list:?}"
+        );
+        assert!(!has(&list, "SORTER"), "{list:?}");
+
+        // Each distinct ID of a person filter, with or without an event, walks the distinct-ID index.
+        for event in [None, Some("$pageview")] {
+            let mut binds = rows::Binds::new(project);
+            let id = binds.text("anon-1");
+            let terms = event.map_or_else(String::new, |event| {
+                format!(" AND e.event = {}", binds.text(event))
+            });
+            let branch = binds
+                .plan(
+                    &db,
+                    &format!(
+                        "{select} AND e.distinct_id = {id}{terms}{}",
+                        newest_first(101)
+                    ),
+                )
+                .await;
+            assert!(
+                has(
+                    &branch,
+                    "index_events_by_project_id_and_distinct_id_and_timestamp_ms_and_uuid"
+                ),
+                "{branch:?}"
+            );
+            assert!(!has(&branch, "SORTER"), "{branch:?}");
+        }
+    }
 }

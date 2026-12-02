@@ -25,6 +25,10 @@ const DEFAULT_LIMIT: i64 = 1_000;
 const MAX_LIMIT: i64 = 2_000;
 /// The largest offset SQL takes; any beyond it is past every row anyway.
 const MAX_OFFSET: usize = i64::MAX as usize;
+/// The newest lines of a range that attribute names and values are read from.
+const SAMPLE: i64 = 20_000;
+/// A body search over a range longer than this, in µs, scans the table: past it, that's the cheaper read.
+const SCAN_AFTER_US: i64 = 6 * 3_600_000_000;
 
 /// A record's resource attributes: its own copy (rows from before `log_resources`), else its resource's.
 macro_rules! resource_attributes {
@@ -125,6 +129,11 @@ fn bounds(range: Option<&DateRangeInput>, default_from: &str) -> (i64, i64) {
     )
 }
 
+/// Whether the lines observed since a checkpoint are read through the uuid primary key.
+fn by_uuid(since: Option<i64>, from: i64) -> bool {
+    since.is_some_and(|since| since > from)
+}
+
 /// `WHERE …` for the filters, over `log_records l`; with `since`, only lines observed at or after it.
 fn conditions(
     sql: &mut Sql,
@@ -134,7 +143,7 @@ fn conditions(
     since: Option<i64>,
 ) -> Result<String, Refusal> {
     // Lines since a checkpoint inside the range are found by uuid; `+` keeps the planner off the time index.
-    let by_uuid = since.is_some_and(|since| since > from);
+    let by_uuid = by_uuid(since, from);
     let plus = if by_uuid { "+" } else { "" };
     let mut parts = vec![
         format!("{plus}l.project_id = ?1"),
@@ -309,8 +318,18 @@ async fn query(
         );
     }
     let direction = if ascending { "ASC" } else { "DESC" };
+    // A body search over a long range reads the table in file order: walking the time index fetches every line.
+    let searching = filters
+        .search_term
+        .as_deref()
+        .is_some_and(|term| !term.is_empty());
+    let table = if searching && span.1 - span.0 > SCAN_AFTER_US && !by_uuid(since, span.0) {
+        "log_records l NOT INDEXED"
+    } else {
+        "log_records l"
+    };
     let statement = format!(
-        "SELECT {COLUMNS} FROM log_records l WHERE {condition} ORDER BY l.timestamp_us {direction}, l.uuid {direction} LIMIT {}",
+        "SELECT {COLUMNS} FROM {table} WHERE {condition} ORDER BY l.timestamp_us {direction}, l.uuid {direction} LIMIT {}",
         limit + 1
     );
     let types = [
@@ -629,7 +648,7 @@ impl ListParams {
     }
 }
 
-/// Attribute names seen in the range, `?search=` narrowing them.
+/// Attribute names in the newest [`SAMPLE`] lines of the range, `?search=` narrowing them.
 async fn attributes(
     _: CurrentUser,
     State(state): State<AppState>,
@@ -643,7 +662,7 @@ async fn attributes(
     let filters = params.filters();
     let (column, kind) = params.column();
     let mut sql = Sql::new(project.id);
-    let mut condition = match conditions(
+    let condition = match conditions(
         &mut sql,
         &filters,
         bounds(filters.date_range.as_ref(), "-1h"),
@@ -653,16 +672,18 @@ async fn attributes(
         Ok(condition) => condition,
         Err(refusal) => return refusal.into_response(),
     };
-    if let Some(search) = params.search.as_deref().filter(|search| !search.is_empty()) {
-        condition += &format!(
-            " AND instr(lower(j.key), lower({})) > 0",
+    let search = match params.search.as_deref().filter(|search| !search.is_empty()) {
+        Some(search) => format!(
+            " WHERE instr(lower(j.key), lower({})) > 0",
             sql.binds.text(search)
-        );
-    }
+        ),
+        None => String::new(),
+    };
     let limit = params.limit.unwrap_or(100).clamp(1, 1_000);
     let offset = params.offset.unwrap_or(0).min(MAX_OFFSET);
     let keys = format!(
-        "SELECT DISTINCT j.key FROM log_records l, json_each({column}) j WHERE {condition}"
+        "SELECT DISTINCT j.key FROM ({}) s, json_each(s.a) j{search}",
+        sample(&format!("{column} AS a"), &condition)
     );
     let count = format!("SELECT CAST(count(*) AS INTEGER) FROM ({keys})");
     let page = format!("{keys} ORDER BY 1 LIMIT {limit} OFFSET {offset}");
@@ -691,7 +712,17 @@ async fn attributes(
     Json(json!({ "results": results, "count": count })).into_response()
 }
 
-/// An attribute's values in the range, most frequent first, `?value=` narrowing them.
+/// The newest [`SAMPLE`] lines matching `condition`, with the `columns` of `log_records l`.
+fn sample(columns: &str, condition: &str) -> String {
+    format!(
+        "SELECT {columns} FROM log_records l WHERE {condition} \
+         ORDER BY l.timestamp_us DESC, l.uuid DESC LIMIT {SAMPLE}"
+    )
+}
+
+/// An attribute's values in the newest [`SAMPLE`] lines of the range that have one matching `?value=`,
+/// most frequent first. The resource's `service.name` in a range without an end: every service seen
+/// since it began, newest first.
 async fn values(
     _: CurrentUser,
     State(state): State<AppState>,
@@ -708,34 +739,70 @@ async fn values(
     let filters = params.filters();
     let (_, kind) = params.column();
     let mut sql = Sql::new(project.id);
-    let property = match sql.property(kind, &key) {
-        Ok(property) => property,
-        Err(problem) => return bad_request(problem.0),
-    };
-    let text = property.text();
-    let mut condition = match conditions(
-        &mut sql,
-        &filters,
-        bounds(filters.date_range.as_ref(), "-1h"),
-        true,
-        None,
-    ) {
-        Ok(condition) => condition,
-        Err(refusal) => return refusal.into_response(),
-    };
-    condition += &format!(" AND {text} IS NOT NULL");
-    if let Some(value) = params.value.as_deref().filter(|value| !value.is_empty()) {
-        condition += &format!(
-            " AND instr(lower({text}), lower({})) > 0",
-            sql.binds.text(value)
-        );
-    }
+    let span = bounds(filters.date_range.as_ref(), "-1h");
     let limit = params.limit.unwrap_or(100).clamp(1, 1_000);
     let offset = params.offset.unwrap_or(0).min(MAX_OFFSET);
-    let statement = format!(
-        "SELECT {text}, CAST(count(*) AS INTEGER) FROM log_records l WHERE {condition} GROUP BY 1 \
-         ORDER BY 2 DESC, 1 LIMIT {limit} OFFSET {offset}"
-    );
+    let search = |sql: &mut Sql, text: &str| match params.value.as_deref() {
+        Some(value) if !value.is_empty() => format!(
+            " AND instr(lower({text}), lower({})) > 0",
+            sql.binds.text(value)
+        ),
+        _ => String::new(),
+    };
+    let services = key == "service.name" && kind == "log_resource_attribute";
+    let ends = filters
+        .date_range
+        .as_ref()
+        .is_some_and(|range| range.date_to.as_deref().is_some_and(|to| !to.is_empty()));
+    let statement = if services && !ends {
+        let name = "CAST(json_extract(r.attributes, '$.\"service.name\"') AS TEXT)";
+        let since = sql.binds.int(span.0);
+        let mut narrow = search(&mut sql, "s.name");
+        if let Some(names) = filters
+            .service_names
+            .as_ref()
+            .filter(|names| !names.is_empty())
+        {
+            let names: Vec<String> = names.iter().map(|name| sql.binds.text(name)).collect();
+            narrow += &format!(" AND s.name IN ({})", names.join(", "));
+        }
+        format!(
+            "SELECT s.name, CAST(0 AS INTEGER) FROM (SELECT {name} AS name, max(r.last_seen_us) AS seen \
+             FROM log_resources r WHERE r.project_id = ?1 AND r.last_seen_us >= {since} GROUP BY 1) s \
+             WHERE s.name IS NOT NULL{narrow} ORDER BY s.seen DESC, 1 LIMIT {limit} OFFSET {offset}"
+        )
+    } else if services {
+        // `log_resources` can't bound the end of a range: count the lines, by the indexed column.
+        let condition = match conditions(&mut sql, &filters, span, true, None) {
+            Ok(condition) => condition,
+            Err(refusal) => return refusal.into_response(),
+        };
+        let search = search(&mut sql, "l.service_name");
+        format!(
+            "SELECT l.service_name, CAST(count(*) AS INTEGER) FROM log_records l \
+             WHERE {condition} AND l.service_name <> ''{search} \
+             GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT {limit} OFFSET {offset}"
+        )
+    } else {
+        let property = match sql.property(kind, &key) {
+            Ok(property) => property,
+            Err(problem) => return bad_request(problem.0),
+        };
+        let text = property.text();
+        let condition = match conditions(&mut sql, &filters, span, true, None) {
+            Ok(condition) => condition,
+            Err(refusal) => return refusal.into_response(),
+        };
+        let search = search(&mut sql, &text);
+        let lines = sample(
+            &format!("{text} AS v"),
+            &format!("{condition} AND {text} IS NOT NULL{search}"),
+        );
+        format!(
+            "SELECT s.v, CAST(count(*) AS INTEGER) FROM ({lines}) s \
+             GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT {limit} OFFSET {offset}"
+        )
+    };
     match sql
         .binds
         .query(&state.db, &statement, &[Type::String, Type::I64])

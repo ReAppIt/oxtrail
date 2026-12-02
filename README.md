@@ -58,6 +58,10 @@ docker compose start oxtrail
 
 ## Operations
 
+- **Upgrades.** A new image applies its migrations at start, before it listens. The first start
+  with `0015_read_indexes` builds new indexes on events and logs, about 90 s and a 2.5 GiB memory
+  peak for 4 million events and 1.7 million log lines, during which the health check fails and
+  intake is refused.
 - **Retention.** Each project's Settings say how long logs (14 days unless
   changed) and session recordings (30 days unless changed) are kept, with
   PostHog's settings. Every hour, starting a minute after Oxtrail starts, the
@@ -435,9 +439,7 @@ Python-2.0 for argparse and OFL-1.1 for the Geist typeface. `vp env exec pnpm
 licenses list --recursive` lists them locally.
 
 The image also carries `/usr/share/doc/oxtrail/RUST_LICENSES.md`, listing every Rust crate in
-its binary with its license text, and its binary serves the same file at `/rust-licenses.md`,
-linked from Account in the dashboard; a binary built outside the image has no such file, and
-Account shows no link to it. The image build writes it with cargo-about (`about.toml`,
+its binary with its license text. The image build writes it with cargo-about (`about.toml`,
 `about.md.tmpl`) and fails when a crate's license is not one `deny.toml` allows or its text
 cannot be found. `about.toml` names the source of each text cargo-about cannot find on its own,
 and CI checks that it accepts exactly the licenses `deny.toml` allows. After `cargo install

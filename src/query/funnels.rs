@@ -244,11 +244,12 @@ pub async fn run(
     // The event stream: per actor, in time order.
     let mut sql = Sql::new(project);
     let (lower, upper) = range.millis();
-    let mut conditions = vec![
-        "e.project_id = ?1".to_owned(),
-        format!("e.timestamp_ms >= {}", sql.binds.int(lower)),
-        format!("e.timestamp_ms <= {}", sql.binds.int(upper)),
-    ];
+    let in_range = format!(
+        "e.timestamp_ms >= {} AND e.timestamp_ms <= {}",
+        sql.binds.int(lower),
+        sql.binds.int(upper)
+    );
+    let mut conditions = Vec::new();
     if let Some(filters) = &query.properties
         && let Some(condition) = sql.condition(filters)?
     {
@@ -314,13 +315,35 @@ pub async fn run(
     } else {
         ""
     };
+    let joins = format!(
+        "LEFT JOIN person_distinct_ids d ON d.project_id = e.project_id AND d.distinct_id = e.distinct_id\
+         {person_join}{}",
+        sql.group_joins("e")
+    );
+    let named: Option<Vec<&str>> = steps
+        .iter()
+        .chain(&exclusion_inputs)
+        .map(|entity| entity.event.as_deref())
+        .collect();
+    let events = match named.filter(|_| order != Order::Strict) {
+        Some(names) => {
+            let outside = format!("{} {joins} {}", columns.join(", "), conditions.join(" "));
+            let read = event_columns(&outside, true);
+            union(&mut sql, &names, &read, &in_range)
+        }
+        None => {
+            conditions.splice(0..0, ["e.project_id = ?1".to_owned(), in_range]);
+            "events e".to_owned()
+        }
+    };
+    let filtered = if conditions.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", conditions.join(" AND "))
+    };
     let statement = format!(
-        "SELECT {} FROM events e \
-         LEFT JOIN person_distinct_ids d ON d.project_id = e.project_id AND d.distinct_id = e.distinct_id\
-         {person_join}{} WHERE {} ORDER BY 1, 2, e.uuid",
+        "SELECT {} FROM {events} {joins}{filtered} ORDER BY 1, 2, e.uuid",
         columns.join(", "),
-        sql.group_joins("e"),
-        conditions.join(" AND "),
     );
     let mut types = vec![Type::String, Type::I64];
     types.extend(std::iter::repeat_n(Type::I64, matches.len()));
@@ -439,6 +462,36 @@ pub async fn run(
         compare: None,
         extra,
     })
+}
+
+/// The `events` columns a statement over a [`union`] reads: `outside` is the SQL around it, and
+/// `uuid` whether it orders by `e.uuid`. Without `e.properties` the branches read only the event index.
+pub(super) fn event_columns(outside: &str, uuid: bool) -> String {
+    let mut read = String::from("e.project_id, e.event, e.distinct_id, e.timestamp_ms");
+    if uuid {
+        read += ", e.uuid";
+    }
+    if outside.contains("e.properties") {
+        read += ", e.properties";
+    }
+    read
+}
+
+/// `(… UNION ALL …) e`: the events of each name in `names`, once each, in `in_range` (on `e`), with
+/// the `read` columns; Turso seeks the event index for each branch, not for an `OR` or `IN` of names.
+pub(super) fn union(sql: &mut Sql, names: &[&str], read: &str, in_range: &str) -> String {
+    let mut seen = std::collections::BTreeSet::new();
+    let branches: Vec<String> = names
+        .iter()
+        .filter(|name| seen.insert(**name))
+        .map(|name| {
+            format!(
+                "SELECT {read} FROM events e WHERE e.project_id = ?1 AND e.event = {} AND {in_range}",
+                sql.binds.text(name)
+            )
+        })
+        .collect();
+    format!("({}) e", branches.join(" UNION ALL "))
 }
 
 fn window_ms(filter: Option<&FunnelsFilter>) -> Result<i64, QueryError> {
@@ -737,4 +790,44 @@ fn median(mut values: Vec<f64>) -> Option<f64> {
     let position = 0.5 * (values.len() - 1) as f64;
     let (below, above) = (position.floor() as usize, position.ceil() as usize);
     Some(values[below] + (values[above] - values[below]) * (position - below as f64))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each step event is one seek of the event index that reads no row: an `OR` of events walks the range.
+    #[tokio::test]
+    async fn steps_read_only_the_event_index() {
+        let db = crate::db::open("turso::memory:").await.unwrap();
+        let mut sql = Sql::new(uuid::Uuid::now_v7());
+        let in_range = format!(
+            "e.timestamp_ms >= {} AND e.timestamp_ms <= {}",
+            sql.binds.int(0),
+            sql.binds.int(1)
+        );
+        let joins = "LEFT JOIN person_distinct_ids d ON d.project_id = e.project_id \
+                     AND d.distinct_id = e.distinct_id";
+        let read = event_columns(joins, true);
+        let names = ["product_viewed", "order_completed", "product_viewed"];
+        let events = union(&mut sql, &names, &read, &in_range);
+        let plan = sql
+            .binds
+            .plan(
+                &db,
+                &format!(
+                    "SELECT {ACTOR}, e.timestamp_ms FROM {events} {joins} ORDER BY 1, 2, e.uuid"
+                ),
+            )
+            .await;
+        let seeks = plan
+            .iter()
+            .filter(|step| {
+                step.contains(
+                    "COVERING INDEX index_events_by_project_id_and_event_and_timestamp_ms_and_uuid_and_distinct_id",
+                )
+            })
+            .count();
+        assert_eq!(seeks, 2, "one per distinct name: {plan:?}");
+    }
 }

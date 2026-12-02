@@ -374,3 +374,158 @@ async fn a_sentry_user_that_is_a_distinct_id_is_that_person() {
     ids.sort_unstable();
     assert_eq!(ids, ["ann@example.com", "anon-1"]);
 }
+
+/// Writes `$exception` events `(uuid, at, function, $lib)` from "ann", with the `extra` properties.
+async fn exceptions(setup: &Setup, events: &[(u128, i64, &str, &str)], extra: Value) {
+    use oxtrail::intake::writer::NewEvent;
+
+    let (_, project) = setup
+        .call(
+            Method::GET,
+            &format!("/api/projects/{}/", setup.project),
+            None,
+            None,
+        )
+        .await;
+    let project_id = uuid::Uuid::parse_str(project["uuid"].as_str().unwrap()).unwrap();
+    let (writer, task) = EventWriter::start(setup.db.clone(), 1_000);
+    let batch = events
+        .iter()
+        .map(|(id, at, function, lib)| {
+            let mut properties = extra.as_object().unwrap().clone();
+            properties.insert("$lib".into(), json!(lib));
+            properties.insert("$exception_list".into(), type_error(function));
+            let person = oxtrail::persons::prepare("$exception", &mut properties);
+            let exception = oxtrail::errors::prepare("$exception", &mut properties);
+            NewEvent {
+                uuid: uuid::Uuid::from_u128(*id),
+                project_id,
+                event: "$exception".to_owned(),
+                distinct_id: "ann".to_owned(),
+                timestamp_ms: *at,
+                received_at_ms: *at,
+                properties: Value::Object(properties).to_string(),
+                ip: None,
+                person,
+                exception,
+            }
+        })
+        .collect();
+    writer.try_send_all(batch).unwrap();
+    drop(writer);
+    task.await.unwrap();
+}
+
+/// `(library, last_seen)` of each issue listed.
+fn listed(issues: &[Value]) -> Vec<(String, String)> {
+    issues
+        .iter()
+        .map(|issue| {
+            (
+                issue["library"].as_str().unwrap().to_owned(),
+                issue["last_seen"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn iso(ms: i64) -> String {
+    jiff::Timestamp::from_millisecond(ms).unwrap().to_string()
+}
+
+/// The list takes each issue's newest event from its last sighting: at one millisecond the lowest
+/// uuid, as the issue's events list orders them; issues without an event in range aren't listed.
+#[tokio::test]
+async fn each_issue_shows_its_newest_event() {
+    let setup = Setup::new().await;
+    let now = jiff::Timestamp::now().as_millisecond();
+    let hour = 3_600_000;
+    let events = [
+        (0x10, now - 5 * hour, "getCart", "older"),
+        (0x12, now - hour, "getCart", "second at the same time"),
+        (0x11, now - hour, "getCart", "first at the same time"),
+        (0x20, now - 2 * hour, "getWishlist", "wishlist"),
+        (0x30, now - 3 * hour, "getOrders", "orders"),
+        (0x40, now - 3 * 24 * hour, "getAccount", "out of range"),
+    ];
+    exceptions(&setup, &events, json!({})).await;
+    let newest = [
+        ("first at the same time".to_owned(), iso(now - hour)),
+        ("wishlist".to_owned(), iso(now - 2 * hour)),
+        ("orders".to_owned(), iso(now - 3 * hour)),
+    ];
+    let by_last_seen = json!({ "orderBy": "last_seen" });
+    assert_eq!(listed(&setup.issues(by_last_seen).await), newest);
+    for (offset, issue) in newest.iter().enumerate() {
+        let page = setup
+            .issues(json!({ "orderBy": "last_seen", "limit": 1, "offset": offset }))
+            .await;
+        assert_eq!(
+            listed(&page),
+            std::slice::from_ref(issue),
+            "offset {offset}"
+        );
+    }
+    let week = setup
+        .issues(json!({ "orderBy": "last_seen", "dateRange": { "date_from": "-7d" } }))
+        .await;
+    assert_eq!(listed(&week)[3].0, "out of range");
+
+    let cart = &setup
+        .issues(json!({ "orderBy": "last_seen", "limit": 1 }))
+        .await[0];
+    let (_, issue) = setup
+        .call(
+            Method::POST,
+            &format!(
+                "/api/projects/{}/error_tracking/query/issue/",
+                setup.project
+            ),
+            Some(json!({ "issueId": cart["id"], "dateRange": { "date_from": "-1d" } })),
+            None,
+        )
+        .await;
+    assert_eq!(issue["library"], "first at the same time");
+    let (_, latest) = setup
+        .call(
+            Method::POST,
+            &format!(
+                "/api/projects/{}/error_tracking/query/issue_events/",
+                setup.project
+            ),
+            Some(json!({ "issueId": cart["id"], "dateRange": { "date_from": "-1d" } })),
+            None,
+        )
+        .await;
+    assert_eq!(
+        latest["results"][0]["properties"]["$lib"], "first at the same time",
+        "the events list agrees"
+    );
+}
+
+/// With `searchQuery`, an issue's `last_seen` and `library` both come from its newest matching event.
+#[tokio::test]
+async fn a_search_shows_the_newest_matching_event() {
+    let setup = Setup::new().await;
+    let now = jiff::Timestamp::now().as_millisecond();
+    let hour = 3_600_000;
+    let events = [
+        (0x10, now - hour, "getCart", "newest"),
+        (0x20, now - 2 * hour, "getCheckoutTotal", "newest matching"),
+        (0x30, now - 3 * hour, "getCheckoutTotal", "older matching"),
+    ];
+    let fingerprint = json!({ "$exception_fingerprint": "fp-1" });
+    exceptions(&setup, &events, fingerprint).await;
+    let all = setup.issues(json!({})).await;
+    assert_eq!(listed(&all), [("newest".to_owned(), iso(now - hour))]);
+    let found = setup
+        .issues(json!({ "searchQuery": "checkouttotal" }))
+        .await;
+    assert_eq!(
+        listed(&found),
+        [("newest matching".to_owned(), iso(now - 2 * hour))]
+    );
+    assert_eq!(found[0]["id"], all[0]["id"]);
+    let nowhere = setup.issues(json!({ "searchQuery": "nowhere" })).await;
+    assert!(nowhere.is_empty());
+}

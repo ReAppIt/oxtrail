@@ -109,7 +109,7 @@ PostHog's SDKs send `$exception` events with `$exception_list`: items `{type, va
 
 | Call | Body | Answer |
 |---|---|---|
-| `POST query/issues/` | `dateRange` (`-7d`), `status` (`active`, or `all`), `orderBy` (`occurrences`, `users`, `sessions`, `last_seen`, `first_seen`), `orderDirection`, `limit` (10, at most 100), `offset`, `volumeResolution` (0 to 200), `searchQuery` | `{results, hasMore, limit, offset, nextOffset}`; each issue with `last_seen`, `library`, `function` and `source` of its newest event, and `aggregations` `{occurrences, users, sessions, volumeRange?, volume_buckets?}` |
+| `POST query/issues/` | `dateRange` (`-7d`), `status` (`active`, or `all`), `orderBy` (`occurrences`, `users`, `sessions`, `last_seen`, `first_seen`), `orderDirection`, `limit` (10, at most 100), `offset`, `volumeResolution` (0 to 200), `searchQuery` | `{results, hasMore, limit, offset, nextOffset}`; each issue with `last_seen`, `library`, `function` and `source` of its newest event (its newest matching event with `searchQuery`), and `aggregations` `{occurrences, users, sessions, volumeRange?, volume_buckets?}` |
 | `POST query/issue/` | `issueId`, `dateRange` | the issue with `impact`, `top_in_app_frame`, `trend` against the period before |
 | `POST query/issue_events/` | `issueId`, `dateRange`, `limit` (1, at most 20), `offset`, `orderDirection` | `{results: [{uuid, timestamp, distinct_id, properties}], hasMore}` |
 | `GET issues/:id/` | | `{id, name, description, status, severity, first_seen, assignee, cohort, external_issues}` |

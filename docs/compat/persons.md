@@ -34,7 +34,9 @@ The stored event keeps the resulting `$set`/`$set_once`.
   properties ([groups.md](groups.md)). Only events with person processing get `$group_<index>` from `$groups`.
 
 A personless event's distinct ID maps to a person later if an `$identify` or alias links it; queries resolve
-persons through `person_distinct_ids`, so earlier events follow.
+persons through `person_distinct_ids`, so earlier events follow. The events list's `person_id` filter reads
+each of the person's distinct IDs on its own; above 1,000 of them it scans the project instead: the same answer,
+slower.
 
 ## 3. Merges
 
