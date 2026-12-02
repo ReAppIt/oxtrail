@@ -32,7 +32,14 @@ pub async fn serve(method: Method, uri: Uri) -> Response {
 }
 
 fn file_response(path: &str, contents: &'static [u8], immutable: bool) -> Response {
-    let mime = mime_guess::from_path(path).first_or_octet_stream();
+    // The bundled packages' licenses (`licenses.md`) read as text in the browser.
+    let mime = if path.ends_with(".md") {
+        "text/plain; charset=utf-8"
+            .parse()
+            .expect("a valid mime type")
+    } else {
+        mime_guess::from_path(path).first_or_octet_stream()
+    };
     let cache = if immutable {
         "public, max-age=31536000, immutable"
     } else {

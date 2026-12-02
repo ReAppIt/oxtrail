@@ -25,7 +25,10 @@ use crate::query::filters::Sql;
 use crate::query::{Failure, QueryError};
 use crate::retention;
 
+use super::filters;
+
 const DEFAULT_LIMIT: i64 = 50;
+const DAY_MS: i64 = 86_400_000;
 const MAX_LIMIT: i64 = 500;
 /// A recording is ongoing while blocks arrived this recently.
 const ONGOING_MS: i64 = 5 * 60 * 1000;
@@ -230,18 +233,6 @@ pub async fn run(
     query: &RecordingsQuery,
     viewer: Option<uuid::Uuid>,
 ) -> Result<Value, Failure> {
-    for (name, filters) in [
-        ("events", &query.events),
-        ("actions", &query.actions),
-        ("console logs", &query.console_log_filters),
-    ] {
-        if filters.as_ref().is_some_and(|items| !items.is_empty()) {
-            return Err(QueryError::new(format!(
-                "Oxtrail doesn't filter recordings by {name} yet: use recording or person properties."
-            ))
-            .into());
-        }
-    }
     if let Some(kind) = &query.kind
         && kind != "RecordingsQuery"
     {
@@ -265,9 +256,7 @@ pub async fn run(
 
     let now = now_ms();
     let mut sql = Sql::new(project.id);
-    sql.no_events = Some(
-        "Oxtrail doesn't filter recordings by event properties yet: use recording or person properties.",
-    );
+    sql.no_events = Some("Event properties filter recordings only in a list of `properties`.");
     let mut conditions = vec![
         "r.project_id = ?1".to_owned(),
         format!(
@@ -276,6 +265,18 @@ pub async fn run(
             sql.binds.int(now)
         ),
     ];
+    let today = jiff::ZonedDateTime::now().with_time_zone(jiff::tz::TimeZone::UTC);
+    let input = DateRangeInput {
+        date_from: Some(query.date_from.clone().unwrap_or_else(|| "-3d".into())),
+        date_to: query.date_to.clone(),
+        explicit_date: Some(true),
+        ..Default::default()
+    };
+    let range = Range::new(&input, Interval::Minute, &today, None);
+    let (from_ms, to_ms) = (
+        range.from.timestamp().as_millisecond(),
+        range.to.timestamp().as_millisecond(),
+    );
     match &query.session_ids {
         Some(ids) if ids.is_empty() => return Ok(json!({ "results": [], "has_next": false })),
         Some(ids) => {
@@ -283,16 +284,8 @@ pub async fn run(
             conditions.push(format!("r.session_id IN ({})", list.join(", ")));
         }
         None => {
-            let now = jiff::ZonedDateTime::now().with_time_zone(jiff::tz::TimeZone::UTC);
-            let input = DateRangeInput {
-                date_from: Some(query.date_from.clone().unwrap_or_else(|| "-3d".into())),
-                date_to: query.date_to.clone(),
-                explicit_date: Some(true),
-                ..Default::default()
-            };
-            let range = Range::new(&input, Interval::Minute, &now, None);
-            let from = sql.binds.int(range.from.timestamp().as_millisecond());
-            let to = sql.binds.int(range.to.timestamp().as_millisecond());
+            let from = sql.binds.int(from_ms);
+            let to = sql.binds.int(to_ms);
             conditions.push(format!("r.start_ms >= {from} AND r.start_ms <= {to}"));
         }
     }
@@ -309,32 +302,37 @@ pub async fn run(
     if !people.is_empty() {
         conditions.push(format!("({})", people.join(" OR ")));
     }
-    let join = match query.operand.as_deref() {
-        None | Some("AND") => " AND ",
-        Some("OR") => " OR ",
+    let any = match query.operand.as_deref() {
+        None | Some("AND") => false,
+        Some("OR") => true,
         Some(other) => {
             return Err(
                 QueryError::new(format!("operand must be AND or OR, not {other:?}.")).into(),
             );
         }
     };
-    if let Some(Value::Array(items)) = &query.properties
-        && !items.is_empty()
-    {
-        let mut parts = Vec::new();
-        for item in items {
-            if let Some(part) = sql.condition(item)? {
-                parts.push(format!("({part})"));
-            }
+    let within_recording = match query.event_match_scope.as_deref() {
+        None | Some("session") => false,
+        Some("recording") => true,
+        Some(other) => {
+            return Err(QueryError::new(format!(
+                "event_match_scope must be session or recording, not {other:?}."
+            ))
+            .into());
         }
-        if !parts.is_empty() {
-            conditions.push(format!("({})", parts.join(join)));
-        }
-    } else if let Some(properties @ Value::Object(_)) = &query.properties
-        && let Some(part) = sql.condition(properties)?
-    {
-        conditions.push(format!("({part})"));
-    }
+    };
+    // Events may start before or end after their recording: a day each side, never past now.
+    let filters = filters::Filters {
+        events: query.events.as_deref().unwrap_or_default(),
+        actions: query.actions.as_deref().unwrap_or_default(),
+        properties: query.properties.as_ref(),
+        console_logs: query.console_log_filters.as_deref().unwrap_or_default(),
+        any,
+        within_recording,
+        window: (from_ms - DAY_MS, (to_ms + DAY_MS).min(now)),
+        sessions: query.session_ids.as_deref(),
+    };
+    conditions.extend(filters::conditions(&mut sql, &filters)?);
     if let Some(predicates) = &query.having_predicates
         && let Some(part) = sql.condition(predicates)?
     {
@@ -842,15 +840,6 @@ async fn snapshots(
     }
 }
 
-/// The console level a recording's `rrweb/console@1` level counts as.
-fn console_level(level: &str) -> &'static str {
-    match level {
-        "warn" | "countReset" => "warn",
-        "error" | "assert" => "error",
-        _ => "info",
-    }
-}
-
 async fn console_logs(
     _: CurrentUser,
     State(state): State<AppState>,
@@ -917,7 +906,7 @@ async fn console_logs(
                 continue;
             }
             let timestamp = event["timestamp"].as_f64().unwrap_or_default() as i64;
-            let level = console_level(event["data"]["payload"]["level"].as_str().unwrap_or("log"));
+            let level = super::console_level(event["data"]["payload"]["level"].as_str());
             if !levels.is_empty() && !levels.contains(&level)
                 || after.is_some_and(|after| timestamp <= after)
                 || before.is_some_and(|before| timestamp >= before)

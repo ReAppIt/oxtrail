@@ -147,6 +147,9 @@ pub fn prepare(event: &str, properties: &mut Map<String, Value>) -> PersonStep {
         return PersonStep::Personless;
     }
     properties.remove("$process_person_profile");
+    if crate::groups::invalid_group_set(event, properties) {
+        return PersonStep::Drop;
+    }
     if event == "$groupidentify" {
         strip_person_updates(properties);
     }

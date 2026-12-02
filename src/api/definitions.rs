@@ -16,7 +16,7 @@ use super::rows::iso;
 use super::{find_project, present, unavailable};
 use crate::auth::CurrentUser;
 use crate::clock::now_ms;
-use crate::definitions::{EVENT_PROPERTY, PERSON_PROPERTY, event_id};
+use crate::definitions::{EVENT_PROPERTY, GROUP_PROPERTY, PERSON_PROPERTY, event_id};
 use crate::http::AppState;
 use crate::models::{EventDefinition, EventProperty, Project, PropertyDefinition, User};
 
@@ -67,7 +67,7 @@ pub(super) fn routes() -> Router<AppState> {
 }
 
 /// A 400 in PostHog's shape, naming the field at fault.
-fn invalid(detail: &str, attr: Option<&str>) -> Response {
+pub(crate) fn invalid(detail: &str, attr: Option<&str>) -> Response {
     (
         StatusCode::BAD_REQUEST,
         Json(json!({ "type": "validation_error", "code": "invalid_input", "detail": detail, "attr": attr })),
@@ -75,7 +75,7 @@ fn invalid(detail: &str, attr: Option<&str>) -> Response {
         .into_response()
 }
 
-fn not_found(detail: &str) -> Response {
+pub(crate) fn not_found(detail: &str) -> Response {
     (
         StatusCode::NOT_FOUND,
         Json(json!({ "type": "invalid_request", "code": "not_found", "detail": detail, "attr": null })),
@@ -148,8 +148,12 @@ fn property_json(
         "verified_by": user_basic(users, definition.verified_by),
         "hidden": definition.hidden,
         "warehouse_origin": null,
-        "type": if definition.kind == PERSON_PROPERTY { "person" } else { "event" },
-        "group_type_index": null,
+        "type": match definition.kind {
+            PERSON_PROPERTY => "person",
+            GROUP_PROPERTY => "group",
+            _ => "event",
+        },
+        "group_type_index": definition.group_type_index,
     })
 }
 
@@ -611,10 +615,34 @@ async fn list_properties(
         Ok(project) => project,
         Err(response) => return response,
     };
-    let kind = match query.get("type").map(String::as_str).unwrap_or("event") {
+    let kind_name = query.get("type").map_or("event", String::as_str);
+    let group_index = match query
+        .get("group_type_index")
+        .filter(|index| !index.is_empty())
+    {
+        None if kind_name == "group" => {
+            return invalid(
+                "`group_type_index` must be set for `group` type",
+                Some("group_type_index"),
+            );
+        }
+        Some(_) if kind_name != "group" => {
+            return invalid(
+                "`group_type_index` can only be set for `group` type",
+                Some("group_type_index"),
+            );
+        }
+        None => None,
+        Some(index) => match index.parse::<i64>() {
+            Ok(index) => Some(index),
+            Err(_) => return invalid("A valid integer is required.", Some("group_type_index")),
+        },
+    };
+    let kind = match kind_name {
         "event" => EVENT_PROPERTY,
         "person" => PERSON_PROPERTY,
-        "group" | "session" => {
+        "group" => GROUP_PROPERTY,
+        "session" => {
             let range = limit_and_offset(&query);
             return page(
                 &project,
@@ -682,7 +710,8 @@ async fn list_properties(
         .filter(|definition| {
             let name = definition.name.as_str();
             let flag_property = name.starts_with("$feature/");
-            names.as_ref().is_none_or(|names| names.contains(name))
+            definition.group_type_index == group_index
+                && names.as_ref().is_none_or(|names| names.contains(name))
                 && matches_search(name, search)
                 && !excluded.contains(name)
                 && !(kind == EVENT_PROPERTY && ALWAYS_EXCLUDED.contains(&name))

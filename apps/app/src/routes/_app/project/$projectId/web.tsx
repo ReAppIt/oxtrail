@@ -1,9 +1,21 @@
 import { Label } from "@oxtrail/ui/components/label";
 import { NativeSelect, NativeSelectOption } from "@oxtrail/ui/components/native-select";
-import { createFileRoute, useNavigate } from "@tanstack/react-router";
+import { Link, createFileRoute, useNavigate } from "@tanstack/react-router";
 import { ArrowDownRight, ArrowUpRight } from "lucide-react";
+import type { ReactNode } from "react";
 
-import { api } from "@/lib/api";
+import {
+  METRICS,
+  type Metric,
+  PERCENTILES,
+  type PathBands,
+  type Percentile,
+  THRESHOLDS,
+  WebVitals,
+  vitalsSeries,
+} from "@/components/web-vitals";
+import { GeoipAttribution } from "@/components/geoip";
+import { type GeoipDatabase, type TrendsResponse, api } from "@/lib/api";
 import { formatDuration, oneOf } from "@/lib/insights";
 
 const RANGES = [
@@ -26,6 +38,18 @@ const TABLES = [
 
 type WebRange = (typeof RANGES)[number][0];
 
+const VIEWS = [
+  ["overview", "Overview"],
+  ["vitals", "Web vitals"],
+] as const;
+
+type WebSearch = {
+  range: WebRange;
+  view: (typeof VIEWS)[number][0];
+  percentile: Percentile;
+  metric: Metric;
+};
+
 type OverviewItem = {
   key: string;
   kind: "unit" | "duration_s" | "percentage";
@@ -40,13 +64,54 @@ type StatsRow = [string | null, ...unknown[]];
 
 export const Route = createFileRoute("/_app/project/$projectId/web")({
   head: () => ({ meta: [{ title: "Web analytics · Oxtrail" }] }),
-  validateSearch: (search: Record<string, unknown>): { range: WebRange } => ({
+  validateSearch: (search: Record<string, unknown>): WebSearch => ({
     range: oneOf(RANGES, search.range, "-7d"),
+    view: oneOf(VIEWS, search.view, "overview"),
+    percentile: oneOf(PERCENTILES, search.percentile, "p90"),
+    metric: oneOf(METRICS, search.metric, "INP"),
   }),
   loaderDeps: ({ search }) => search,
   loader: async ({ params, deps }) => {
     const base = { properties: [], dateRange: { date_from: deps.range } };
-    const [overview, ...tables] = await Promise.all([
+    if (deps.view === "vitals") {
+      const source = {
+        kind: "TrendsQuery",
+        dateRange: base.dateRange,
+        interval: deps.range === "-24h" ? "hour" : "day",
+        series: vitalsSeries(deps.percentile),
+        properties: [],
+      };
+      const [series, totals, paths] = await Promise.all([
+        api.query<TrendsResponse>(params.projectId, {
+          kind: "WebVitalsQuery",
+          ...base,
+          source: { ...source, trendsFilter: { display: "ActionsLineGraph" } },
+        }),
+        api.query<TrendsResponse>(params.projectId, {
+          ...source,
+          trendsFilter: { display: "BoldNumber" },
+        }),
+        api.query<{ results: PathBands[] }>(params.projectId, {
+          kind: "WebVitalsPathBreakdownQuery",
+          ...base,
+          percentile: deps.percentile,
+          metric: deps.metric,
+          thresholds: THRESHOLDS[deps.metric],
+        }),
+      ]);
+      return {
+        vitals: {
+          series: series.results,
+          totals: totals.results,
+          paths: paths.results[0] ?? { good: [], needs_improvements: [], poor: [] },
+        },
+        overview: [],
+        tables: [],
+        geoip: null,
+      };
+    }
+    const [geoip, overview, ...tables] = await Promise.all([
+      api.geoip().then((answer) => answer.database),
       api.query<{ results: OverviewItem[] }>(params.projectId, {
         kind: "WebOverviewQuery",
         ...base,
@@ -62,7 +127,7 @@ export const Route = createFileRoute("/_app/project/$projectId/web")({
         }),
       ),
     ]);
-    return { overview: overview.results, tables };
+    return { vitals: null, overview: overview.results, tables, geoip };
   },
   component: Web,
 });
@@ -89,19 +154,41 @@ function formatItem(item: OverviewItem) {
 }
 
 function Web() {
-  const { overview, tables } = Route.useLoaderData();
+  const { vitals, overview, tables, geoip } = Route.useLoaderData();
   const search = Route.useSearch();
   const navigate = useNavigate({ from: Route.fullPath });
 
   return (
     <div className="grid gap-6">
+      <nav aria-label="Web analytics" className="flex gap-4 border-b text-sm">
+        {VIEWS.map(([view, label]) => (
+          <Link
+            key={view}
+            from={Route.fullPath}
+            search={(previous) => ({ ...previous, view })}
+            className={`-mb-px border-b-2 pb-2 whitespace-nowrap ${
+              search.view === view
+                ? "border-primary text-foreground"
+                : "border-transparent text-muted-foreground"
+            }`}
+            aria-current={search.view === view ? "page" : undefined}
+          >
+            {label}
+          </Link>
+        ))}
+      </nav>
       <div className="grid w-44 gap-1">
         <Label htmlFor="web-range">Date range</Label>
         <NativeSelect
           id="web-range"
           value={search.range}
           onChange={(change) =>
-            void navigate({ search: { range: oneOf(RANGES, change.target.value, "-7d") } })
+            void navigate({
+              search: (previous) => ({
+                ...previous,
+                range: oneOf(RANGES, change.target.value, "-7d"),
+              }),
+            })
           }
         >
           {RANGES.map(([value, label]) => (
@@ -112,6 +199,36 @@ function Web() {
         </NativeSelect>
       </div>
 
+      {vitals ? (
+        <WebVitals
+          percentile={search.percentile}
+          metric={search.metric}
+          totals={vitals.totals}
+          series={vitals.series}
+          paths={vitals.paths}
+          onPercentile={(percentile) =>
+            void navigate({ search: (previous) => ({ ...previous, percentile }) })
+          }
+          onMetric={(metric) => void navigate({ search: (previous) => ({ ...previous, metric }) })}
+        />
+      ) : (
+        <Overview overview={overview} tables={tables} geoip={geoip} />
+      )}
+    </div>
+  );
+}
+
+function Overview({
+  overview,
+  tables,
+  geoip,
+}: {
+  overview: OverviewItem[];
+  tables: { results: StatsRow[]; columns: string[] }[];
+  geoip: GeoipDatabase | null;
+}) {
+  return (
+    <>
       <section
         aria-label="Overview"
         className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5"
@@ -129,10 +246,11 @@ function Web() {
             column={column}
             rows={tables[index]?.results ?? []}
             columns={tables[index]?.columns ?? []}
+            footer={breakdownBy === "Country" ? <GeoipAttribution database={geoip} /> : null}
           />
         ))}
       </div>
-    </div>
+    </>
   );
 }
 
@@ -164,11 +282,13 @@ function StatsTable({
   column,
   rows,
   columns,
+  footer,
 }: {
   title: string;
   column: string;
   rows: StatsRow[];
   columns: string[];
+  footer?: ReactNode;
 }) {
   const bounceAt = columns.indexOf("context.columns.bounce_rate");
   const cell = (row: StatsRow, at: number) => {
@@ -227,6 +347,7 @@ function StatsTable({
           </tbody>
         </table>
       )}
+      {footer}
     </section>
   );
 }

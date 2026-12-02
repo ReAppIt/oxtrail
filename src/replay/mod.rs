@@ -2,6 +2,7 @@
 //! replay ingestion does (docs/compat/replay.md).
 
 pub mod api;
+pub mod filters;
 
 use std::io::Write;
 
@@ -23,7 +24,7 @@ use crate::intake::decode::{self, DecodeError, LegacyInput};
 use crate::intake::time::parse_lenient;
 use crate::intake::{cpu, raw};
 use crate::intake::{normalize_distinct_id, token};
-use crate::models::{Recording, RecordingBlock, RecordingView};
+use crate::models::{Recording, RecordingBlock, RecordingConsoleLog, RecordingView};
 
 /// Request bodies larger than this are refused before decoding.
 pub const MAX_BODY_BYTES: usize = 25 * 1024 * 1024;
@@ -69,6 +70,42 @@ pub struct Summary {
     pub console_error: i64,
     pub size: i64,
     pub event_count: i64,
+    /// The block's console lines, once each per level and text, as PostHog keeps them for filters.
+    pub console_lines: Vec<ConsoleLine>,
+}
+
+/// One console line of a recording, for `console_log_filters`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConsoleLine {
+    pub timestamp_ms: i64,
+    /// `info`, `warn` or `error`.
+    pub level: &'static str,
+    pub message: String,
+}
+
+/// The console level PostHog files an `rrweb/console@1` level under.
+pub fn console_level(level: Option<&str>) -> &'static str {
+    match level {
+        Some("warn" | "countReset") => "warn",
+        Some("error" | "assert") => "error",
+        _ => "info",
+    }
+}
+
+/// Characters kept of each text item of a console line.
+const CONSOLE_ITEM_CHARS: usize = 2_999;
+
+/// A console line's text as PostHog's replay ingestion keeps it: its text items, cut, joined by spaces.
+fn console_message(payload: &Value) -> String {
+    match payload {
+        Value::Array(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|item| item.chars().take(CONSOLE_ITEM_CHARS).collect::<String>())
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => String::new(),
+    }
 }
 
 struct Rejection(StatusCode, String);
@@ -492,10 +529,23 @@ impl<W: Write> Block<W> {
             summary.first_url = href(event);
         }
         if self.console && kind == Some(6) && data["plugin"] == "rrweb/console@1" {
-            match data["payload"]["level"].as_str() {
-                Some("warn" | "countReset") => summary.console_warn += 1,
-                Some("error" | "assert") => summary.console_error += 1,
+            let level = console_level(data["payload"]["level"].as_str());
+            match level {
+                "warn" => summary.console_warn += 1,
+                "error" => summary.console_error += 1,
                 _ => summary.console_log += 1,
+            }
+            let message = console_message(&data["payload"]["payload"]);
+            if !summary
+                .console_lines
+                .iter()
+                .any(|line| line.level == level && line.message == message)
+            {
+                summary.console_lines.push(ConsoleLine {
+                    timestamp_ms: timestamp as i64,
+                    level,
+                    message,
+                });
             }
         }
         let active = kind == Some(3) && matches!(source, Some(1..=7 | 12));
@@ -581,6 +631,17 @@ fn active_ms(mut events: Vec<(f64, bool)>) -> i64 {
 pub(crate) async fn store(db: &mut toasty::Db, snapshot: &Snapshot) -> toasty::Result<()> {
     let summary = &snapshot.summary;
     let mut tx = db.transaction().await?;
+    for line in &summary.console_lines {
+        toasty::create!(RecordingConsoleLog {
+            project_id: snapshot.project_id,
+            session_id: snapshot.session_id.clone(),
+            timestamp_ms: line.timestamp_ms,
+            level: line.level.to_owned(),
+            message: line.message.clone(),
+        })
+        .exec(&mut tx)
+        .await?;
+    }
     toasty::create!(RecordingBlock {
         project_id: snapshot.project_id,
         session_id: snapshot.session_id.clone(),
@@ -688,6 +749,10 @@ pub(crate) async fn delete(
             .delete()
             .exec(&mut tx)
             .await?;
+        RecordingConsoleLog::filter_by_project_id_and_session_id(project, session)
+            .delete()
+            .exec(&mut tx)
+            .await?;
         Recording::filter_by_project_id_and_session_id(project, session)
             .delete()
             .exec(&mut tx)
@@ -773,11 +838,48 @@ mod tests {
                 console_error: 1,
                 size: lines.len() as i64,
                 event_count: 8,
+                console_lines: vec![
+                    ConsoleLine {
+                        timestamp_ms: summary.console_lines[0].timestamp_ms,
+                        level: "error",
+                        message: String::new(),
+                    },
+                    ConsoleLine {
+                        timestamp_ms: summary.console_lines[1].timestamp_ms,
+                        level: "info",
+                        message: String::new(),
+                    },
+                ],
             }
         );
         let first_line = std::str::from_utf8(&lines).unwrap().lines().next().unwrap();
         assert!(first_line.starts_with(r#"["w",{"#));
         assert_eq!(summarize(&events, "w", false).0.console_error, 0);
+    }
+
+    #[test]
+    fn console_lines_as_posthog_keeps_them() {
+        let levels = [
+            ("log", "info"),
+            ("debug", "info"),
+            ("timeLog", "info"),
+            ("warn", "warn"),
+            ("countReset", "warn"),
+            ("error", "error"),
+            ("assert", "error"),
+            ("unknown", "info"),
+        ];
+        for (sent, kept) in levels {
+            assert_eq!(console_level(Some(sent)), kept, "{sent}");
+        }
+        assert_eq!(console_level(None), "info");
+        let long = "x".repeat(3_005);
+        assert_eq!(
+            console_message(&json!(["a", 1, null, {"b": 2}, "c"])),
+            "a c"
+        );
+        assert_eq!(console_message(&json!([long])).len(), 2_999);
+        assert_eq!(console_message(&json!("not a list")), "");
     }
 
     fn parse(body: Value, user_agent: Option<&str>) -> Result<Request, Rejection> {

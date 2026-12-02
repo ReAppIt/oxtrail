@@ -58,5 +58,15 @@ async fn pages_get_the_app_and_unknown_files_do_not() {
             (status, cache.as_str()),
             (StatusCode::OK, "public, max-age=31536000, immutable")
         );
+        // The bundled packages' licenses, as text.
+        let request = Request::get("/licenses.md").body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/plain; charset=utf-8"
+        );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&body).contains("## react "));
     }
 }

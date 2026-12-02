@@ -30,6 +30,7 @@ import { Route as AppProjectProjectIdDashboardsIndexRouteImport } from './routes
 import { Route as AppProjectProjectIdDashboardsDashboardIdRouteImport } from './routes/_app/project/$projectId/dashboards/$dashboardId'
 import { Route as AppProjectProjectIdErrorsIndexRouteImport } from './routes/_app/project/$projectId/errors/index'
 import { Route as AppProjectProjectIdErrorsIssueIdRouteImport } from './routes/_app/project/$projectId/errors/$issueId'
+import { Route as AppProjectProjectIdGroupsIndexRouteImport } from './routes/_app/project/$projectId/groups/index'
 import { Route as AppProjectProjectIdInsightsIndexRouteImport } from './routes/_app/project/$projectId/insights/index'
 import { Route as AppProjectProjectIdInsightsShortIdRouteImport } from './routes/_app/project/$projectId/insights/$shortId'
 import { Route as AppProjectProjectIdInsightsFunnelsRouteImport } from './routes/_app/project/$projectId/insights/funnels'
@@ -39,6 +40,7 @@ import { Route as AppProjectProjectIdPersonsIndexRouteImport } from './routes/_a
 import { Route as AppProjectProjectIdPersonsPersonIdRouteImport } from './routes/_app/project/$projectId/persons/$personId'
 import { Route as AppProjectProjectIdReplaysIndexRouteImport } from './routes/_app/project/$projectId/replays/index'
 import { Route as AppProjectProjectIdReplaysSessionIdRouteImport } from './routes/_app/project/$projectId/replays/$sessionId'
+import { Route as AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRouteImport } from './routes/_app/project/$projectId/groups/$groupTypeIndex/$groupKey'
 
 const AppRoute = AppRouteImport.update({
   id: '/_app',
@@ -152,6 +154,12 @@ const AppProjectProjectIdErrorsIssueIdRoute =
     path: '/errors/$issueId',
     getParentRoute: () => AppProjectProjectIdRoute,
   } as any)
+const AppProjectProjectIdGroupsIndexRoute =
+  AppProjectProjectIdGroupsIndexRouteImport.update({
+    id: '/groups/',
+    path: '/groups/',
+    getParentRoute: () => AppProjectProjectIdRoute,
+  } as any)
 const AppProjectProjectIdInsightsIndexRoute =
   AppProjectProjectIdInsightsIndexRouteImport.update({
     id: '/',
@@ -206,6 +214,12 @@ const AppProjectProjectIdReplaysSessionIdRoute =
     path: '/replays/$sessionId',
     getParentRoute: () => AppProjectProjectIdRoute,
   } as any)
+const AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRoute =
+  AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRouteImport.update({
+    id: '/groups/$groupTypeIndex/$groupKey',
+    path: '/groups/$groupTypeIndex/$groupKey',
+    getParentRoute: () => AppProjectProjectIdRoute,
+  } as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof AppIndexRoute
@@ -234,9 +248,11 @@ export interface FileRoutesByFullPath {
   '/project/$projectId/replays/$sessionId': typeof AppProjectProjectIdReplaysSessionIdRoute
   '/project/$projectId/dashboards/': typeof AppProjectProjectIdDashboardsIndexRoute
   '/project/$projectId/errors/': typeof AppProjectProjectIdErrorsIndexRoute
+  '/project/$projectId/groups/': typeof AppProjectProjectIdGroupsIndexRoute
   '/project/$projectId/insights/': typeof AppProjectProjectIdInsightsIndexRoute
   '/project/$projectId/persons/': typeof AppProjectProjectIdPersonsIndexRoute
   '/project/$projectId/replays/': typeof AppProjectProjectIdReplaysIndexRoute
+  '/project/$projectId/groups/$groupTypeIndex/$groupKey': typeof AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRoute
 }
 export interface FileRoutesByTo {
   '/login': typeof LoginRoute
@@ -262,9 +278,11 @@ export interface FileRoutesByTo {
   '/project/$projectId/replays/$sessionId': typeof AppProjectProjectIdReplaysSessionIdRoute
   '/project/$projectId/dashboards': typeof AppProjectProjectIdDashboardsIndexRoute
   '/project/$projectId/errors': typeof AppProjectProjectIdErrorsIndexRoute
+  '/project/$projectId/groups': typeof AppProjectProjectIdGroupsIndexRoute
   '/project/$projectId/insights': typeof AppProjectProjectIdInsightsIndexRoute
   '/project/$projectId/persons': typeof AppProjectProjectIdPersonsIndexRoute
   '/project/$projectId/replays': typeof AppProjectProjectIdReplaysIndexRoute
+  '/project/$projectId/groups/$groupTypeIndex/$groupKey': typeof AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -295,9 +313,11 @@ export interface FileRoutesById {
   '/_app/project/$projectId/replays/$sessionId': typeof AppProjectProjectIdReplaysSessionIdRoute
   '/_app/project/$projectId/dashboards/': typeof AppProjectProjectIdDashboardsIndexRoute
   '/_app/project/$projectId/errors/': typeof AppProjectProjectIdErrorsIndexRoute
+  '/_app/project/$projectId/groups/': typeof AppProjectProjectIdGroupsIndexRoute
   '/_app/project/$projectId/insights/': typeof AppProjectProjectIdInsightsIndexRoute
   '/_app/project/$projectId/persons/': typeof AppProjectProjectIdPersonsIndexRoute
   '/_app/project/$projectId/replays/': typeof AppProjectProjectIdReplaysIndexRoute
+  '/_app/project/$projectId/groups/$groupTypeIndex/$groupKey': typeof AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -328,9 +348,11 @@ export interface FileRouteTypes {
     | '/project/$projectId/replays/$sessionId'
     | '/project/$projectId/dashboards/'
     | '/project/$projectId/errors/'
+    | '/project/$projectId/groups/'
     | '/project/$projectId/insights/'
     | '/project/$projectId/persons/'
     | '/project/$projectId/replays/'
+    | '/project/$projectId/groups/$groupTypeIndex/$groupKey'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/login'
@@ -356,9 +378,11 @@ export interface FileRouteTypes {
     | '/project/$projectId/replays/$sessionId'
     | '/project/$projectId/dashboards'
     | '/project/$projectId/errors'
+    | '/project/$projectId/groups'
     | '/project/$projectId/insights'
     | '/project/$projectId/persons'
     | '/project/$projectId/replays'
+    | '/project/$projectId/groups/$groupTypeIndex/$groupKey'
   id:
     | '__root__'
     | '/_app'
@@ -388,9 +412,11 @@ export interface FileRouteTypes {
     | '/_app/project/$projectId/replays/$sessionId'
     | '/_app/project/$projectId/dashboards/'
     | '/_app/project/$projectId/errors/'
+    | '/_app/project/$projectId/groups/'
     | '/_app/project/$projectId/insights/'
     | '/_app/project/$projectId/persons/'
     | '/_app/project/$projectId/replays/'
+    | '/_app/project/$projectId/groups/$groupTypeIndex/$groupKey'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -548,6 +574,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppProjectProjectIdErrorsIssueIdRouteImport
       parentRoute: typeof AppProjectProjectIdRoute
     }
+    '/_app/project/$projectId/groups/': {
+      id: '/_app/project/$projectId/groups/'
+      path: '/groups'
+      fullPath: '/project/$projectId/groups/'
+      preLoaderRoute: typeof AppProjectProjectIdGroupsIndexRouteImport
+      parentRoute: typeof AppProjectProjectIdRoute
+    }
     '/_app/project/$projectId/insights/': {
       id: '/_app/project/$projectId/insights/'
       path: '/'
@@ -611,6 +644,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppProjectProjectIdReplaysSessionIdRouteImport
       parentRoute: typeof AppProjectProjectIdRoute
     }
+    '/_app/project/$projectId/groups/$groupTypeIndex/$groupKey': {
+      id: '/_app/project/$projectId/groups/$groupTypeIndex/$groupKey'
+      path: '/groups/$groupTypeIndex/$groupKey'
+      fullPath: '/project/$projectId/groups/$groupTypeIndex/$groupKey'
+      preLoaderRoute: typeof AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRouteImport
+      parentRoute: typeof AppProjectProjectIdRoute
+    }
   }
 }
 
@@ -672,8 +712,10 @@ interface AppProjectProjectIdRouteChildren {
   AppProjectProjectIdReplaysSessionIdRoute: typeof AppProjectProjectIdReplaysSessionIdRoute
   AppProjectProjectIdDashboardsIndexRoute: typeof AppProjectProjectIdDashboardsIndexRoute
   AppProjectProjectIdErrorsIndexRoute: typeof AppProjectProjectIdErrorsIndexRoute
+  AppProjectProjectIdGroupsIndexRoute: typeof AppProjectProjectIdGroupsIndexRoute
   AppProjectProjectIdPersonsIndexRoute: typeof AppProjectProjectIdPersonsIndexRoute
   AppProjectProjectIdReplaysIndexRoute: typeof AppProjectProjectIdReplaysIndexRoute
+  AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRoute: typeof AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRoute
 }
 
 const AppProjectProjectIdRouteChildren: AppProjectProjectIdRouteChildren = {
@@ -694,8 +736,11 @@ const AppProjectProjectIdRouteChildren: AppProjectProjectIdRouteChildren = {
   AppProjectProjectIdDashboardsIndexRoute:
     AppProjectProjectIdDashboardsIndexRoute,
   AppProjectProjectIdErrorsIndexRoute: AppProjectProjectIdErrorsIndexRoute,
+  AppProjectProjectIdGroupsIndexRoute: AppProjectProjectIdGroupsIndexRoute,
   AppProjectProjectIdPersonsIndexRoute: AppProjectProjectIdPersonsIndexRoute,
   AppProjectProjectIdReplaysIndexRoute: AppProjectProjectIdReplaysIndexRoute,
+  AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRoute:
+    AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRoute,
 }
 
 const AppProjectProjectIdRouteWithChildren =

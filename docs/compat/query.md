@@ -13,7 +13,8 @@ read on 2026-12-01. Oxtrail's code: `src/query/` (`dates.rs`, `filters.rs`, `tre
 - Body `{"query": {...}}`; `refresh` and the other `QueryRequest` fields are accepted and ignored: every query is
   computed now, never cached, and answered with 200.
 - `query` is a `TrendsQuery` (§2 to §6), `FunnelsQuery` (§7), `RetentionQuery` (§8), `WebOverviewQuery` or
-  `WebStatsTableQuery` (§9), or an `InsightVizNode` whose `source` is one (saved insights store that wrapper).
+  `WebStatsTableQuery` (§9), `WebVitalsQuery` or `WebVitalsPathBreakdownQuery` (§10), a `RecordingsQuery`
+  ([replay.md](replay.md) §5), or an `InsightVizNode` whose `source` is one (saved insights store that wrapper).
 - Errors: 400 `{"type": "validation_error", "code": "invalid_input", "detail": "...", "attr": null}`, the shape the
   MCP server maps. `HogQLQuery` and every other kind answer 400 for now.
 
@@ -48,6 +49,9 @@ Everything is UTC: projects have no timezone setting yet. Weeks start on Sunday.
   - `weekly_active`/`monthly_active`: distinct persons with an event in the 7 or 30 days ending with the bucket's
     start (by day; by hour or minute for those intervals). Weekly by week or month, and monthly by month, are `dau`.
   - `unique_session`: distinct `$session_id`.
+  - `unique_group` with `math_group_type_index`: distinct groups of that type ([groups.md](groups.md)); without the
+    index a 400. `dau`, `weekly_active` and `monthly_active` with `math_group_type_index` count groups the same way.
+    Events without a group of the type are left out.
   - `sum`, `avg`, `min`, `max`, `median`, `p75`, `p90`, `p95`, `p99` of `math_property` (an event property, or a
     person property with `math_property_type: "person_properties"`): JSON numbers and text holding only a number;
     empty buckets are 0. Without `math_property`: 400 `The sum math type needs a property.` Percentiles interpolate
@@ -57,8 +61,9 @@ Everything is UTC: projects have no timezone setting yet. Weeks start on Sunday.
 ## 4. Property filters
 
 A list (all must match), or `{"type": "AND"|"OR", "values": [...]}` nested once or more. Each filter is
-`{"key", "value", "operator", "type"}` with `type` `event` or `person` (the person's current properties; other types
-answer 400). A missing or JSON-null property is "not set". Values compare as text; booleans as `true`/`false`.
+`{"key", "value", "operator", "type"}` with `type` `event`, `person` (the person's current properties) or `group`
+with `group_type_index` (the current properties of the event's group of that type; `$group_key` is its key); other
+types answer 400. A missing or JSON-null property is "not set". Values compare as text; booleans as `true`/`false`.
 
 | Operator | Matches |
 |---|---|
@@ -75,7 +80,8 @@ Other operators answer 400. `filterTestAccounts` is accepted and filters nothing
 ## 5. Breakdowns
 
 - `breakdownFilter.breakdowns: [{property, type}]` (up to 3; what the MCP server sends; `breakdown_value` is an array)
-  or `breakdown` + `breakdown_type` (`breakdown_value` is a string). `type` is `event` or `person`.
+  or `breakdown` + `breakdown_type` (`breakdown_value` is a string). `type` is `event`, `person` or `group`, with the
+  item's `group_type_index` or `breakdown_group_type_index` naming the group type.
 - A value is the property as text, cut to 400 characters; missing or empty is `$$_posthog_breakdown_null_$$`.
 - A value gets a row only if it had events. Rows run by total, highest first, then by value; any null value after them.
   The first `breakdown_limit` (default 25) keep their own row; the rest add up (min, max or average for those maths)
@@ -128,8 +134,9 @@ Other operators answer 400. `filterTestAccounts` is accepted and filters nothing
 Taken from PostHog's funnel runner (`…/hogql_queries/funnels/`) and its matching code (`funnel-udf/`, Rust, MIT).
 
 - `series`: 2 to 32 steps, `EventsNode` only (`event` null matches any event; `custom_name` and `properties` per
-  step). `dateRange`, `interval` (only rounds `date_to`) and `properties` as for trends. Groups
-  (`aggregation_group_type_index`) answer 400.
+  step). `dateRange`, `interval` (only rounds `date_to`) and `properties` as for trends.
+  `aggregation_group_type_index` makes the actor the event's group of that type, leaving out events without one;
+  it takes precedence over `funnelAggregateByHogQL`.
 - `funnelsFilter`: `funnelOrderType` `ordered` (default), `strict` or `unordered`; `funnelWindowInterval` (default 14;
   0 means 14) of `funnelWindowIntervalUnit` (`second` to `month`, a month being 31 days; default `day`);
   `exclusions` `[{event, properties, funnelFromStep, funnelToStep}]` (0-based, `from < to`, the whole funnel when
@@ -143,8 +150,8 @@ Taken from PostHog's funnel runner (`…/hogql_queries/funnels/`) and its matchi
   isn't the next step breaks the attempt. Unordered: the most distinct steps seen within one window, any order;
   step `k` is "completed k+1 steps". An exclusion event between an attempt's `from` and `to` steps, within its
   window, spoils that attempt; an actor whose furthest attempt is spoiled leaves the funnel.
-- Breakdowns: the single form only (`breakdown`, a property name or a list of them, and `breakdown_type` `event` or
-  `person`); `breakdowns` is ignored, as PostHog does. A value is a list of texts, `""` when missing, attributed
+- Breakdowns: the single form only (`breakdown`, a property name or a list of them, and `breakdown_type` `event`,
+  `person`, or `group` with `breakdown_group_type_index`); `breakdowns` is ignored, as PostHog does. A value is a list of texts, `""` when missing, attributed
   from the actor's first (or last) event carrying one. Groups rank by the last step's count, then the one before,
   and so on; past `breakdown_limit` (25) they add up into `["Other"]`, ranked with the rest.
 - `results`, steps: `[{"name", "custom_name", "order", "people": [], "count", "average_conversion_time",
@@ -167,6 +174,8 @@ Taken from PostHog's retention runner (`…/hogql_queries/retention/`).
   `retention_first_time` or `retention_first_ever_occurrence`, `period` `Hour`, `Day` (default), `Week` or `Month`,
   `totalIntervals` (default 8, at most 100), `cumulative`. Aggregations, minimum occurrences, 24-hour windows and
   custom brackets answer 400.
+- `aggregation_group_type_index` makes the actor the event's group of that type; events without one count on
+  neither side.
 - Cohorts: from the start of the period holding `date_from` (absent: `totalIntervals` periods before the end) to
   the end of the period holding `date_to` (exclusive), one per period. Events count in that span.
 - Recurring: an actor is in every cohort whose period has one of its start events. First time: only in the
@@ -174,7 +183,7 @@ Taken from PostHog's retention runner (`…/hogql_queries/retention/`).
   event ignoring its filters, kept only if it matches them. Each actor counts at offset 0, and at offset `k` when it
   has a return event `k` periods later (never in the cohort's own period); cumulative also counts every offset
   before its last return.
-- Breakdowns: the first one, event or person; a missing value is `""`; values rank by their cohorts' sizes, past
+- Breakdowns: the first one, event, person or group; a missing value is `""`; values rank by their cohorts' sizes, past
   `breakdown_limit` adding up into `$$_posthog_breakdown_other_$$`, last.
 - `results`: one row per cohort, empty ones included: `{"breakdown_value": null, "date": "2026-11-28T00:00:00Z",
   "label": "Day 0", "values": [{"aggregation_value": null, "count": 2.0, "label": "Day 0"}, …]}`, `totalIntervals`
@@ -201,7 +210,8 @@ Taken from PostHog's web analytics runners (`products/web_analytics/backend/hogq
   `isIncreaseBad` (true for bounce rate only). Bounce rate is ×100.
 - `WebStatsTableQuery`: `breakdownBy` `Page` (`$pathname`, else the path of `$current_url`), `InitialPage`,
   `ExitPage`, `ScreenName`, `InitialReferringDomain`, `InitialUTMSource|Medium|Campaign|Term|Content`, `Browser`,
-  `OS`, `DeviceType`, `Country` (`$geoip_country_code`) or `Language` (before the `-`); others answer 400. Page-like
+  `OS`, `DeviceType`, `Country` (`$geoip_country_code`, which events have only with `OXTRAIL_GEOIP_DB`, intake.md §9) or
+  `Language` (before the `-`); others, `Region` and `City` among them, answer 400. Page-like
   and screen rows without a value are dropped, the rest kept as `null`. `columns` are
   `context.columns.breakdown_value`, `visitors`, (`sessions` with `includeTrafficMetrics`), `views`, (`bounce_rate`
   with `includeBounceRate`, a fraction), `ui_fill_fraction` (the sort column's share), `cross_sell` (always `""`).
@@ -211,3 +221,24 @@ Taken from PostHog's web analytics runners (`products/web_analytics/backend/hogq
   default), then visitors, views and value; `limit` (100, at most 50,000) and `offset` page them, with `hasMore`,
   `limit`, `offset` and `types` in the answer.
 - Envelope: also `dateFrom`, `dateTo` (`2026-12-01 00:00:00`), `samplingRate` null, `preComputeStrategy` `live`.
+
+## 10. Web vitals: `WebVitalsQuery` and `WebVitalsPathBreakdownQuery`
+
+Taken from PostHog's web vitals runners (`products/web_analytics/backend/hogql_queries/web_vitals_*.py`), its query
+schema and the web analytics scene (`frontend/src/scenes/web-analytics/webAnalyticsLogic.tsx`).
+
+- posthog-js sends them as `$web_vitals` events once a project turns them on (Settings, or `PATCH`
+  `autocapture_web_vitals_opt_in` and `autocapture_web_vitals_allowed_metrics`, see [intake.md](intake.md) §4):
+  `$web_vitals_<M>_value` per metric `LCP`, `CLS`, `FCP`, `INP` (milliseconds, CLS unitless), stored as any event.
+- `WebVitalsQuery` runs its `source`, a `TrendsQuery` (the tab sends one `$web_vitals` series per metric with
+  `math` `p75`, `p90` or `p99` of `$web_vitals_<M>_value`), and answers exactly that query's response, as PostHog
+  does without its precomputed tables. Any other `source` answers 400.
+- `WebVitalsPathBreakdownQuery` (`percentile`, `metric`, `thresholds: [good, poor]`, `minSamples`, `dateRange`,
+  `compareFilter`, `properties`): per `$pathname` (empty or missing paths are left out), the percentile of the metric
+  over the period, and the previous one too when comparing, with linear interpolation (§3). Only `event` and `person`
+  filters apply; other filter types are dropped as in PostHog, and `cohort` answers 400. A path needs `minSamples`
+  values (1 when unset) and a value of 0 or more. `results` is `[{"good", "needs_improvements", "poor"}]`, each a list
+  of `{path, value, count}` with `value <= good` good, `value <= poor` needing improvement, the rest poor, sorted worst
+  first then by path, at most 20 per band. `doPathCleaning` and `useWebAnalyticsPrecompute` are accepted and change
+  nothing (Oxtrail has no path cleaning rules). The envelope adds `preComputeStrategy: "live"` and
+  `preComputeIneligibleReason: null`, as §9.

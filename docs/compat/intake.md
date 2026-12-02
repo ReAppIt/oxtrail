@@ -259,6 +259,14 @@ posthog-js `packages/browser-common/src/feature-flags.ts`, `packages/node/src/cl
 ```
 Set `hasFeatureFlags: true` as soon as the project has an active flag.
 
+**`capturePerformance`** is PostHog's `{"network_timing", "web_vitals", "web_vitals_allowed_metrics"}` when either
+setting is on, else `false`. Oxtrail sends `{"network_timing": false, "web_vitals": true,
+"web_vitals_allowed_metrics": <the project's list, or null for all four>}` when the project's
+`autocapture_web_vitals_opt_in` is on, else `false`. PostHog's `capture_performance_opt_in` defaults to on, which
+asks posthog-js for network timings in recordings; Oxtrail's player shows no network requests yet, so it never asks.
+posthog-js then loads the web vitals script from `/static/<version>/web-vitals-with-attribution.js` (§6), or uses the
+copy a page bundles with `import "posthog-js/dist/web-vitals-with-attribution"`.
+
 **What each SDK does with it.**
 - Browser: `supportedCompression` picks gzip, else base64, else none; a missing field or failed request leaves events
   uncompressed `application/json` (CORS preflight). `analytics.endpoint` replaces `/e/` for later captures (the first
@@ -365,3 +373,41 @@ edits) wait their turn for the database instead of failing while it writes.
   `https://cdn.jsdelivr.net/npm/posthog-js@<version>/dist/<file>.js`, the same file from npm (its hashes match the
   SDK's `integrity.json`). Without a version (the snippet's `array.js`) the target is the posthog-js release the tests
   pin. Anything else under `/static/` gets 404. `toolbar.js` isn't on npm, so the toolbar can't load.
+
+## 9. GeoIP (`OXTRAIL_GEOIP_DB`)
+
+PostHog adds location with a Hog transformation, `template-geoip` (`nodejs/src/cdp/templates/_transformations/geoip/
+geoip.template.ts`), run in its analytics pipeline after `sanitizeEvent` and before person processing. Oxtrail does
+the same at intake, right before an event's person changes are read (`src/geoip.rs`), on `/e/`, `/batch/` and their
+aliases and on Capture V1; recordings (`/s/`) and logs get none, as in PostHog.
+
+- **The address**: the event's `$ip` property when it is a non-empty string, else the request's client address as
+  §7 finds it. A `$ip` that isn't an address, or one with no record, adds nothing.
+- **Skipped**: `$geoip_disable` truthy as Hog reads it (JavaScript truthiness: `true`, any non-zero number, any
+  non-empty string, even `"false"`); posthog-node sends `$geoip_disable: true` unless built with `disableGeoip:
+  false`. Also skipped: loopback, private (`10/8`, `172.16/12`, `192.168/16`), link-local, unique-local, shared
+  (`100.64/10`) and unspecified addresses, and `::ffff:`-mapped ones of those.
+- **What is added**, from a MaxMind `City` record (a `Country` database's records read the same way, without a
+  city): `city_name` ← `city.names.en`, `country_name` ← `country.names.en`, `country_code` ← `country.iso_code`,
+  `continent_name`, `continent_code`, `postal_code`, `latitude`, `longitude`, `accuracy_radius`, `time_zone`, and
+  `subdivision_<n>_code` / `_name` for every subdivision (`n` from 1).
+  1. The event gets `$geoip_<key>` for each key found.
+  2. `$set` gets `$geoip_<key>` and `$set_once` gets `$initial_geoip_<key>` for every key found **and** `null` for
+     each of PostHog's 15 keys not found (`city_name`, `city_confidence`, `subdivision_2_name`,
+     `subdivision_2_code`, `subdivision_1_name`, `subdivision_1_code`, `country_name`, `country_code`,
+     `continent_name`, `continent_code`, `postal_code`, `latitude`, `longitude`, `accuracy_radius`, `time_zone`). So
+     a record without a city clears the person's `$geoip_city_name`. `city_confidence` is never found, as in PostHog.
+     Keys the SDK put in `$set` stay; the location's overwrite the same names.
+- **The database**: Oxtrail reads the file with `maxminddb` 0.33 into memory at startup, checks its modification time
+  every hour and reads it again when it changed. A missing or unreadable file logs a warning and leaves lookups off
+  (or the loaded copy in use); the server still starts. `GET /api/geoip/` answers `{"database": {"database_type",
+  "build_epoch", "description"}}` (the English description), or `{"database": null}`.
+
+Where Oxtrail differs:
+- PostHog downloads MaxMind's GeoLite City from its own CDN; Oxtrail bundles and downloads none. Without
+  `OXTRAIL_GEOIP_DB`, nothing is looked up.
+- PostHog's template looks up `89.160.20.129` (a Swedish test address) for `127.0.0.1` and `192.168.*`; Oxtrail
+  looks nothing up for private and loopback addresses.
+- PostHog writes the client address into the event's `$ip` property (unless `anonymize_ips`); Oxtrail keeps it in
+  the event's `ip` column only, as before.
+- Events stored before the database was set, or while it was missing, keep no location.

@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use toasty::stmt::Type;
 
 use super::dates::{self, DateRangeInput, Interval, Range, bucket_sql};
-use super::filters::{ACTOR, NULL_VALUE, OTHER_VALUE, Sql};
+use super::filters::{ACTOR, NULL_VALUE, OTHER_VALUE, Sql, group_key};
 use super::{Answer, Failure, QueryError};
 use crate::api::rows::Row;
 
@@ -48,6 +48,8 @@ pub struct BreakdownFilter {
     pub breakdown_limit: Option<usize>,
     #[serde(default)]
     pub breakdown_hide_other_aggregation: Option<bool>,
+    #[serde(default)]
+    pub breakdown_group_type_index: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -55,6 +57,8 @@ pub struct BreakdownItem {
     pub property: Value,
     #[serde(rename = "type", default)]
     pub kind: Option<String>,
+    #[serde(default)]
+    pub group_type_index: Option<i64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -90,6 +94,8 @@ struct SeriesInput {
     #[serde(default)]
     math_property_type: Option<String>,
     #[serde(default)]
+    math_group_type_index: Option<i64>,
+    #[serde(default)]
     properties: Option<Value>,
 }
 
@@ -100,6 +106,7 @@ enum Math {
     WeeklyActive,
     MonthlyActive,
     UniqueSession,
+    UniqueGroup,
     Sum,
     Avg,
     Min,
@@ -115,6 +122,7 @@ impl Math {
             "weekly_active" => Self::WeeklyActive,
             "monthly_active" => Self::MonthlyActive,
             "unique_session" => Self::UniqueSession,
+            "unique_group" => Self::UniqueGroup,
             "sum" => Self::Sum,
             "avg" => Self::Avg,
             "min" => Self::Min,
@@ -160,12 +168,24 @@ struct Series {
     math: Math,
     /// `(kind, key)` of the math property.
     math_property: Option<(String, String)>,
+    /// `math_group_type_index`: unique groups and active groups count `$group_<index>`, not persons.
+    group: Option<i64>,
     properties: Option<Value>,
 }
 
+impl Series {
+    /// Who the math counts: the event's group at `group` for group maths, else its person.
+    fn actor(&self) -> String {
+        match self.group {
+            Some(index) => group_key("e", index),
+            None => ACTOR.to_owned(),
+        }
+    }
+}
+
 struct Breakdowns {
-    /// `(kind, key)` per breakdown.
-    items: Vec<(String, String)>,
+    /// `(kind, key, group type index)` per breakdown.
+    items: Vec<(String, String, Option<i64>)>,
     /// The `breakdowns` list form, whose values are arrays.
     multi: bool,
     limit: usize,
@@ -386,6 +406,24 @@ fn parse_series(value: &Value) -> Result<Series, QueryError> {
         }
         _ => None,
     };
+    let actors = matches!(
+        math,
+        Math::UniqueGroup | Math::Dau | Math::WeeklyActive | Math::MonthlyActive
+    );
+    let group = match input.math_group_type_index.filter(|_| actors) {
+        Some(index) if (0..crate::groups::MAX_GROUP_TYPES).contains(&index) => Some(index),
+        Some(index) => {
+            return Err(QueryError::new(format!(
+                "math_group_type_index {index} isn't one of 0 to 4."
+            )));
+        }
+        None if math == Math::UniqueGroup => {
+            return Err(QueryError::new(
+                "The unique_group math needs a math_group_type_index.",
+            ));
+        }
+        None => None,
+    };
     let label = input
         .event
         .clone()
@@ -402,6 +440,7 @@ fn parse_series(value: &Value) -> Result<Series, QueryError> {
         custom_name,
         math,
         math_property,
+        group,
         properties: input.properties,
     })
 }
@@ -438,19 +477,28 @@ fn parse_breakdowns(filter: Option<&BreakdownFilter>) -> Result<Breakdowns, Quer
             let kind = item.kind.clone().unwrap_or_else(|| "event".to_owned());
             breakdowns
                 .items
-                .push((kind, property_name(&item.property)?));
+                .push((kind, property_name(&item.property)?, item.group_type_index));
         }
     } else if let Some(breakdown) = filter.breakdown.as_ref().filter(|value| !value.is_null()) {
         let kind = filter
             .breakdown_type
             .clone()
             .unwrap_or_else(|| "event".to_owned());
-        breakdowns.items.push((kind, property_name(breakdown)?));
+        breakdowns.items.push((
+            kind,
+            property_name(breakdown)?,
+            filter.breakdown_group_type_index,
+        ));
     }
-    for (kind, _) in &breakdowns.items {
-        if kind != "event" && kind != "person" {
+    for (kind, _, index) in &breakdowns.items {
+        if kind == "group" && index.is_none() {
+            return Err(QueryError::new(
+                "A group breakdown needs a group type index.",
+            ));
+        }
+        if !["event", "person", "group"].contains(&kind.as_str()) {
             return Err(QueryError::new(format!(
-                "Breakdowns by {kind} aren't supported yet: use event or person properties."
+                "Breakdowns by {kind} aren't supported yet: use event, person or group properties."
             )));
         }
     }
@@ -473,6 +521,10 @@ fn source(
     if let Some(event) = &series.event {
         conditions.push(format!("e.event = {}", sql.binds.text(event)));
     }
+    // Group maths leave out events without a group of that type.
+    if series.group.is_some() {
+        conditions.push(format!("NULLIF({}, '') IS NOT NULL", series.actor()));
+    }
     for filters in [query.properties.as_ref(), series.properties.as_ref()]
         .into_iter()
         .flatten()
@@ -484,7 +536,13 @@ fn source(
     let columns = breakdowns
         .items
         .iter()
-        .map(|(kind, key)| sql.property(kind, key).map(|property| property.breakdown()))
+        .map(
+            |(kind, key, index)| match index.filter(|_| kind == "group") {
+                Some(index) => sql.group_property(index, key),
+                None => sql.property(kind, key),
+            },
+        )
+        .map(|property| property.map(|property| property.breakdown()))
         .collect::<Result<Vec<_>, _>>()?;
     let person_join = if sql.person {
         " LEFT JOIN people p ON p.id = d.person_id"
@@ -495,7 +553,8 @@ fn source(
         format!(
             "FROM events e \
              LEFT JOIN person_distinct_ids d ON d.project_id = e.project_id AND d.distinct_id = e.distinct_id\
-             {person_join} WHERE {}",
+             {person_join}{} WHERE {}",
+            sql.group_joins("e"),
             conditions.join(" AND ")
         ),
         columns,
@@ -515,7 +574,9 @@ fn aggregate_sql(sql: &mut Sql, series: &Series) -> Result<String, QueryError> {
     let value = value.unwrap_or_default();
     Ok(match series.math {
         Math::Total => "count(*)".to_owned(),
-        Math::Dau | Math::WeeklyActive | Math::MonthlyActive => format!("count(DISTINCT {ACTOR})"),
+        Math::Dau | Math::WeeklyActive | Math::MonthlyActive | Math::UniqueGroup => {
+            format!("count(DISTINCT {})", series.actor())
+        }
         Math::UniqueSession => {
             "count(DISTINCT json_extract(e.properties, '$.\"$session_id\"'))".to_owned()
         }
@@ -555,7 +616,7 @@ async fn series_values(
         };
         let (from, columns) = source(&mut sql, query, series, breakdowns, (lower - window, upper))?;
         let select = select_list(
-            &[format!("CAST({truncate} AS INTEGER)"), ACTOR.to_owned()],
+            &[format!("CAST({truncate} AS INTEGER)"), series.actor()],
             &columns,
         );
         let statement = format!("SELECT DISTINCT {select} {from}");
@@ -802,7 +863,7 @@ fn key_of(row: &Row, start: usize, count: usize) -> Vec<String> {
 }
 
 /// Linear interpolation between the closest ranks; 0 without samples.
-fn quantile(mut samples: Vec<f64>, q: f64) -> f64 {
+pub(super) fn quantile(mut samples: Vec<f64>, q: f64) -> f64 {
     if samples.is_empty() {
         return 0.0;
     }

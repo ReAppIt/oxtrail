@@ -170,11 +170,12 @@ async fn fetch(
     } else {
         ""
     };
+    let group_joins = sql.group_joins("e");
     let statement = format!(
         "SELECT {session}, CAST(e.timestamp_ms AS INTEGER), e.event, {ACTOR}, \
          CAST(CASE WHEN {} THEN 1 ELSE 0 END AS INTEGER), CAST({value} AS TEXT), CAST({url} AS TEXT) \
          FROM events e LEFT JOIN person_distinct_ids d ON d.project_id = e.project_id AND d.distinct_id = e.distinct_id\
-         {person_join} WHERE e.project_id = ?1 AND e.timestamp_ms >= {lower_bind} AND e.timestamp_ms <= {upper_bind} \
+         {person_join}{group_joins} WHERE e.project_id = ?1 AND e.timestamp_ms >= {lower_bind} AND e.timestamp_ms <= {upper_bind} \
          AND {session} IS NOT NULL AND {session} <> '' ORDER BY 1, 2",
         filters.as_deref().unwrap_or("1"),
     );
@@ -230,7 +231,10 @@ fn is_view(row: &Row) -> bool {
 }
 
 /// Ranges for the current period and, when comparing, the previous one, with `excludeIncompletePeriods` applied.
-fn periods(query: &WebQuery, now: &ZonedDateTime) -> Result<(Range, Option<Range>), QueryError> {
+pub(super) fn periods(
+    query: &WebQuery,
+    now: &ZonedDateTime,
+) -> Result<(Range, Option<Range>), QueryError> {
     let interval = Interval::parse(query.interval.as_deref())?;
     let input = query.date_range.clone().unwrap_or_default();
     let range = Range::new(&input, interval, now, None);
@@ -257,7 +261,7 @@ fn periods(query: &WebQuery, now: &ZonedDateTime) -> Result<(Range, Option<Range
     Ok((range, previous))
 }
 
-fn bounds(range: &Range) -> (i64, i64) {
+pub(super) fn bounds(range: &Range) -> (i64, i64) {
     let from = range.from.timestamp().as_microsecond();
     let to = range.to.timestamp().as_microsecond();
     (
@@ -266,7 +270,7 @@ fn bounds(range: &Range) -> (i64, i64) {
     )
 }
 
-fn web_answer(
+pub(super) fn web_answer(
     range: &Range,
     previous: Option<&Range>,
     results: Value,

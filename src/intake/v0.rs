@@ -156,6 +156,7 @@ async fn accept(
     };
     let writer = state.events.clone();
     let symbols = state.symbols.clone();
+    let geoip = state.geoip.current();
     cpu::run(move || {
         let mut batch = batch;
         let sent_at_ms = batch
@@ -171,7 +172,8 @@ async fn accept(
             if engage && batch.split.single && !raw.contains_key("event") {
                 raw.insert("event".into(), Value::String("$identify".into()));
             }
-            let event = parse_event(raw, Some((&symbols, project_id)))?;
+            let geoip = geoip.as_deref().map(|geoip| (geoip, ip.as_deref()));
+            let event = parse_event(raw, Some((&symbols, project_id)), geoip)?;
             batch
                 .held
                 .take(event.properties.len())
@@ -316,6 +318,7 @@ impl LegacyEvent {
 fn parse_event(
     mut raw: Map<String, Value>,
     symbols: Option<(&crate::errors::symbols::Symbols, uuid::Uuid)>,
+    geoip: Option<(&crate::geoip::Database, Option<&str>)>,
 ) -> Result<LegacyEvent, Rejection> {
     let name = match raw.get("event") {
         Some(Value::String(name)) if !name.is_empty() => name.clone(),
@@ -366,6 +369,9 @@ fn parse_event(
         }
     }
     let ignore_sent_at = properties.get("$ignore_sent_at") == Some(&Value::Bool(true));
+    if let Some((geoip, client)) = geoip {
+        geoip.enrich(&mut properties, client);
+    }
     let person = persons::prepare(&name, &mut properties);
     let exception = crate::errors::prepare_with(&name, &mut properties, symbols);
     let properties = Value::Object(properties).to_string();

@@ -13,7 +13,10 @@ test("errors: one failure reported by posthog-js and Sentry, grouped into one is
 }) => {
   await signIn(page);
   const token = await createProject(page, "Errors");
-  const dsn = (await page.locator("code").nth(1).textContent())?.trim() ?? "";
+  const dsn =
+    (
+      await page.getByRole("region", { name: "Sentry DSN" }).locator("code").textContent()
+    )?.trim() ?? "";
   expect(dsn).toMatch(/^http:\/\/phc_\w+@127\.0\.0\.1:\d+\/\d+$/);
 
   // examples/react reports the same failed checkout with posthog-js and with Sentry's React SDK.

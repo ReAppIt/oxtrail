@@ -8,6 +8,7 @@ import { TrendsResult } from "@/components/insight-result";
 import { SaveInsight } from "@/components/save-insight";
 import { MAX_LINES } from "@/components/trends-chart";
 import { ApiError, type TrendsResponse, api } from "@/lib/api";
+import { plural } from "@/lib/groups";
 import { type DateRange, RANGES, oneOf, rangeLabel } from "@/lib/insights";
 
 const MATHS = [
@@ -16,7 +17,9 @@ const MATHS = [
   ["weekly_active", "Weekly active users"],
   ["monthly_active", "Monthly active users"],
   ["unique_session", "Unique sessions"],
+  ["unique_group", "Unique groups"],
 ] as const;
+const GROUP_MATH = "unique_group:";
 
 const INTERVALS = [
   ["hour", "Hour"],
@@ -29,8 +32,8 @@ const MAX_SERIES = 5;
 
 type Math = (typeof MATHS)[number][0];
 type Interval = (typeof INTERVALS)[number][0];
-/** `event` "" means all events. */
-type Series = { event: string; math: Math };
+/** `event` "" means all events; `group` is the group type index `unique_group` counts. */
+type Series = { event: string; math: Math; group?: number };
 type TrendsSearch = {
   series: Series[];
   range: DateRange;
@@ -42,10 +45,14 @@ function parseSeries(value: unknown): Series[] {
   const items = Array.isArray(value) ? value.slice(0, MAX_SERIES) : [];
   const series = items
     .filter((item): item is Record<string, unknown> => typeof item === "object" && item !== null)
-    .map((item) => ({
-      event: typeof item.event === "string" ? item.event : "",
-      math: oneOf(MATHS, item.math, "total"),
-    }));
+    .map((item): Series => {
+      const event = typeof item.event === "string" ? item.event : "";
+      const math = oneOf(MATHS, item.math, "total");
+      if (math !== "unique_group") return { event, math };
+      return typeof item.group === "number" && Number.isInteger(item.group)
+        ? { event, math, group: item.group }
+        : { event, math: "total" };
+    });
   return series.length > 0 ? series : [{ event: "$pageview", math: "total" }];
 }
 
@@ -60,10 +67,11 @@ export const Route = createFileRoute("/_app/project/$projectId/insights/trends")
   }),
   loaderDeps: ({ search }) => search,
   loader: async ({ params, deps }) => {
-    const [events, properties, dashboards] = await Promise.all([
+    const [events, properties, dashboards, groupTypes] = await Promise.all([
       api.eventDefinitions(params.projectId),
       api.propertyDefinitions(params.projectId, "event"),
       api.dashboards(params.projectId),
+      api.groupTypes(params.projectId),
     ]);
     let result: TrendsResponse | null = null;
     let error: string | null = null;
@@ -77,6 +85,7 @@ export const Route = createFileRoute("/_app/project/$projectId/insights/trends")
       events: events.results.map((item) => item.name),
       properties: properties.results.map((item) => item.name),
       dashboards: dashboards.results,
+      groupTypes,
       result,
       error,
     };
@@ -91,6 +100,7 @@ function trendsQuery(search: TrendsSearch) {
       kind: "EventsNode",
       event: series.event || null,
       math: series.math,
+      ...(series.math === "unique_group" ? { math_group_type_index: series.group } : {}),
     })),
     dateRange: { date_from: search.range },
     interval: search.interval,
@@ -106,7 +116,7 @@ function trendsQuery(search: TrendsSearch) {
 }
 
 function Trends() {
-  const { events, properties, dashboards, result, error } = Route.useLoaderData();
+  const { events, properties, dashboards, groupTypes, result, error } = Route.useLoaderData();
   const search = Route.useSearch();
   const { projectId } = Route.useParams();
   const navigate = useNavigate({ from: Route.fullPath });
@@ -186,17 +196,39 @@ function Trends() {
               <Label htmlFor={`math-${index}`}>Measure {index + 1}</Label>
               <NativeSelect
                 id={`math-${index}`}
-                value={series.math}
-                onChange={(change) =>
-                  updateSeries(index, { math: oneOf(MATHS, change.target.value, "total") })
+                value={
+                  series.math === "unique_group" ? `${GROUP_MATH}${series.group}` : series.math
                 }
+                onChange={(change) => {
+                  const value = change.target.value;
+                  updateSeries(
+                    index,
+                    value.startsWith(GROUP_MATH)
+                      ? { math: "unique_group", group: Number(value.slice(GROUP_MATH.length)) }
+                      : { math: oneOf(MATHS, value, "total"), group: undefined },
+                  );
+                }}
                 className="w-48"
               >
-                {MATHS.map(([value, label]) => (
+                {MATHS.filter(([value]) => value !== "unique_group").map(([value, label]) => (
                   <NativeSelectOption key={value} value={value}>
                     {label}
                   </NativeSelectOption>
                 ))}
+                {groupTypes.map((type) => (
+                  <NativeSelectOption
+                    key={type.group_type_index}
+                    value={`${GROUP_MATH}${type.group_type_index}`}
+                  >
+                    Unique {plural(type)}
+                  </NativeSelectOption>
+                ))}
+                {series.math === "unique_group" &&
+                !groupTypes.some((type) => type.group_type_index === series.group) ? (
+                  <NativeSelectOption value={`${GROUP_MATH}${series.group}`}>
+                    Unique groups
+                  </NativeSelectOption>
+                ) : null}
               </NativeSelect>
             </div>
             {search.series.length > 1 ? (

@@ -8,7 +8,7 @@ Point `posthog-js`, `posthog-flutter`, `posthog-ios`, `posthog-android`,
 PostHog's MCP server or Convex's PostHog log streams at Oxtrail's address,
 and they work unchanged.
 
-> **Status:** early development. Events, persons, trends, funnels, retention,
+> **Status:** early development. Events, persons, groups, trends, funnels, retention,
 > dashboards, web analytics, error issues (with source maps uploaded by PostHog's
 > CLI), logs and web session replay work, in the dashboard and through PostHog's API. Feature flags and surveys are not yet
 > there. Mobile replays are checked on devices in CI: Android, Flutter and React
@@ -103,6 +103,20 @@ docker compose start oxtrail
   their types as it stores the event, and writes only what it hasn't written lately. A database
   from before Oxtrail kept them gets them from its stored events once, a few thousand events at a
   time between new ones, carrying on after a restart where it stopped.
+- **Geolocation.** With `OXTRAIL_GEOIP_DB` set to a MaxMind-format `.mmdb` file, events get
+  PostHog's `$geoip_*` properties (country, region, city, time zone, coordinates) and persons
+  their `$geoip_*` and `$initial_geoip_*` ones, looked up from the event's `$ip` or else the
+  address the request came from (behind `OXTRAIL_TRUSTED_PROXIES`); events with
+  `$geoip_disable` and private or loopback addresses are left alone. Oxtrail bundles and
+  downloads no database: it reads MaxMind GeoLite City or Country (a free MaxMind account and
+  licence key, `geoipupdate`; attribution: "This product includes GeoLite Data created by
+  MaxMind"), MaxMind's paid GeoIP City or Country, or DB-IP's IP to City Lite or Country Lite
+  (CC BY 4.0, a monthly download, no account; attribution: "IP Geolocation by DB-IP", linked to
+  db-ip.com). The dashboard shows GeoLite's and DB-IP's attribution under the countries and on
+  located persons, as their licences ask; the terms are the operator's to accept. Oxtrail reads
+  the file again within an hour of it changing; a missing or unreadable file turns lookups off
+  with a warning in the log. With Docker, put the file in the data volume or mount it, and set
+  `OXTRAIL_GEOIP_DB` to its path in the container. Events stored before keep no location.
 
 ## Run from source
 
@@ -137,6 +151,7 @@ at a time.
 | `OXTRAIL_HTTPS` | `auto` | `auto`: browsers use HTTPS unless they reach Oxtrail at `localhost`, `127.0.0.1` or `[::1]`; `true` or `false` to say so |
 | `OXTRAIL_TRUSTED_PROXIES` | `auto` | How many proxies append to `X-Forwarded-For`; `auto`: one when the peer is on this machine or a private network, none otherwise |
 | `OXTRAIL_SYMBOL_SETS_MAX_GB` | `10` | GiB that uploaded source maps may take on disk, all projects together |
+| `OXTRAIL_GEOIP_DB` | unset | A MaxMind-format `.mmdb` file (GeoLite, GeoIP or DB-IP Lite, City or Country) events get their location from; none when unset |
 | `RUST_LOG` | `info` | Log filter |
 
 Set the SDK's host to Oxtrail's address and its API key to the project token.
@@ -187,7 +202,7 @@ old token stops working at once, in the SDKs and the Sentry DSN alike.
 | `/i/v1/logs`, `/v1/logs` | Logs over OTLP (protobuf or JSON): posthog-js and the native SDKs' `captureLog`, Convex's log stream, OpenTelemetry exporters |
 | `/s/` | Session recordings from posthog-js and the mobile SDKs |
 | `/flags/`, `/decide/` | Feature flags: always none for now |
-| `/array/<token>/config`, `/config.js` | Remote config: session recording as the project sets it; no flags or surveys |
+| `/array/<token>/config`, `/config.js` | Remote config: session recording and web vitals as the project sets them; no flags or surveys |
 | `/static/…` | posthog-js's lazy-loaded scripts: redirected to the same files on npm (jsDelivr), not hosted |
 | `/_health` | `ok` while the database is reachable |
 | Any other `GET` page | The UI |
@@ -195,7 +210,8 @@ old token stops working at once, in the SDKs and the Sentry DSN alike.
 [`docs/compat/intake.md`](docs/compat/intake.md) is the exact contract, taken
 from PostHog's own capture and flags services. Persons (`$identify`, aliases,
 `$set`, merges) follow PostHog's ingestion rules, written down in
-[`docs/compat/persons.md`](docs/compat/persons.md). `$exception` events and
+[`docs/compat/persons.md`](docs/compat/persons.md), and so do groups (`$groups`,
+`$groupidentify`; [`docs/compat/groups.md`](docs/compat/groups.md)). `$exception` events and
 Sentry errors are grouped into issues as PostHog groups them
 ([`docs/compat/errors.md`](docs/compat/errors.md)), and logs are kept as PostHog's
 logs intake keeps them ([`docs/compat/logs.md`](docs/compat/logs.md)).
@@ -218,19 +234,22 @@ need a session.
 | `GET`, `POST /api/invites/`, `DELETE /api/invites/:id/` | Invitations (admins) |
 | `GET`, `POST /api/personal_api_keys/`, `DELETE .../:id/`, `GET .../@current` | Your personal API keys; the one signing this request |
 | `GET /api/organizations/`, `.../:id/`, `.../:id/projects/`, `GET`, `PATCH .../:id/projects/:id/` | The instance's one organization and its projects |
-| `GET`, `POST /api/projects/`, `GET`, `PATCH .../:id/` | List, create and change projects (name, session replay, retention) |
+| `GET`, `POST /api/projects/`, `GET`, `PATCH .../:id/` | List, create and change projects (name, session replay, retention, web vitals) |
 | `PATCH /api/projects/:id/reset_token/` | A new project token; the old one stops at once (admins) |
-| `GET /api/projects/:id/events/` | Events, newest first; `event`, `distinct_id`, `person_id`, `after` and `before` filters |
+| `GET /api/geoip/` | The `OXTRAIL_GEOIP_DB` database in use: its type, build time and description, or `null` |
+| `GET /api/projects/:id/events/` | Events, newest first; `event`, `distinct_id`, `person_id`, `after`, `before` and `properties` filters |
 | `GET /api/projects/:id/persons/`, `.../persons/:id/` | Persons, newest first, with `search` |
+| `GET .../groups_types/`, `PATCH .../groups_types/update_metadata/`, `DELETE .../groups_types/:index/` | Group types and their names ([docs/compat/groups.md](docs/compat/groups.md)) |
+| `GET`, `POST .../groups/`, `GET .../groups/find/`, `POST .../update_property/`, `.../delete_property/`, `GET .../property_values/` | Groups and their properties, likewise |
 | `GET`, `POST .../event_definitions/`, `GET .../by_name/?name=`, `GET`, `PATCH .../event_definitions/:id/` | Event names seen or defined ahead, with descriptions, tags, verified and hidden ([docs/compat/definitions.md](docs/compat/definitions.md)) |
-| `GET .../property_definitions/`, `GET`, `PATCH .../property_definitions/:id/` | Event and person properties and their types, likewise |
+| `GET .../property_definitions/`, `GET`, `PATCH .../property_definitions/:id/` | Event, person and group properties and their types, likewise |
 | `POST .../mcp_tools/read_taxonomy/` | What PostHog's MCP tool `read-data-schema` reads: events, properties and their values |
 | `.../insights/`, `.../dashboards/` and their items | Saved insights and dashboards ([docs/compat/insights.md](docs/compat/insights.md)) |
 | `.../error_tracking/query/issues/`, `.../issue/`, `.../issue_events/`, `.../error_tracking/issues/:id/` | Error issues ([docs/compat/errors.md](docs/compat/errors.md)) |
 | `.../error_tracking/releases/`, `.../symbol_sets/` and their uploads, `.../stack_frames/batch_get/` | Releases and source maps as PostHog's CLI uploads them, and resolved frames' source ([docs/compat/errors.md](docs/compat/errors.md#5-releases-and-symbol-sets-apiprojectsiderror_tracking)) |
 | `.../logs/query/`, `count/`, `count-ranges/`, `sparkline/`, `attributes/`, `values/`, `has_logs/` | Logs ([docs/compat/logs.md](docs/compat/logs.md)) |
-| `.../session_recordings/`, `.../:id/`, `snapshots/`, `console_logs/`, `bulk_delete/` | Session recordings ([docs/compat/replay.md](docs/compat/replay.md)) |
-| `POST /api/projects/:id/query/` | PostHog's typed queries: trends, funnels, retention, web analytics and recordings ([docs/compat/query.md](docs/compat/query.md)) |
+| `.../session_recordings/`, `.../:id/`, `snapshots/`, `console_logs/`, `bulk_delete/` | Session recordings, filtered by their session's events, persons and console logs ([docs/compat/replay.md](docs/compat/replay.md)) |
+| `POST /api/projects/:id/query/` | PostHog's typed queries: trends, funnels, retention, web analytics and web vitals, and recordings ([docs/compat/query.md](docs/compat/query.md)) |
 
 A project's `id` is its number (1, 2, …), as PostHog's are, and the one in its Sentry DSN; its
 `uuid` stays too. Every `/api/projects/:id/` path takes either, or `@current` for the first
@@ -240,10 +259,11 @@ answers 404 with a `detail` saying what it doesn't serve yet, such as feature fl
 
 PostHog's MCP server, built from its source (`services/mcp`) with
 `POSTHOG_API_BASE_URL` set to Oxtrail's address and a personal API key, answers
-its organization, project (switching projects too), persons, event and property
+its organization, project (switching projects too), persons, groups, event and property
 definitions, `read-data-schema`, insights, dashboards, trends, funnels,
 retention, web analytics, error tracking, logs and session recordings tools;
-`tests/mcp` checks each against PostHog's own server. Its tools for what Oxtrail
+`tests/mcp` checks each against PostHog's own server (its group tools need a build
+from 2026-12-01 or later; an older one skips those checks). Its tools for what Oxtrail
 doesn't have yet, such as feature flags, tell the agent so.
 
 ## Examples
@@ -293,6 +313,14 @@ example needs JDK 21 and the Android SDK (`ANDROID_HOME`, or `sdk.dir` in
 `examples/android/local.properties`); on an emulator it reaches Oxtrail at
 `http://10.0.2.2:8000`, or wherever `-PoxtrailHost=` says.
 
+Each mobile example also reports a failed checkout twice: with PostHog's SDK and with its
+platform's Sentry SDK (sentry-cocoa, sentry-android, sentry_flutter, `@sentry/react-native`),
+which takes the DSN from the project's Settings (`SENTRY_DSN` for the runners, `-PsentryDsn=`,
+`--dart-define=SENTRY_DSN=`, `EXPO_PUBLIC_SENTRY_DSN`, `-sentryDsn`); without a DSN Sentry stays
+off. On the Android emulator the DSN's host is `10.0.2.2:<port>`. The React Native example
+leaves out Sentry's Expo config plugin, and the workspace drops `@sentry/cli` (FSL-1.1-MIT) with
+a pnpm override, so no build tries to upload source maps.
+
 The portal checks run each example and then find what it sent in the
 dashboard.
 
@@ -341,7 +369,13 @@ Maestro taps through each (`maestro/shop.yaml` in each example), and the portal
 finds its events and its log and plays its recording back. Elsewhere they are
 skipped.
 
-`tests/mcp` runs PostHog's MCP server, unchanged, against Oxtrail. Build it
+The GeoIP check (`27-geoip.spec.ts`) needs Oxtrail started with `OXTRAIL_GEOIP_DB` at
+`tests/fixtures/geoip.mmdb`, a database of made-up records on documentation addresses that
+`tests/geoip.rs` writes itself (`OXTRAIL_WRITE_FIXTURES=1 cargo test --test geoip` rewrites it):
+`OXTRAIL_GEOIP_DB=$PWD/tests/fixtures/geoip.mmdb vp -C tests/e2e exec playwright test`.
+Without it, it is skipped.
+
+`tests/mcp` runs PostHog's MCP server), unchanged, against Oxtrail. Build it
 from a sparse checkout of `PostHog/posthog` as `.github/workflows/ci.yml`
 does, start Redis, then:
 

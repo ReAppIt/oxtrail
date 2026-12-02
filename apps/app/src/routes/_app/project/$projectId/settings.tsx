@@ -5,8 +5,10 @@ import { NativeSelect, NativeSelectOption } from "@oxtrail/ui/components/native-
 import { createFileRoute, getRouteApi, useRouter } from "@tanstack/react-router";
 import { useState } from "react";
 
+import { GeoipAttribution } from "@/components/geoip";
 import {
   type CountedPage,
+  type GeoipDatabase,
   type Project,
   type RecordingRetention,
   type Release,
@@ -20,11 +22,12 @@ const project = getRouteApi("/_app/project/$projectId");
 export const Route = createFileRoute("/_app/project/$projectId/settings")({
   head: () => ({ meta: [{ title: "Settings · Oxtrail" }] }),
   loader: async ({ params }) => {
-    const [symbolSets, releases] = await Promise.all([
+    const [symbolSets, releases, geoip] = await Promise.all([
       api.symbolSets(params.projectId),
       api.releases(params.projectId),
+      api.geoip(),
     ]);
-    return { symbolSets, releases };
+    return { symbolSets, releases, geoip: geoip.database };
   },
   component: Settings,
 });
@@ -65,6 +68,7 @@ function Settings() {
         </pre>
       </section>
       <Switches project={current} />
+      <Geolocation />
       <section aria-labelledby="sentry">
         <h2 id="sentry" className="text-lg font-semibold">
           Sentry DSN
@@ -78,6 +82,41 @@ function Settings() {
         </code>
       </section>
       <SourceMaps project={current} host={host} />
+    </div>
+  );
+}
+
+/** The `OXTRAIL_GEOIP_DB` database events get their country and city from, if any. */
+function Geolocation() {
+  const { geoip } = Route.useLoaderData();
+  return (
+    <section aria-labelledby="geolocation">
+      <h2 id="geolocation" className="text-lg font-semibold">
+        Geolocation
+      </h2>
+      {geoip ? (
+        <GeoipInUse database={geoip} />
+      ) : (
+        <p className="mt-1 text-sm text-muted-foreground">
+          Off. Set <code>OXTRAIL_GEOIP_DB</code> to a MaxMind-format <code>.mmdb</code> file, such
+          as MaxMind GeoLite City or DB-IP Lite, and restart Oxtrail: events then get a country and
+          city from the address they come from.
+        </p>
+      )}
+    </section>
+  );
+}
+
+function GeoipInUse({ database }: { database: GeoipDatabase }) {
+  const built = new Date(database.build_epoch * 1000).toISOString();
+  return (
+    <div className="mt-1 grid gap-2">
+      <p className="text-sm text-muted-foreground">
+        Events get a country and city from <code>{database.database_type}</code>
+        {database.description ? ` (${database.description})` : ""}, built {formatTime(built)}.
+        Oxtrail reads the file again within an hour of it changing.
+      </p>
+      <GeoipAttribution database={database} />
     </div>
   );
 }
@@ -382,6 +421,23 @@ function Switches({ project: current }: { project: Project }) {
           A recording keeps the period it started with, counted from the start of its day (UTC).
           Oxtrail deletes it, with its views, within an hour of that.
         </p>
+      </section>
+      <section aria-labelledby="web-vitals">
+        <h2 id="web-vitals" className="text-lg font-semibold">
+          Web vitals
+        </h2>
+        <p className="mt-1 text-sm text-muted-foreground">
+          posthog-js measures LCP, CLS, FCP and INP on web pages and sends them as{" "}
+          <code>$web_vitals</code> events when this is on. Web analytics shows them.
+        </p>
+        <div className="mt-3 flex items-center gap-2">
+          <Checkbox
+            id="web-vitals-on"
+            checked={current.autocapture_web_vitals_opt_in}
+            onCheckedChange={(checked) => void change({ autocapture_web_vitals_opt_in: checked })}
+          />
+          <Label htmlFor="web-vitals-on">Capture web vitals</Label>
+        </div>
       </section>
       <section aria-labelledby="logs">
         <h2 id="logs" className="text-lg font-semibold">

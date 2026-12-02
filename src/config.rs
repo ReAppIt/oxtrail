@@ -20,6 +20,8 @@ pub struct Config {
     pub proxies: Proxies,
     /// `OXTRAIL_SYMBOL_SETS_MAX_GB`, default 10: the bytes uploaded symbol sets may take on disk.
     pub symbol_sets_max_bytes: u64,
+    /// `OXTRAIL_GEOIP_DB`: a MaxMind-format `.mmdb` file events get `$geoip_*` properties from.
+    pub geoip_db: Option<PathBuf>,
 }
 
 impl Config {
@@ -51,6 +53,9 @@ impl Config {
                 })?,
             _ => crate::errors::symbols::DEFAULT_MAX_TOTAL_BYTES,
         };
+        let geoip_db = std::env::var_os("OXTRAIL_GEOIP_DB")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from);
         Ok(Self {
             listen,
             data_dir,
@@ -58,6 +63,7 @@ impl Config {
             https,
             proxies,
             symbol_sets_max_bytes,
+            geoip_db,
         })
     }
 

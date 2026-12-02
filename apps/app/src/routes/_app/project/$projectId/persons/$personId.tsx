@@ -1,6 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 
 import { EventsTable } from "@/components/events-table";
+import { GeoipAttribution } from "@/components/geoip";
 import { Properties } from "@/components/properties";
 import { api } from "@/lib/api";
 import { formatTime } from "@/lib/format";
@@ -8,17 +9,19 @@ import { formatTime } from "@/lib/format";
 export const Route = createFileRoute("/_app/project/$projectId/persons/$personId")({
   head: () => ({ meta: [{ title: "Person · Oxtrail" }] }),
   loader: async ({ params }) => {
-    const [person, events] = await Promise.all([
+    const [person, events, geoip] = await Promise.all([
       api.person(params.projectId, params.personId),
       api.events(params.projectId, { person_id: params.personId }),
+      api.geoip(),
     ]);
-    return { person, events };
+    return { person, events, geoip: geoip.database };
   },
   component: PersonPage,
 });
 
 function PersonPage() {
-  const { person, events } = Route.useLoaderData();
+  const { person, events, geoip } = Route.useLoaderData();
+  const located = Object.keys(person.properties).some((key) => key.includes("geoip_"));
   const { projectId } = Route.useParams();
   return (
     <div className="grid gap-8">
@@ -40,6 +43,11 @@ function PersonPage() {
         <div className="mt-2">
           <Properties properties={person.properties} />
         </div>
+        {located ? (
+          <div className="mt-2">
+            <GeoipAttribution database={geoip} />
+          </div>
+        ) : null}
       </section>
       <section aria-labelledby="person-events">
         <h2 id="person-events" className="text-lg font-semibold">

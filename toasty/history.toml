@@ -59,3 +59,18 @@ snapshot_name = "0010_snapshot.toml"
 id = 1431470546458733888
 name = "0011_symbol_sets.sql"
 snapshot_name = "0011_snapshot.toml"
+
+[[migrations]]
+id = 2195056491343152611
+name = "0012_web_vitals.sql"
+snapshot_name = "0012_snapshot.toml"
+
+[[migrations]]
+id = 6670532923346587919
+name = "0013_recording_console_logs.sql"
+snapshot_name = "0013_snapshot.toml"
+
+[[migrations]]
+id = 1589435490016528313
+name = "0014_groups.sql"
+snapshot_name = "0014_snapshot.toml"

@@ -519,7 +519,9 @@ async fn write_with_retries(db: &mut toasty::Db, batch: &[Queued], known: &mut K
 async fn write(db: &mut toasty::Db, batch: &[Queued], known: &mut Known) -> toasty::Result<()> {
     let mut tx = db.transaction().await?;
     let mut sightings = Sightings::default();
+    let mut types = crate::groups::Types::default();
     for Queued { event, .. } in batch {
+        let mut properties = std::borrow::Cow::Borrowed(event.properties.as_str());
         match &event.person {
             PersonStep::Drop => continue,
             PersonStep::Personless => {}
@@ -539,9 +541,14 @@ async fn write(db: &mut toasty::Db, batch: &[Queued], known: &mut Known) -> toas
                         savepoint.rollback().await?;
                     }
                 }
+                if crate::groups::touches(&event.event, &event.properties)
+                    && let Some(changed) =
+                        group_step(&mut tx, &mut types, &mut sightings, event).await?
+                {
+                    properties = std::borrow::Cow::Owned(changed);
+                }
             }
         }
-        let mut properties = std::borrow::Cow::Borrowed(event.properties.as_str());
         if let Some(step) = event
             .exception
             .as_ref()
@@ -578,7 +585,7 @@ async fn write(db: &mut toasty::Db, batch: &[Queued], known: &mut Known) -> toas
                 }
                 Ok(Linked::Issue(issue)) => {
                     savepoint.commit().await?;
-                    properties = std::borrow::Cow::Owned(with_issue(&event.properties, issue));
+                    properties = std::borrow::Cow::Owned(with_issue(&properties, issue));
                 }
                 Err(error) => {
                     tracing::error!(%error, uuid = %event.uuid, "linking an exception to its issue failed");
@@ -625,6 +632,35 @@ async fn write(db: &mut toasty::Db, batch: &[Queued], known: &mut Known) -> toas
         known.remember(&unknown);
     }
     Ok(())
+}
+
+/// The group step in a savepoint, so a failed group update loses only itself, never the event.
+async fn group_step(
+    tx: &mut toasty::Transaction<'_>,
+    types: &mut crate::groups::Types,
+    sightings: &mut Sightings,
+    event: &NewEvent,
+) -> toasty::Result<Option<String>> {
+    let mut savepoint = tx.transaction().await?;
+    let stored = crate::groups::Stored {
+        project_id: event.project_id,
+        event: &event.event,
+        properties: &event.properties,
+        timestamp_ms: event.timestamp_ms,
+    };
+    let now = crate::clock::now_ms();
+    match crate::groups::apply(&mut savepoint, types, sightings, &stored, now).await {
+        Ok(changed) => {
+            savepoint.commit().await?;
+            Ok(changed)
+        }
+        Err(error) => {
+            tracing::error!(%error, uuid = %event.uuid, "group update failed");
+            savepoint.rollback().await?;
+            types.forget(event.project_id);
+            Ok(None)
+        }
+    }
 }
 
 /// The event's properties with `$exception_issue_id` set, as cymbal writes it back.

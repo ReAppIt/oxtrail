@@ -37,7 +37,8 @@ enum Shape {
     DecideEnabled,
 }
 
-/// The remote config of a project with no flags or surveys; session recording as `project` sets it.
+/// The remote config of a project with no flags or surveys; session recording and web vitals as
+/// `project` sets them.
 pub fn remote_config(project: Option<&Project>) -> Value {
     let recording = project
         .filter(|project| project.session_recording_opt_in == Some(true))
@@ -63,6 +64,15 @@ pub fn remote_config(project: Option<&Project>) -> Value {
                 "canvasQuality": null,
             })
         });
+    let performance = project
+        .filter(|project| project.autocapture_web_vitals_opt_in == Some(true))
+        .map_or(Value::Bool(false), |project| {
+            json!({
+                "network_timing": false,
+                "web_vitals": true,
+                "web_vitals_allowed_metrics": crate::api::web_vitals_metrics(project),
+            })
+        });
     json!({
         "supportedCompression": ["gzip", "gzip-js"],
         "hasFeatureFlags": false,
@@ -71,7 +81,7 @@ pub fn remote_config(project: Option<&Project>) -> Value {
         "autocapture_opt_out": false,
         "autocaptureExceptions": false,
         "captureDeadClicks": false,
-        "capturePerformance": false,
+        "capturePerformance": performance,
         "heatmaps": false,
         "sessionRecording": recording,
         "surveys": false,

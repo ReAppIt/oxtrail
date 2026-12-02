@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use toasty::stmt::Type;
 
 use super::dates::{self, DateRangeInput, Interval, Range, align, bucket_sql, shift};
-use super::filters::{ACTOR, OTHER_VALUE, Sql};
+use super::filters::{ACTOR, OTHER_VALUE, Sql, group_key};
 use super::trends::{BreakdownFilter, earliest};
 use super::{Answer, Failure, QueryError};
 
@@ -92,9 +92,18 @@ pub async fn run(
     now: &ZonedDateTime,
 ) -> Result<Answer, Failure> {
     let filter = &query.retention_filter;
-    if query.aggregation_group_type_index.is_some() {
-        return Err(QueryError::new("Retention by group isn't supported yet.").into());
-    }
+    // The actor: a person, or the group of a type the event names, events without one left out.
+    let actor = match query.aggregation_group_type_index {
+        Some(index) if !(0..crate::groups::MAX_GROUP_TYPES).contains(&index) => {
+            return Err(QueryError::new(format!(
+                "aggregation_group_type_index {index} isn't one of 0 to 4."
+            ))
+            .into());
+        }
+        Some(index) => group_key("e", index),
+        None => ACTOR.to_owned(),
+    };
+    let grouped = query.aggregation_group_type_index.is_some();
     if filter
         .aggregation
         .as_deref()
@@ -192,7 +201,10 @@ pub async fn run(
         None => None,
     };
     let breakdown_sql = match &breakdown {
-        Some((kind, key)) => Some(format!("COALESCE({}, '')", sql.property(kind, key)?.text())),
+        Some(breakdown) => Some(format!(
+            "COALESCE({}, '')",
+            read(&mut sql, breakdown)?.text()
+        )),
         None => None,
     };
     let bucket = format!("CAST({} AS INTEGER)", bucket_sql(interval));
@@ -206,6 +218,9 @@ pub async fn run(
     if let Some(global) = &global {
         conditions.push(format!("({global})"));
     }
+    if grouped {
+        conditions.push(format!("NULLIF({actor}, '') IS NOT NULL"));
+    }
     let person_join = |sql: &Sql| {
         if sql.person {
             " LEFT JOIN people p ON p.id = d.person_id"
@@ -215,12 +230,13 @@ pub async fn run(
     };
     let from_clause = |sql: &Sql| {
         format!(
-            "FROM events e LEFT JOIN person_distinct_ids d ON d.project_id = e.project_id AND d.distinct_id = e.distinct_id{}",
-            person_join(sql)
+            "FROM events e LEFT JOIN person_distinct_ids d ON d.project_id = e.project_id AND d.distinct_id = e.distinct_id{}{}",
+            person_join(sql),
+            sql.group_joins("e")
         )
     };
     let statement = format!(
-        "SELECT DISTINCT {ACTOR}, {bucket}, CAST(CASE WHEN {target_sql} THEN 1 ELSE 0 END AS INTEGER), \
+        "SELECT DISTINCT {actor}, {bucket}, CAST(CASE WHEN {target_sql} THEN 1 ELSE 0 END AS INTEGER), \
          CAST(CASE WHEN {returning_sql} THEN 1 ELSE 0 END AS INTEGER), {value_column} {} WHERE {}",
         from_clause(&sql),
         conditions.join(" AND "),
@@ -259,10 +275,13 @@ pub async fn run(
             None => None,
         };
         let value_column = match &breakdown {
-            Some((kind, key)) => format!("COALESCE({}, '')", sql.property(kind, key)?.text()),
+            Some(breakdown) => format!("COALESCE({}, '')", read(&mut sql, breakdown)?.text()),
             None => "''".to_owned(),
         };
         let mut conditions = vec!["e.project_id = ?1".to_owned()];
+        if grouped {
+            conditions.push(format!("NULLIF({actor}, '') IS NOT NULL"));
+        }
         conditions.extend(event);
         conditions.extend(global.map(|global| format!("({global})")));
         let matching = properties.clone().unwrap_or_else(|| "1".to_owned());
@@ -279,7 +298,7 @@ pub async fn run(
             )
         };
         let statement = format!(
-            "SELECT {ACTOR}, {value_column}, CAST({anchor} AS INTEGER), CAST({keep} AS INTEGER) {} WHERE {} GROUP BY 1, 2",
+            "SELECT {actor}, {value_column}, CAST({anchor} AS INTEGER), CAST({keep} AS INTEGER) {} WHERE {} GROUP BY 1, 2",
             from_clause(&sql),
             conditions.join(" AND "),
         );
@@ -402,17 +421,29 @@ fn matches(sql: &mut Sql, entity: &Entity) -> Result<String, QueryError> {
     })
 }
 
+/// A breakdown's property read: an event's, its person's, or its group's.
+fn read(
+    sql: &mut Sql,
+    (kind, key, index): &(String, String, Option<i64>),
+) -> Result<super::filters::Property, QueryError> {
+    match index {
+        Some(index) => sql.group_property(*index, key),
+        None => sql.property(kind, key),
+    }
+}
+
 /// The first breakdown only, from either form, as PostHog's retention reads it.
 fn first_breakdown(
     filter: Option<&BreakdownFilter>,
-) -> Result<Option<(String, String)>, QueryError> {
+) -> Result<Option<(String, String, Option<i64>)>, QueryError> {
     let Some(filter) = filter else {
         return Ok(None);
     };
-    let (kind, property) = match (&filter.breakdowns, &filter.breakdown) {
+    let (kind, property, index) = match (&filter.breakdowns, &filter.breakdown) {
         (Some(items), _) if !items.is_empty() => (
             items[0].kind.clone().unwrap_or_else(|| "event".to_owned()),
             items[0].property.clone(),
+            items[0].group_type_index,
         ),
         (_, Some(breakdown)) if !breakdown.is_null() => (
             filter
@@ -420,6 +451,7 @@ fn first_breakdown(
                 .clone()
                 .unwrap_or_else(|| "event".to_owned()),
             breakdown.clone(),
+            filter.breakdown_group_type_index,
         ),
         _ => return Ok(None),
     };
@@ -428,10 +460,16 @@ fn first_breakdown(
             "Breakdowns by cohort aren't supported yet.",
         ));
     };
-    if kind != "event" && kind != "person" {
-        return Err(QueryError::new(format!(
-            "Retention breakdowns by {kind} aren't supported yet: use event or person properties."
-        )));
+    match kind.as_str() {
+        "event" | "person" => Ok(Some((kind, property, None))),
+        "group" => match index {
+            Some(index) => Ok(Some((kind, property, Some(index)))),
+            None => Err(QueryError::new(
+                "A group breakdown needs a group type index.",
+            )),
+        },
+        _ => Err(QueryError::new(format!(
+            "Retention breakdowns by {kind} aren't supported yet: use event, person or group properties."
+        ))),
     }
-    Ok(Some((kind, property)))
 }

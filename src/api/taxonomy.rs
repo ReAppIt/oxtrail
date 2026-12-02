@@ -12,7 +12,7 @@ use toasty::stmt::Type;
 use super::definitions::sort_events;
 use super::{find_project, unavailable};
 use crate::auth::CurrentUser;
-use crate::definitions::{EVENT_PROPERTY, PERSON_PROPERTY, event_id};
+use crate::definitions::{EVENT_PROPERTY, GROUP_PROPERTY, PERSON_PROPERTY, event_id};
 use crate::http::AppState;
 use crate::models::{EventDefinition, EventProperty, Project, PropertyDefinition};
 use crate::query::filters::Sql;
@@ -92,9 +92,10 @@ async fn answer(state: &AppState, project: &Project, query: &Value) -> Result<St
             events(state, project, limit, offset).await
         }
         Some("event_properties") => event_properties(state, project, required("event_name")?).await,
-        Some("entity_properties") => match entity(required("entity")?)? {
+        Some("entity_properties") => match entity(state, project, required("entity")?).await? {
             Entity::Person => person_properties(state, project).await,
             Entity::Session => Ok(NO_SESSION_PROPERTIES.to_owned()),
+            Entity::Group(index, name) => group_properties(state, project, index, &name).await,
         },
         Some("event_property_values") => {
             let (event, property) = (required("event_name")?, required("property_name")?);
@@ -102,9 +103,12 @@ async fn answer(state: &AppState, project: &Project, query: &Value) -> Result<St
         }
         Some("entity_property_values") => {
             let property = required("property_name")?;
-            match entity(required("entity")?)? {
+            match entity(state, project, required("entity")?).await? {
                 Entity::Person => person_values(state, project, property).await,
                 Entity::Session => Ok(NO_SESSION_PROPERTIES.to_owned()),
+                Entity::Group(index, name) => {
+                    group_values(state, project, index, &name, property).await
+                }
             }
         }
         Some("action_properties" | "action_property_values") => Err(refuse(
@@ -123,19 +127,36 @@ async fn answer(state: &AppState, project: &Project, query: &Value) -> Result<St
 enum Entity {
     Person,
     Session,
+    /// A group type of the project: its index and name.
+    Group(i64, String),
 }
 
 const NO_SESSION_PROPERTIES: &str =
     "Oxtrail has no session properties yet: use event and person properties.";
 
-fn entity(name: &str) -> Result<Entity, Failure> {
+/// `person`, `session` or one of the project's group types, by name.
+async fn entity(state: &AppState, project: &Project, name: &str) -> Result<Entity, Failure> {
     match name {
-        "person" | "persons" => Ok(Entity::Person),
-        "session" | "sessions" => Ok(Entity::Session),
-        other => Err(refuse(format!(
-            "There is no entity \"{other}\": Oxtrail has persons and sessions, and no groups yet."
-        ))),
+        "person" | "persons" => return Ok(Entity::Person),
+        "session" | "sessions" => return Ok(Entity::Session),
+        _ => {}
     }
+    let types = crate::groups::read(&mut state.db.clone(), project.id).await?;
+    if let Some((index, group_type)) = types.iter().find(|(_, group_type)| group_type == name) {
+        return Ok(Entity::Group(*index, group_type.clone()));
+    }
+    let groups = if types.is_empty() {
+        "this project has no group types yet".to_owned()
+    } else {
+        let names: Vec<String> = types
+            .iter()
+            .map(|(_, name)| format!("\"{name}\""))
+            .collect();
+        format!("this project's group types are {}", names.join(", "))
+    };
+    Err(refuse(format!(
+        "There is no entity \"{name}\": use person, session or a group type ({groups})."
+    )))
 }
 
 /// `name`, then ` — description` when someone wrote one.
@@ -254,6 +275,33 @@ async fn person_properties(state: &AppState, project: &Project) -> Result<String
     ))
 }
 
+async fn group_properties(
+    state: &AppState,
+    project: &Project,
+    index: i64,
+    name: &str,
+) -> Result<String, Failure> {
+    let mut db = state.db.clone();
+    let mut definitions: Vec<PropertyDefinition> =
+        PropertyDefinition::filter_by_project_id_and_kind(project.id, GROUP_PROPERTY)
+            .exec(&mut db)
+            .await?
+            .into_iter()
+            .filter(|definition| definition.group_type_index == Some(index) && !definition.hidden)
+            .collect();
+    if definitions.is_empty() {
+        return Ok(format!(
+            "Groups of the type \"{name}\" have no properties yet."
+        ));
+    }
+    definitions.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(format!(
+        "Properties of \"{name}\" groups, with their types ({}):\n{}",
+        definitions.len(),
+        lines(&definitions)
+    ))
+}
+
 fn lines(definitions: &[PropertyDefinition]) -> String {
     definitions
         .iter()
@@ -328,6 +376,40 @@ async fn person_values(
         format!(
             "Values of the person property \"{property}\", the most common first, from the newest \
              {SAMPLE} persons of this project (with how many had each):\n{values}"
+        )
+    })
+}
+
+async fn group_values(
+    state: &AppState,
+    project: &Project,
+    index: i64,
+    name: &str,
+    property: &str,
+) -> Result<String, Failure> {
+    let mut sql = Sql::new(project.id);
+    let value = if property == "$group_key" {
+        format!("NULLIF(g{index}.group_key, '')")
+    } else {
+        sql.group_property(index, property)
+            .map_err(|error| refuse(error.0))?
+            .text()
+    };
+    let statement = format!(
+        "SELECT CAST(substr({value}, 1, {VALUE_CHARS}) AS TEXT), CAST(count(*) AS INTEGER) \
+         FROM (SELECT group_key, properties FROM \"groups\" WHERE project_id = ?1 \
+         AND group_type_index = {index} ORDER BY created_at_ms DESC LIMIT {SAMPLE}) g{index} \
+         WHERE {value} IS NOT NULL GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT {VALUES}"
+    );
+    let values = sample(state, sql, &statement).await?;
+    Ok(if values.is_empty() {
+        format!(
+            "None of the newest {SAMPLE} \"{name}\" groups of this project has \"{property}\" set."
+        )
+    } else {
+        format!(
+            "Values of the \"{name}\" group property \"{property}\", the most common first, from the \
+             newest {SAMPLE} \"{name}\" groups of this project (with how many had each):\n{values}"
         )
     })
 }

@@ -42,8 +42,8 @@ As property-defs-rs records it, from the event as stored (after intake's person 
 
 - Its name, unless `$$plugin_metrics` or longer than 200 bytes; nothing at all from an event that would make more
   than 10,000 updates (1, plus 2 per property, plus 1 per person property).
-- `$groupidentify` defines only its name: its `$group_set` would define group properties, and Oxtrail has no
-  groups yet.
+- `$groupidentify` defines only its name; its `$group_set` defines group properties of its type
+  ([groups.md](groups.md)).
 - Each property, except `$set`, `$set_once`, `$unset`, `$group_0` to `$group_4`, `$groups` and names longer than
   200 bytes, defines an event property and records that the event name carries it; `$feature/…` and
   `$feature_enrollment/…` properties are defined but not tied to the event, since flags are global.
@@ -92,8 +92,8 @@ Under `/api/projects/:id/`; lists are `{count, next, previous, results}` with `l
   `verified_by`, `hidden`, `is_action` (false), `enforcement_mode` (`allow`), and nulls or empty lists for
   `action_id`, `primary_property`, `scheduled_deletion_at`, `last_calculated_at`, `created_by`, `default_columns`,
   `media_preview_urls`, `volume_30_day`, `query_usage_30_day`.
-- `GET property_definitions/`: `type` `event` (the default) or `person`; `group` and `session` list none; another
-  is a 400. Filters: `search`, `properties` (exact names, comma-separated), `is_numerical`, `event_names` (a JSON
+- `GET property_definitions/`: `type` `event` (the default), `person`, or `group` with `group_type_index` (required
+  for it, refused with another type); `session` lists none; another is a 400. Filters: `search`, `properties` (exact names, comma-separated), `is_numerical`, `event_names` (a JSON
   list) with `filter_by_event_names`, `excluded_properties` (a JSON list), `exclude_core_properties` (no `$`
   names), `exclude_hidden`, `is_feature_flag`. Event properties never list `distinct_id`, `$initial_referrer`,
   `$initial_referring_domain`, `$groups`, `$group_type`, `$group_key`, `$group_set` or `$group_0` to `$group_4`.
@@ -103,7 +103,8 @@ Under `/api/projects/:id/`; lists are `{count, next, previous, results}` with `l
   `Boolean`, `Duration` or null).
 - A property definition: `id`, `name`, `description`, `tags`, `is_numerical` (its type is `Numeric`),
   `property_type`, `updated_at`, `updated_by`, `is_seen_on_filtered_events`, `verified`, `verified_at`,
-  `verified_by`, `hidden`, `warehouse_origin` (null), `type` (`event` or `person`), `group_type_index` (null).
+  `verified_by`, `hidden`, `warehouse_origin` (null), `type` (`event`, `person` or `group`), `group_type_index`
+  (a group property's type index, else null).
 
 ## 5. `read_taxonomy`
 
@@ -115,17 +116,18 @@ answer, which the MCP server shows the agent as the tool's error. The text, one 
   `defined, not seen yet` or its description when it has one, and how to read the next page.
 - `event_properties` (`event_name`): the visible properties the event carries, by name, with their types; an
   unknown event says so and points at `events`.
-- `entity_properties` (`entity` `person` or `persons`): the person properties with their types; `session` says
-  Oxtrail has no session properties yet; anything else, such as a group type, is refused.
+- `entity_properties` (`entity` `person` or `persons`, or a group type's name): the person or group properties
+  with their types; `session` says Oxtrail has no session properties yet; anything else is refused, naming the
+  project's group types.
 - `event_property_values` (`event_name`, `property_name`) and `entity_property_values` (`entity`,
   `property_name`): the 25 most common values (each cut to 200 characters) with their counts, among the newest
-  20,000 events of the project or persons.
+  20,000 events of the project, persons, or groups of the type.
 - `action_properties` and `action_property_values` are refused: Oxtrail has no actions yet.
 
 ## Differences from PostHog
 
-- `owner` can't be set (Oxtrail's users have UUIDs, the API takes numeric user ids); there are no group or session
-  property definitions, no `volume_30_day` or `query_usage_30_day`, no tags filter, `names`, `verified` or
+- `owner` can't be set (Oxtrail's users have UUIDs, the API takes numeric user ids); there are no session property
+  definitions, no `volume_30_day` or `query_usage_30_day`, no tags filter, `names`, `verified` or
   `exclude_stale` on the events list, and no definition `DELETE`.
 - Self-hosted PostHog without its enterprise license refuses `description`, `verified` and `hidden` ("not supported
   by this deployment"); Oxtrail stores them, as PostHog Cloud does.

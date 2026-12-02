@@ -4,6 +4,10 @@ Oxtrail is MIT licensed (see `LICENSE`). Code copied or adapted from another
 project keeps that project's license: each such source is listed here with its
 license text, and each copied file starts with a line naming its source.
 
+The npm packages bundled into the dashboard are listed with their license texts in the file
+`vp run build` writes to `apps/app/dist/licenses.md`, which the binary serves at `/licenses.md`
+(linked from Account in the dashboard). The packages below are bundled without being listed there.
+
 ## PostHog
 
 `src/persons/mod.rs` and `src/persons/store.rs` adapt the person rules of
@@ -26,6 +30,15 @@ resolved frame, its context lines, the failures and the release an exception bel
 `src/errors/container.rs` adapts the symbol data format of `posthog-symbol-data`
 (`rust/common/symbol_data`). `src/errors/symbols.rs` and `tests/symbols.rs` include a test
 case of PostHog's CLI (`cli/tests/_cases/inject`).
+`src/query/web_vitals.rs` adapts the web vitals path breakdown
+(`products/web_analytics/backend/hogql_queries/web_vitals_path_breakdown.py`): its bands, thresholds
+and order. `src/replay/filters.rs` adapts the recordings list's event, property and console log
+filters (`posthog/session_recordings/queries/`). `src/geoip.rs` adapts the GeoIP transformation
+(`nodejs/src/cdp/templates/_transformations/geoip/`): the properties it adds and the keys it clears.
+`src/groups/mod.rs` adapts the ingestion's group steps (`nodejs/src/ingestion/common/steps/event-processing/groups.ts`,
+`nodejs/src/ingestion/common/groups/`, `nodejs/src/common/groups/group-type-manager.ts`): type indexes,
+`$group_<index>` and `$groupidentify`'s updates. `src/groups/api.rs` adapts the groups API
+(`products/groups/backend/`): its routes, their validation and messages.
 Nothing comes from
 PostHog's `ee/` directory, which is not under this license.
 
@@ -180,4 +193,91 @@ INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
 DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
+```
+
+## rrweb
+
+The dashboard's replay player is [rrweb](https://github.com/rrweb-io/rrweb), in the prebuilt
+copy posthog-js ships as `posthog-js/dist/rrweb.js`.
+
+```text
+MIT License
+
+Copyright (c) 2018 Contributors (https://github.com/rrweb-io/rrweb/graphs/contributors) and SmartX Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## Tailwind CSS
+
+The dashboard's stylesheet is built with [Tailwind CSS](https://github.com/tailwindlabs/tailwindcss)
+and includes its base styles.
+
+```text
+MIT License
+
+Copyright (c) Tailwind Labs, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## tw-animate-css
+
+The dashboard's stylesheet includes the animations of
+[tw-animate-css](https://github.com/Wombosvideo/tw-animate-css).
+
+```text
+MIT License
+
+Copyright (c) 2025 Wombosvideo
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ```
