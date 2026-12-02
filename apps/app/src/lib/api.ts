@@ -14,9 +14,15 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function request<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
   const response = await fetch(path, {
     method,
+    signal,
     credentials: "same-origin",
     headers: body === undefined ? undefined : { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -308,6 +314,8 @@ export type LogRow = {
   resource_attributes: Record<string, string>;
   instrumentation_scope: string;
   trace_id: string;
+  /** Every line observed before it is stored; send it back as `liveLogsCheckpoint` for the lines since. */
+  live_logs_checkpoint: string | null;
 };
 
 export type LogsPage = { results: LogRow[]; hasMore: boolean; nextCursor: string | null };
@@ -517,8 +525,8 @@ export const api = {
     ),
   /** The page after this one: `next` from a counted page. */
   nextCounted: <T>(next: string) => request<CountedPage<T>>("GET", next),
-  logs: (project: string, body: Record<string, unknown>) =>
-    request<LogsPage>("POST", `/api/projects/${project}/logs/query/`, { query: body }),
+  logs: (project: string, body: Record<string, unknown>, signal?: AbortSignal) =>
+    request<LogsPage>("POST", `/api/projects/${project}/logs/query/`, { query: body }, signal),
   /** The services that sent logs lately, most active first. */
   logServices: (project: string) =>
     request<{ results: { name: string; count: number }[] }>(

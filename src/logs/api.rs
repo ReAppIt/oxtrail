@@ -86,6 +86,7 @@ struct Filters {
     limit: Option<i64>,
     after: Option<String>,
     exclude_attributes: Option<bool>,
+    live_logs_checkpoint: Option<String>,
     session_id: Option<String>,
     resource_fingerprint: Option<String>,
     target_buckets: Option<usize>,
@@ -124,22 +125,33 @@ fn bounds(range: Option<&DateRangeInput>, default_from: &str) -> (i64, i64) {
     )
 }
 
-/// `WHERE …` for the filters, over `log_records l`.
+/// `WHERE …` for the filters, over `log_records l`; with `since`, only lines observed at or after it.
 fn conditions(
     sql: &mut Sql,
     filters: &Filters,
     (from, to): (i64, i64),
     half_open: bool,
+    since: Option<i64>,
 ) -> Result<String, Refusal> {
+    // Lines since a checkpoint inside the range are found by uuid; `+` keeps the planner off the time index.
+    let by_uuid = since.is_some_and(|since| since > from);
+    let plus = if by_uuid { "+" } else { "" };
     let mut parts = vec![
-        "l.project_id = ?1".to_owned(),
-        format!("l.timestamp_us >= {}", sql.binds.int(from)),
+        format!("{plus}l.project_id = ?1"),
+        format!("{plus}l.timestamp_us >= {}", sql.binds.int(from)),
         format!(
-            "l.timestamp_us {} {}",
+            "{plus}l.timestamp_us {} {}",
             if half_open { "<" } else { "<=" },
             sql.binds.int(to)
         ),
     ];
+    if let Some(since) = since {
+        parts.push(format!("l.observed_us >= {}", sql.binds.int(since)));
+        if by_uuid {
+            let first = sql.binds.uuid(super::first_uuid_at(since));
+            parts.push(format!("l.uuid >= {first}"));
+        }
+    }
     let list = |sql: &mut Sql, values: &[String]| {
         values
             .iter()
@@ -271,8 +283,18 @@ async fn query(
     }
     let limit = limit.min(MAX_LIMIT);
     let ascending = filters.order_by.as_deref() == Some("earliest");
+    let since = match filters.live_logs_checkpoint.as_deref() {
+        None | Some("") => None,
+        Some(text) => match checkpoint_us(text) {
+            Some(since) => Some(since),
+            None => return bad_request("The liveLogsCheckpoint isn't valid."),
+        },
+    };
+    // Before the read, so that the read sees every line observed before it.
+    let checkpoint = iso(super::checkpoint(project.id));
     let mut sql = Sql::new(project.id);
-    let mut condition = match conditions(&mut sql, &filters, bounds(Some(range), "-1h"), false) {
+    let span = bounds(Some(range), "-1h");
+    let mut condition = match conditions(&mut sql, &filters, span, false, since) {
         Ok(condition) => condition,
         Err(refusal) => return refusal.into_response(),
     };
@@ -312,7 +334,6 @@ async fn query(
     };
     let has_more = rows.len() as i64 > limit;
     let shown: Vec<&Row> = rows.iter().take(limit as usize).collect();
-    let checkpoint = iso(jiff::Timestamp::now().as_microsecond());
     let exclude = filters.exclude_attributes == Some(true);
     let next = has_more
         .then(|| {
@@ -330,6 +351,20 @@ async fn query(
         "columns": null,
     }))
     .into_response()
+}
+
+/// A `liveLogsCheckpoint` in microseconds: ISO 8601 as Python's `fromisoformat` reads it, naive meaning UTC.
+fn checkpoint_us(text: &str) -> Option<i64> {
+    let utc = jiff::tz::TimeZone::UTC;
+    let time = if let Ok(time) = text.parse::<jiff::Timestamp>() {
+        time
+    } else if let Ok(time) = text.replacen(' ', "T", 1).parse::<jiff::civil::DateTime>() {
+        time.to_zoned_datetime(utc).ok()?.timestamp()
+    } else {
+        let date = text.parse::<jiff::civil::Date>().ok()?;
+        date.to_zoned_datetime(utc).ok()?.timestamp()
+    };
+    Some(time.as_microsecond())
 }
 
 /// base64 of `{"timestamp": "<iso>", "uuid": "<uuid>"}`, the row after which the next page starts.
@@ -378,6 +413,7 @@ async fn count(
         &filters,
         bounds(filters.date_range.as_ref(), "-1h"),
         true,
+        None,
     ) {
         Ok(condition) => condition,
         Err(refusal) => return refusal.into_response(),
@@ -429,7 +465,7 @@ async fn count_ranges(
     let span = bounds(filters.date_range.as_ref(), "-1h");
     let (seconds, name) = width(span, filters.target_buckets.unwrap_or(10).clamp(1, 100));
     let mut sql = Sql::new(project.id);
-    let condition = match conditions(&mut sql, &filters, span, true) {
+    let condition = match conditions(&mut sql, &filters, span, true, None) {
         Ok(condition) => condition,
         Err(refusal) => return refusal.into_response(),
     };
@@ -486,7 +522,7 @@ async fn sparkline(
     let (seconds, _) = width(span, 50);
     let width_us = seconds * 1_000_000;
     let mut sql = Sql::new(project.id);
-    let condition = match conditions(&mut sql, &filters, span, true) {
+    let condition = match conditions(&mut sql, &filters, span, true, None) {
         Ok(condition) => condition,
         Err(refusal) => return refusal.into_response(),
     };
@@ -612,6 +648,7 @@ async fn attributes(
         &filters,
         bounds(filters.date_range.as_ref(), "-1h"),
         true,
+        None,
     ) {
         Ok(condition) => condition,
         Err(refusal) => return refusal.into_response(),
@@ -681,6 +718,7 @@ async fn values(
         &filters,
         bounds(filters.date_range.as_ref(), "-1h"),
         true,
+        None,
     ) {
         Ok(condition) => condition,
         Err(refusal) => return refusal.into_response(),

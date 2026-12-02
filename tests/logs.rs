@@ -125,6 +125,29 @@ impl Setup {
         assert_eq!(status, StatusCode::OK, "{body}");
         body
     }
+
+    async fn export(&self, body: Value) {
+        let (status, _) = self
+            .raw(
+                Request::post(format!("/i/v1/logs?token={}", self.token)),
+                body.to_string().into_bytes(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+}
+
+/// A row's `field` as text.
+fn field<'a>(row: &'a Value, field: &str) -> &'a str {
+    row[field].as_str().unwrap()
+}
+
+fn rows(page: &Value) -> &Vec<Value> {
+    page["results"].as_array().unwrap()
+}
+
+fn bodies(page: &Value) -> Vec<&str> {
+    rows(page).iter().map(|row| field(row, "body")).collect()
 }
 
 fn now_nanos(offset_seconds: i64) -> String {
@@ -423,4 +446,133 @@ async fn requests_that_expand_past_the_budget_are_refused() {
             .await,
         0
     );
+}
+
+#[tokio::test]
+async fn live_tail_returns_the_lines_observed_since_its_checkpoint() {
+    let setup = Setup::new().await;
+    let range = json!({ "date_from": "-1h" });
+    let live = |checkpoint: &Value, extra: Value| {
+        let mut query = json!({ "dateRange": range, "liveLogsCheckpoint": checkpoint });
+        query
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        setup.logs("query", query)
+    };
+    setup
+        .export(otlp(
+            "api",
+            &[(5, "INFO", "first", 200), (4, "ERROR", "second", 500)],
+        ))
+        .await;
+    let page = setup.logs("query", json!({ "dateRange": range })).await;
+    let start = rows(&page)[0]["live_logs_checkpoint"].clone();
+    assert!(
+        rows(&page)
+            .iter()
+            .all(|row| row["live_logs_checkpoint"] == start)
+    );
+    assert!(start.as_str().unwrap().ends_with('Z'));
+
+    // Lines already stored are before the checkpoint: a quiet poll answers none.
+    assert_eq!(bodies(&live(&start, json!({})).await), Vec::<&str>::new());
+
+    // A late batch, timed before the lines shown, comes all the same; one older than the range doesn't.
+    setup
+        .export(otlp(
+            "api",
+            &[(600, "WARN", "late", 200), (7_200, "INFO", "too old", 200)],
+        ))
+        .await;
+    let late = live(&start, json!({})).await;
+    assert_eq!(bodies(&late), ["late"]);
+    let next = rows(&late)[0]["live_logs_checkpoint"].clone();
+    assert!(next.as_str() > start.as_str());
+    assert!(field(&rows(&late)[0], "observed_timestamp") >= start.as_str().unwrap());
+    assert_eq!(bodies(&live(&next, json!({})).await), Vec::<&str>::new());
+
+    // Three lines of one request share their microsecond: each comes once, also from that very microsecond.
+    let at = now_nanos(-1);
+    let same: Vec<Value> = ["a", "b", "c"]
+        .iter()
+        .map(|body| json!({ "timeUnixNano": at, "severityText": "INFO", "body": { "stringValue": body } }))
+        .collect();
+    setup
+        .export(json!({ "resourceLogs": [{ "scopeLogs": [{ "logRecords": same }] }] }))
+        .await;
+    let three = live(&next, json!({})).await;
+    assert_eq!(bodies(&three), ["c", "b", "a"]);
+    let observed = rows(&three)[0]["observed_timestamp"].clone();
+    assert!(
+        rows(&three)
+            .iter()
+            .all(|row| row["observed_timestamp"] == observed)
+    );
+    assert_eq!(bodies(&live(&observed, json!({})).await), ["c", "b", "a"]);
+
+    // The filters apply as they do without a checkpoint.
+    let errors = live(&start, json!({ "severityLevels": ["warn", "error"] })).await;
+    assert_eq!(bodies(&errors), ["late"]);
+    let searched = live(&start, json!({ "searchTerm": "B" })).await;
+    assert_eq!(bodies(&searched), ["b"]);
+
+    // A checkpoint from before the range, naive (UTC) as PostHog reads it, or empty, reads the whole range.
+    let all = live(&json!("2000-01-01 00:00:00"), json!({})).await;
+    assert_eq!(bodies(&all), ["c", "b", "a", "second", "first", "late"]);
+    let unset = live(&json!(""), json!({})).await;
+    assert_eq!(bodies(&unset).len(), 6);
+    let (status, body) = setup
+        .send(
+            Request::post(format!("/api/projects/{}/logs/query/", setup.project)),
+            Some(json!({ "query": { "dateRange": range, "liveLogsCheckpoint": "soon" } })),
+        )
+        .await;
+    assert_eq!(
+        (status, body),
+        (
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "The liveLogsCheckpoint isn't valid." })
+        )
+    );
+}
+
+#[tokio::test]
+async fn live_tail_misses_no_line_while_a_request_is_written() {
+    let setup = Setup::new().await;
+    let range = json!({ "date_from": "-1h" });
+    setup
+        .export(otlp("api", &[(1, "INFO", "before", 200)]))
+        .await;
+    let page = setup.logs("query", json!({ "dateRange": range })).await;
+    let mut checkpoint = rows(&page)[0]["live_logs_checkpoint"].clone();
+
+    // 1,900 lines go in two transactions; polls run while they are written.
+    let app = setup.app.clone();
+    let request = Request::post(format!("/i/v1/logs?token={}", setup.token))
+        .body(Body::from(resource(&[("service.name", "bulk")], 1_900)))
+        .unwrap();
+    let post = tokio::spawn(async move { app.oneshot(request).await.unwrap().status() });
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        let finished = post.is_finished();
+        let polled = setup
+            .logs(
+                "query",
+                json!({ "dateRange": range, "limit": 2000, "liveLogsCheckpoint": checkpoint }),
+            )
+            .await;
+        for row in rows(&polled) {
+            assert!(field(row, "observed_timestamp") >= checkpoint.as_str().unwrap());
+            seen.insert(field(row, "uuid").to_owned());
+        }
+        if let Some(row) = rows(&polled).first() {
+            checkpoint = row["live_logs_checkpoint"].clone();
+        }
+        if finished {
+            break;
+        }
+    }
+    assert_eq!(post.await.unwrap(), StatusCode::OK);
+    assert_eq!(seen.len(), 1_900);
 }

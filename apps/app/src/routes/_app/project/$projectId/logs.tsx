@@ -6,7 +6,16 @@ import { NativeSelect, NativeSelectOption } from "@oxtrail/ui/components/native-
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { type FormEvent, useState } from "react";
 
-import { type LogRow, api } from "@/lib/api";
+import {
+  type Held,
+  LIVE_LIMIT,
+  LiveStatus,
+  LiveTailButton,
+  fromPage,
+  merge,
+  useLiveTail,
+} from "@/components/live-tail";
+import { type LogsPage, api } from "@/lib/api";
 import { formatTime } from "@/lib/format";
 import { oneOf } from "@/lib/insights";
 
@@ -79,11 +88,48 @@ function Logs() {
   const search = Route.useSearch();
   const { projectId } = Route.useParams();
   const navigate = useNavigate({ from: Route.fullPath });
-  const [more, setMore] = useState<{ rows: LogRow[]; cursor: string | null; key: string }>();
-  const key = JSON.stringify(search);
-  const extra = more?.key === key ? more : undefined;
-  const rows = [...page.results, ...(extra?.rows ?? [])];
-  const cursor = extra ? extra.cursor : page.hasMore ? page.nextCursor : null;
+  const [state, setState] = useState<Held & { page: LogsPage }>();
+  const current = state?.page === page ? state : { page, ...fromPage(page) };
+  const key = JSON.stringify([projectId, search]);
+  // A new search stops the tail, as in PostHog.
+  const [liveKey, setLiveKey] = useState<string>();
+  const live = liveKey === key;
+  const [failure, setFailure] = useState<{ key: string; message: string }>();
+
+  function change(next: (held: Held) => Held) {
+    setState((previous) => ({
+      page,
+      ...next(previous?.page === page ? previous : fromPage(page)),
+    }));
+  }
+
+  useLiveTail(
+    live,
+    async (signal) => {
+      const checkpoint = current.checkpoint;
+      const next = await api.logs(
+        projectId,
+        {
+          ...logsQuery(search),
+          limit: LIVE_LIMIT,
+          ...(checkpoint ? { liveLogsCheckpoint: checkpoint } : {}),
+        },
+        signal,
+      );
+      const known = new Set(current.rows.map((row) => row.uuid));
+      change((held) => merge(held, next));
+      return next.results.some((row) => !known.has(row.uuid));
+    },
+    (error) => {
+      setLiveKey(undefined);
+      setFailure({ key, message: error instanceof Error ? error.message : String(error) });
+    },
+  );
+
+  function toggleLive() {
+    setFailure(undefined);
+    setLiveKey(live ? undefined : key);
+  }
 
   function update(change: Partial<LogsSearch>) {
     void navigate({ search: (previous: LogsSearch) => ({ ...previous, ...change }) });
@@ -96,12 +142,18 @@ function Logs() {
   }
 
   async function loadMore() {
+    const cursor = current.cursor;
     if (!cursor) return;
     const next = await api.logs(projectId, logsQuery(search, cursor));
-    setMore({
-      rows: [...(extra?.rows ?? []), ...next.results],
-      cursor: next.hasMore ? next.nextCursor : null,
-      key,
+    change((held) => {
+      // A poll that cut the list meanwhile moved the cursor: this page no longer follows on.
+      if (held.cursor !== cursor) return held;
+      const known = new Set(held.rows.map((row) => row.uuid));
+      return {
+        ...held,
+        rows: [...held.rows, ...next.results.filter((row) => !known.has(row.uuid))],
+        cursor: next.hasMore ? next.nextCursor : null,
+      };
     });
   }
 
@@ -163,9 +215,16 @@ function Logs() {
             Search
           </Button>
         </form>
+        <LiveTailButton running={live} onClick={toggleLive} />
       </div>
+      {live ? <LiveStatus /> : null}
+      {failure?.key === key ? (
+        <p role="alert" className="text-sm text-destructive">
+          Live tail stopped: {failure.message}
+        </p>
+      ) : null}
 
-      {rows.length === 0 ? (
+      {current.rows.length === 0 ? (
         <Empty className="border">
           <EmptyHeader>
             <EmptyTitle>No logs here</EmptyTitle>
@@ -177,8 +236,11 @@ function Logs() {
         </Empty>
       ) : (
         <ol className="grid gap-1" aria-label="Logs">
-          {rows.map((row) => (
-            <li key={row.uuid} className="border-b pb-1 last:border-0">
+          {current.rows.map((row) => (
+            <li
+              key={row.uuid}
+              className={`border-b pb-1 last:border-0 ${current.fresh.has(row.uuid) ? "animate-in duration-700 fade-in motion-reduce:animate-none" : ""}`}
+            >
               <details>
                 <summary className="flex cursor-pointer flex-wrap items-baseline gap-x-3 gap-y-1 text-sm">
                   <time
@@ -212,7 +274,7 @@ function Logs() {
           ))}
         </ol>
       )}
-      {cursor ? (
+      {current.cursor ? (
         <div>
           <Button variant="outline" onClick={() => void loadMore()}>
             Load more
