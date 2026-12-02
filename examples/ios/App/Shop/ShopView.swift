@@ -4,6 +4,7 @@ import SwiftUI
 /// The shop's one screen: its accessibility identifiers are what maestro/shop.yaml taps.
 struct ShopView: View {
     @State private var cart = 0
+    @State private var paymentFailed = false
     @State private var email = ""
     @State private var signedInAs: String?
 
@@ -15,6 +16,14 @@ struct ShopView: View {
             }
             .accessibilityIdentifier("add_to_cart")
             Text(cart == 0 ? "Your cart is empty." : "\(cart) in your cart.")
+            Button("Check out") {
+                Shop.checkOut()
+                paymentFailed = true
+            }
+            .accessibilityIdentifier("check_out")
+            if paymentFailed {
+                Text("The payment failed: it was reported.")
+            }
             TextField("Email", text: $email)
                 .textFieldStyle(.roundedBorder)
                 .keyboardType(.emailAddress)

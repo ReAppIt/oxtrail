@@ -4,11 +4,23 @@ import android.content.Context
 import com.posthog.PostHog
 import com.posthog.android.PostHogAndroid
 import com.posthog.android.PostHogAndroidConfig
+import io.sentry.Sentry
+import io.sentry.android.core.SentryAndroid
 
-/** What the shop sends to Oxtrail, through posthog-android as any app would use it. */
+/** What the shop sends to Oxtrail, through posthog-android and Sentry's Android SDK as any app would use them. */
 object Shop {
-    /** With `replay`, posthog-android records screenshots when the project's remote config asks it to. */
-    fun start(context: Context, host: String, token: String, debug: Boolean = false, replay: Boolean = false) {
+    /**
+     * With `replay`, posthog-android records screenshots when the project's remote config asks it to.
+     * An empty `sentryDsn` leaves Sentry off.
+     */
+    fun start(
+        context: Context,
+        host: String,
+        token: String,
+        sentryDsn: String,
+        debug: Boolean = false,
+        replay: Boolean = false,
+    ) {
         val config = PostHogAndroidConfig(projectToken = token, host = host)
         config.flushAt = 1
         config.debug = debug
@@ -16,11 +28,29 @@ object Shop {
         config.logs.serviceName = "android-shop"
         config.logs.flushAt = 1
         PostHogAndroid.setup(context, config)
+
+        SentryAndroid.init(context) { options ->
+            options.dsn = sentryDsn
+            options.isDebug = debug
+            // Errors only: no session updates, and no ANR reports from a slow emulator.
+            options.isEnableAutoSessionTracking = false
+            options.isAnrEnabled = false
+        }
     }
 
     fun addToCart() {
         PostHog.capture("add_to_cart", properties = mapOf("product" to "Oxtrail mug", "price" to 12))
         PostHog.logger.info("Added to cart", mapOf("product" to "Oxtrail mug"))
+    }
+
+    /** Always fails, as the payment provider is down: the failure goes to PostHog and to Sentry. */
+    fun checkOut() {
+        try {
+            chargeCard()
+        } catch (error: IllegalStateException) {
+            PostHog.captureException(error)
+            Sentry.captureException(error)
+        }
     }
 
     fun signIn(email: String) {
@@ -29,5 +59,9 @@ object Shop {
 
     fun flush() {
         PostHog.flush()
+        Sentry.flush(5_000)
     }
+
+    /** Stands for a payment provider that is down. */
+    private fun chargeCard(): Nothing = throw IllegalStateException("Payment provider unreachable")
 }

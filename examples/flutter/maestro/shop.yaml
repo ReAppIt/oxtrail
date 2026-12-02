@@ -11,6 +11,10 @@ appId: com.oxtrail.flutter_shop
 - assertVisible: "1 in your cart."
 - tapOn: "Add to cart"
 - assertVisible: "2 in your cart."
+# The payment always fails: posthog_flutter and sentry_flutter both report it.
+- tapOn:
+    id: "check_out"
+- assertVisible: "The payment failed: it was reported."
 - tapOn:
     id: "email"
 - inputText: "flutter-device@example.com"

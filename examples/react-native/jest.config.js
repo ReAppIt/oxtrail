@@ -5,6 +5,6 @@ module.exports = {
   preset: "jest-expo",
   // pnpm keeps packages under node_modules/.pnpm; React Native's and Expo's still need compiling.
   transformIgnorePatterns: [
-    "node_modules/(?!\\.pnpm|((jest-)?react-native|@react-native(-community)?)|expo(nent)?|@expo(nent)?/.*|posthog-react-native|@posthog/.*)",
+    "node_modules/(?!\\.pnpm|((jest-)?react-native|@react-native(-community)?)|expo(nent)?|@expo(nent)?/.*|posthog-react-native|@posthog/.*|@sentry/.*)",
   ],
 };

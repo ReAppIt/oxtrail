@@ -17,23 +17,30 @@ function tab(page: Page, name: string) {
   return page.getByRole("navigation", { name: "Project" }).getByRole("link", { name });
 }
 
-test("posthog-react-native on an emulator: its events, its log, and its screenshots as a recording", async ({
+test("posthog-react-native and Sentry's React Native SDK on an emulator: events, a log, a recording and the failed checkout", async ({
   page,
   baseURL,
 }) => {
   test.setTimeout(1_200_000); // a cold build downloads the SDK, the NDK and the dependencies, and compiles C++
   await signIn(page);
   const token = await createProject(page, "React Native replay");
+  const shown = await page
+    .getByRole("region", { name: "Sentry DSN" })
+    .locator("code")
+    .textContent();
   await page.getByRole("checkbox", { name: "Record sessions" }).click();
   await expect(page.getByRole("status")).toHaveText("Saved.");
 
-  // The emulator reaches the machine running it at 10.0.2.2; the bundler inlines both values.
+  // The emulator reaches the machine running it at 10.0.2.2; the bundler inlines these values.
   const port = new URL(baseURL ?? "http://127.0.0.1:8199").port;
+  const dsn = new URL(shown?.trim() ?? "");
+  dsn.host = `10.0.2.2:${port}`;
   const env = {
     ...process.env,
     PATH: `${dirname(process.execPath)}${delimiter}${process.env.PATH}`,
     EXPO_PUBLIC_OXTRAIL_HOST: `http://10.0.2.2:${port}`,
     EXPO_PUBLIC_OXTRAIL_TOKEN: token,
+    EXPO_PUBLIC_SENTRY_DSN: dsn.href,
   };
   const sdk = process.env.ANDROID_HOME;
   const adb = sdk ? join(sdk, "platform-tools", "adb") : "adb";
@@ -82,4 +89,19 @@ test("posthog-react-native on an emulator: its events, its log, and its screensh
   // posthog-android records; @posthog/react-native-plugin names posthog-react-native as the sender.
   await expect(page.locator("dt:text-is('Sent by') + dd")).toHaveText("posthog-react-native");
   await expect(page.frameLocator(".replay-screen iframe").locator("img").first()).toBeVisible();
+
+  // Same parser on the same error.stack, but only posthog-react-native folds repeated frames: count both reports.
+  await tab(page, "Errors").click();
+  const issues = page.getByRole("row").filter({ hasText: "Payment provider unreachable" });
+  await expect(async () => {
+    await page.reload();
+    const occurrences = await issues.evaluateAll((rows) =>
+      rows.map((row) => Number(row.querySelector("td")?.textContent)),
+    );
+    expect(occurrences.reduce((sum, count) => sum + count, 0)).toBe(2);
+  }).toPass({ timeout: 60_000 });
+  test.info().annotations.push({ type: "error issues", description: String(await issues.count()) });
+  await issues.first().getByRole("link").click();
+  await expect(page.getByRole("heading", { name: "Error", exact: true })).toBeVisible();
+  await expect(page.getByRole("list", { name: "Error stack trace" })).toBeVisible();
 });

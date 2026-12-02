@@ -17,18 +17,24 @@ function tab(page: Page, name: string) {
   return page.getByRole("navigation", { name: "Project" }).getByRole("link", { name });
 }
 
-test("posthog_flutter on an emulator: its events, its log, and its screenshots as a recording", async ({
+test("posthog_flutter and sentry_flutter on an emulator: events, a log, a recording and the failed checkout", async ({
   page,
   baseURL,
 }) => {
   test.setTimeout(900_000); // a cold build downloads Gradle, the SDK's dependencies and Flutter's engine
   await signIn(page);
   const token = await createProject(page, "Flutter replay");
+  const shown = await page
+    .getByRole("region", { name: "Sentry DSN" })
+    .locator("code")
+    .textContent();
   await page.getByRole("checkbox", { name: "Record sessions" }).click();
   await expect(page.getByRole("status")).toHaveText("Saved.");
 
   // The emulator reaches the machine running it at 10.0.2.2.
   const port = new URL(baseURL ?? "http://127.0.0.1:8199").port;
+  const dsn = new URL(shown?.trim() ?? "");
+  dsn.host = `10.0.2.2:${port}`;
   execFileSync(
     "flutter",
     [
@@ -38,6 +44,7 @@ test("posthog_flutter on an emulator: its events, its log, and its screenshots a
       "--target-platform=android-x64",
       `--dart-define=OXTRAIL_HOST=http://10.0.2.2:${port}`,
       `--dart-define=OXTRAIL_TOKEN=${token}`,
+      `--dart-define=SENTRY_DSN=${dsn.href}`,
     ],
     { cwd: project, stdio: "inherit", timeout: 840_000 },
   );
@@ -68,4 +75,21 @@ test("posthog_flutter on an emulator: its events, its log, and its screenshots a
   await row.getByRole("link").click();
   await expect(page.locator("dt:text-is('Sent by') + dd")).toHaveText(/^posthog-/);
   await expect(page.frameLocator(".replay-screen iframe").locator("img").first()).toBeVisible();
+
+  // Same frames from the same trace, but each SDK marks an async gap its own way: count both reports, in one issue or two.
+  await tab(page, "Errors").click();
+  const issues = page.getByRole("row").filter({ hasText: "Payment provider unreachable" });
+  await expect(async () => {
+    await page.reload();
+    const occurrences = await issues.evaluateAll((rows) =>
+      rows.map((row) => Number(row.querySelector("td")?.textContent)),
+    );
+    expect(occurrences.reduce((sum, count) => sum + count, 0)).toBe(2);
+  }).toPass({ timeout: 60_000 });
+  test.info().annotations.push({ type: "error issues", description: String(await issues.count()) });
+  await issues.first().getByRole("link").click();
+  await expect(page.getByRole("heading", { name: "PaymentFailure", exact: true })).toBeVisible();
+  await expect(page.getByRole("list", { name: "PaymentFailure stack trace" })).toContainText(
+    "Shop._chargeCard",
+  );
 });

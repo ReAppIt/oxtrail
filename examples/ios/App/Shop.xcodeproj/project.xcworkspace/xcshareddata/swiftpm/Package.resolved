@@ -9,6 +9,15 @@
         "revision" : "d8efba6efc6dfd77038761d5e71c351ba6bb6d11",
         "version" : "4.2.1"
       }
+    },
+    {
+      "identity" : "sentry-cocoa",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/getsentry/sentry-cocoa.git",
+      "state" : {
+        "revision" : "485e0622e00d60d71eb6b519822188e2eb7c29e3",
+        "version" : "9.35.0"
+      }
     }
   ],
   "version" : 3

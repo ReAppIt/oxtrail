@@ -19,9 +19,11 @@ catalog:
   tailwindcss: ^4.3.5
   typescript: 7.0.2
 
-# Every package that peer-depends on vite gets the core Vite+ ships instead.
+# Every package that peer-depends on vite gets the core Vite+ ships instead. @sentry/cli (FSL-1.1-MIT) only uploads
+# source maps, which the React Native example never does, so @sentry/react-native goes without it.
 overrides:
   vite: npm:@voidzero-dev/vite-plus-core@8.3.8001
+  "@sentry/cli": "-"
 
 # core-js (from posthog-js) only prints a banner on install; @parcel/watcher (from Expo's CLI) ships prebuilt binaries;
 # @posthog/cli downloads its binary the first time it runs instead.
