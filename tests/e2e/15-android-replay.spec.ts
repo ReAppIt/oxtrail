@@ -15,18 +15,24 @@ function tab(page: Page, name: string) {
   return page.getByRole("navigation", { name: "Project" }).getByRole("link", { name });
 }
 
-test("posthog-android on an emulator: its screenshots play as a recording", async ({
+test("posthog-android and Sentry's Android SDK on an emulator: a recording, and the failed checkout as one issue", async ({
   page,
   baseURL,
 }) => {
   test.setTimeout(900_000); // the first build downloads Gradle and the SDK's dependencies
   await signIn(page);
   const token = await createProject(page, "Android replay");
+  const shown = await page
+    .getByRole("region", { name: "Sentry DSN" })
+    .locator("code")
+    .textContent();
   await page.getByRole("checkbox", { name: "Record sessions" }).click();
   await expect(page.getByRole("status")).toHaveText("Saved.");
 
   // The emulator reaches the machine running it at 10.0.2.2.
   const port = new URL(baseURL ?? "http://127.0.0.1:8199").port;
+  const dsn = new URL(shown?.trim() ?? "");
+  dsn.host = `10.0.2.2:${port}`;
   execFileSync(
     "./gradlew",
     [
@@ -34,6 +40,7 @@ test("posthog-android on an emulator: its screenshots play as a recording", asyn
       ":app:installDebug",
       `-PoxtrailHost=http://10.0.2.2:${port}`,
       `-PoxtrailToken=${token}`,
+      `-PsentryDsn=${dsn.href}`,
     ],
     { cwd: project, stdio: "inherit", timeout: 840_000 },
   );
@@ -58,4 +65,19 @@ test("posthog-android on an emulator: its screenshots play as a recording", asyn
   await row.getByRole("link").click();
   await expect(page.getByText("posthog-android", { exact: true })).toBeVisible();
   await expect(page.frameLocator(".replay-screen iframe").locator("img").first()).toBeVisible();
+
+  // Both SDKs send the Throwable's own frames, class as module and method as function: one fingerprint.
+  await tab(page, "Errors").click();
+  const issue = page.getByRole("row", { name: /Payment provider unreachable/ });
+  await expect(async () => {
+    await page.reload();
+    await expect(issue.getByRole("cell").first()).toHaveText("2", { timeout: 1_000 });
+  }).toPass({ timeout: 60_000 });
+  await issue.getByRole("link").click();
+  await expect(
+    page.getByRole("heading", { name: "IllegalStateException", exact: true }),
+  ).toBeVisible();
+  await expect(page.getByRole("list", { name: "IllegalStateException stack trace" })).toContainText(
+    "chargeCard",
+  );
 });

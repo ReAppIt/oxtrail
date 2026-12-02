@@ -14,6 +14,10 @@ appId: com.oxtrail.shop.rn
 - tapOn:
     id: "add-to-cart"
 - assertVisible: "2 in your cart."
+# The payment always fails: posthog-react-native and Sentry's React Native SDK both report it.
+- tapOn:
+    id: "check-out"
+- assertVisible: "The payment failed: it was reported."
 - tapOn:
     id: "email"
 - inputText: "react-native-device@example.com"

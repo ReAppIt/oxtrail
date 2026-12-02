@@ -8,6 +8,7 @@
   },
   "dependencies": {
     "@posthog/react-native-plugin": "2.13.1",
+    "@sentry/react-native": "8.36.0",
     "expo": "58.1.0",
     "expo-application": "58.1.2",
     "expo-build-properties": "58.0.12",

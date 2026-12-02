@@ -2,7 +2,7 @@ import PostHog, { PostHogProvider, usePostHog } from "posthog-react-native";
 import { useState } from "react";
 import { Button, KeyboardAvoidingView, StyleSheet, Text, TextInput } from "react-native";
 
-import { addToCart, signIn } from "./src/shop";
+import { addToCart, checkOut, signIn } from "./src/shop";
 
 export default function App({ client }: { client: PostHog }) {
   return (
@@ -15,6 +15,7 @@ export default function App({ client }: { client: PostHog }) {
 function Shop() {
   const posthog = usePostHog();
   const [cart, setCart] = useState(0);
+  const [paymentFailed, setPaymentFailed] = useState(false);
   const [email, setEmail] = useState("");
   const [user, setUser] = useState<string>();
 
@@ -34,6 +35,15 @@ function Shop() {
       <Text accessibilityLiveRegion="polite">
         {cart === 0 ? "Your cart is empty." : `${cart} in your cart.`}
       </Text>
+      <Button
+        testID="check-out"
+        title="Check out"
+        onPress={() => {
+          checkOut(posthog);
+          setPaymentFailed(true);
+        }}
+      />
+      {paymentFailed ? <Text>The payment failed: it was reported.</Text> : null}
       {user ? (
         <Text>Signed in as {user}.</Text>
       ) : (

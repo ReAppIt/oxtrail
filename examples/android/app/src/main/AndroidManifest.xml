@@ -7,6 +7,10 @@
         android:name=".ShopApp"
         android:label="Oxtrail shop"
         android:usesCleartextTraffic="true">
+        <!-- Shop.start starts Sentry with the DSN it is given. -->
+        <meta-data
+            android:name="io.sentry.auto-init"
+            android:value="false" />
         <activity
             android:name=".MainActivity"
             android:exported="true">

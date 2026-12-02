@@ -2,19 +2,24 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:posthog_flutter/posthog_flutter.dart';
+import 'package:sentry_flutter/sentry_flutter.dart';
 
 import 'shop.dart';
 
-// `flutter run --dart-define=OXTRAIL_HOST=… --dart-define=OXTRAIL_TOKEN=phc_…` points the app at your server.
+// `flutter run --dart-define=OXTRAIL_HOST=… --dart-define=OXTRAIL_TOKEN=phc_… --dart-define=SENTRY_DSN=…` points the app at your server.
 const _host = String.fromEnvironment(
   'OXTRAIL_HOST',
   defaultValue: 'http://localhost:8000',
 );
 const _token = String.fromEnvironment('OXTRAIL_TOKEN');
+const _sentryDsn = String.fromEnvironment('SENTRY_DSN');
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await Shop.start(host: _host, token: _token, replay: true);
+  await SentryFlutter.init(
+    (options) => Shop.sentryOptions(options, _sentryDsn),
+  );
   runApp(const PostHogWidget(child: ShopApp()));
 }
 
@@ -41,6 +46,7 @@ class ShopPage extends StatefulWidget {
 class _ShopPageState extends State<ShopPage> {
   final _email = TextEditingController();
   var _cart = 0;
+  var _paymentFailed = false;
   String? _user;
 
   @override
@@ -52,6 +58,11 @@ class _ShopPageState extends State<ShopPage> {
   void _addToCart() {
     setState(() => _cart++);
     unawaited(Shop.addToCart());
+  }
+
+  Future<void> _checkOut() async {
+    await Shop.checkOut();
+    if (mounted) setState(() => _paymentFailed = true);
   }
 
   void _signIn() {
@@ -79,6 +90,15 @@ class _ShopPageState extends State<ShopPage> {
                 child: const Text('Add to cart'),
               ),
               Text(_cart == 0 ? 'Your cart is empty.' : '$_cart in your cart.'),
+              Semantics(
+                identifier: 'check_out',
+                child: FilledButton(
+                  onPressed: _checkOut,
+                  child: const Text('Check out'),
+                ),
+              ),
+              if (_paymentFailed)
+                const Text('The payment failed: it was reported.'),
               if (user != null)
                 Text('Signed in as $user.')
               else ...[

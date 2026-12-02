@@ -1,3 +1,4 @@
+import * as Sentry from "@sentry/react-native";
 import PostHog from "posthog-react-native";
 
 /**
@@ -14,6 +15,11 @@ export function connect(host: string, token: string, { replay = false } = {}) {
   });
 }
 
+/** Starts Sentry for errors only: no session updates, no performance tracing. An empty `dsn` leaves it off. */
+export function startSentry(dsn: string) {
+  Sentry.init({ dsn, enableAutoSessionTracking: false, enableAutoPerformanceTracing: false });
+}
+
 export function addToCart(posthog: PostHog) {
   posthog.capture("add_to_cart", { product: "Oxtrail mug", price: 12 });
   posthog.captureLog({
@@ -23,6 +29,21 @@ export function addToCart(posthog: PostHog) {
   });
 }
 
+/** Always fails, as the payment provider is down: the failure goes to PostHog and to Sentry. */
+export function checkOut(posthog: PostHog) {
+  try {
+    chargeCard();
+  } catch (error) {
+    posthog.captureException(error);
+    Sentry.captureException(error);
+  }
+}
+
 export function signIn(posthog: PostHog, email: string) {
   posthog.identify(email, { email });
+}
+
+/** Stands for a payment provider that is down. */
+function chargeCard(): never {
+  throw new Error("Payment provider unreachable");
 }

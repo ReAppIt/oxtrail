@@ -16,13 +16,30 @@ function tab(page: Page, name: string) {
   return page.getByRole("navigation", { name: "Project" }).getByRole("link", { name });
 }
 
-test("posthog-ios on a simulator: its events, its log, and its screenshots as a recording", async ({
+/** Opens the Errors tab's issue of the failed checkout whose latest report came from `library`. */
+async function openPaymentIssue(page: Page, library: string) {
+  await tab(page, "Errors").click();
+  const issue = page
+    .getByRole("row")
+    .filter({ hasText: "Payment provider unreachable" })
+    .filter({ hasText: library });
+  await expect(async () => {
+    await page.reload();
+    await expect(issue).toBeVisible({ timeout: 1_000 });
+  }).toPass({ timeout: 60_000 });
+  await expect(issue.getByRole("cell").first()).toHaveText("1");
+  await issue.getByRole("link").click();
+}
+
+test("posthog-ios and sentry-cocoa on a simulator: events, a log, a recording and the failed checkout", async ({
   page,
   baseURL,
 }) => {
   test.setTimeout(1_200_000); // a cold build, and Maestro installing its driver on a fresh simulator
   await signIn(page);
   const token = await createProject(page, "iOS replay");
+  const dsn =
+    (await page.getByRole("region", { name: "Sentry DSN" }).locator("code").textContent()) ?? "";
   await page.getByRole("checkbox", { name: "Record sessions" }).click();
   await expect(page.getByRole("status")).toHaveText("Saved.");
 
@@ -58,6 +75,8 @@ test("posthog-ios on a simulator: its events, its log, and its screenshots as a 
       `OXTRAIL_HOST=${baseURL ?? "http://127.0.0.1:8199"}`,
       "-e",
       `OXTRAIL_TOKEN=${token}`,
+      "-e",
+      `SENTRY_DSN=${dsn.trim()}`,
       "maestro/shop.yaml",
     ],
     { cwd: example, stdio: "inherit", timeout: 600_000 },
@@ -78,4 +97,15 @@ test("posthog-ios on a simulator: its events, its log, and its screenshots as a 
   await row.getByRole("link").click();
   await expect(page.locator("dt:text-is('Sent by') + dd")).toHaveText("posthog-ios");
   await expect(page.frameLocator(".replay-screen iframe").locator("img").first()).toBeVisible();
+
+  // sentry-cocoa types the error by its domain and sends no exception frames; posthog-ios sends the call stack: two issues.
+  await openPaymentIssue(page, "posthog-ios");
+  await expect(page.getByRole("heading", { name: "PaymentError", exact: true })).toBeVisible();
+  await expect(page.getByRole("list", { name: "PaymentError stack trace" })).toContainText(
+    "checkOut",
+  );
+  await openPaymentIssue(page, "sentry.cocoa");
+  await expect(
+    page.getByRole("heading", { name: "ShopFeatures.PaymentError", exact: true }),
+  ).toBeVisible();
 });

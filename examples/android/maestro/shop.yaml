@@ -6,6 +6,10 @@ appId: com.oxtrail.shop
 - tapOn: "Add to cart"
 - tapOn: "Add to cart"
 - assertVisible: "2 in your cart."
+# The payment provider is down: posthog-android and Sentry's Android SDK report it.
+- tapOn:
+    id: "check_out"
+- assertVisible: "The payment failed: it was reported."
 - tapOn:
     id: "email"
 - inputText: "android-device@example.com"

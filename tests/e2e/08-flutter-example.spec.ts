@@ -1,23 +1,49 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { expect } from "@playwright/test";
+import { type Page, expect } from "@playwright/test";
 
 import { createProject, signIn, waitForEvent, test } from "./admin.ts";
 
 test.skip(!!spawnSync("flutter", ["--version"]).error, "needs Flutter on the PATH");
 
-test("posthog_flutter: events and the identified person show in the dashboard", async ({
+/** Opens the Errors tab's issue of the failed checkout whose latest report came from `library`. */
+async function openPaymentIssue(page: Page, library: string) {
+  await page
+    .getByRole("navigation", { name: "Project" })
+    .getByRole("link", { name: "Errors" })
+    .click();
+  const issue = page
+    .getByRole("row")
+    .filter({ hasText: "Payment provider unreachable" })
+    .filter({ hasText: library });
+  await expect(async () => {
+    await page.reload();
+    await expect(issue).toBeVisible({ timeout: 1_000 });
+  }).toPass({ timeout: 30_000 });
+  await expect(issue.getByRole("cell").first()).toHaveText("1");
+  await issue.getByRole("link").click();
+}
+
+test("posthog_flutter and sentry_flutter: events, the identified person and the failed checkout show in the dashboard", async ({
   page,
   baseURL,
 }) => {
   test.setTimeout(300_000); // the first run fetches packages and compiles the test
   await signIn(page);
   const token = await createProject(page, "Flutter example");
+  const dsn =
+    (await page.getByRole("region", { name: "Sentry DSN" }).locator("code").textContent()) ?? "";
 
   const run = Date.now().toString(36);
   execFileSync("flutter", ["test", "test/shop_runner_test.dart"], {
     cwd: fileURLToPath(new URL("../../examples/flutter/", import.meta.url)),
-    env: { ...process.env, OXTRAIL_HOST: baseURL, OXTRAIL_TOKEN: token, RUN_ID: run },
+    env: {
+      ...process.env,
+      OXTRAIL_HOST: baseURL,
+      OXTRAIL_TOKEN: token,
+      SENTRY_DSN: dsn.trim(),
+      RUN_ID: run,
+    },
     stdio: "pipe",
     timeout: 240_000,
   });
@@ -33,4 +59,13 @@ test("posthog_flutter: events and the identified person show in the dashboard", 
   await page.getByRole("link", { name: email }).first().click();
   await expect(page.getByRole("heading", { name: email })).toBeVisible();
   await expect(page.getByText("Identified")).toBeVisible();
+
+  // Under flutter_test the two traces differ below the tap (async gaps, test_api's Chain.capture): two issues.
+  for (const library of ["posthog-flutter", "sentry.dart"]) {
+    await openPaymentIssue(page, library);
+    await expect(page.getByRole("heading", { name: "PaymentFailure", exact: true })).toBeVisible();
+    await expect(page.getByRole("list", { name: "PaymentFailure stack trace" })).toContainText(
+      "Shop._chargeCard",
+    );
+  }
 });

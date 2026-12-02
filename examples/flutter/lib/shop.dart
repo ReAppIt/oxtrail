@@ -1,6 +1,7 @@
 import 'package:posthog_flutter/posthog_flutter.dart';
+import 'package:sentry_flutter/sentry_flutter.dart';
 
-/// What the shop sends to Oxtrail, through posthog_flutter as any app would use it.
+/// What the shop sends to Oxtrail, through posthog_flutter and sentry_flutter as any app would use them.
 class Shop {
   /// With `replay`, the app records screenshots when the project's remote config asks it to
   /// (Android and iOS only; the app must sit under a [PostHogWidget]).
@@ -21,6 +22,16 @@ class Shop {
     return Posthog().setup(config);
   }
 
+  /// Sentry's options for the shop, errors only; an empty [dsn] leaves Sentry off.
+  static void sentryOptions(SentryFlutterOptions options, String dsn) {
+    options
+      ..dsn = dsn
+      // No session updates, and no ANR or app hang reports from a slow emulator.
+      ..enableAutoSessionTracking = false
+      ..anrEnabled = false
+      ..enableAppHangTracking = false;
+  }
+
   /// The log goes out on Android and iOS; posthog_flutter's Dart client drops it.
   static Future<void> addToCart() async {
     await Posthog().capture(
@@ -33,8 +44,31 @@ class Shop {
     );
   }
 
+  /// Always fails, as the payment provider is down; completes once PostHog and Sentry have the error.
+  static Future<void> checkOut() async {
+    try {
+      _chargeCard();
+    } on PaymentFailure catch (error, stackTrace) {
+      await Future.wait([
+        Posthog().captureException(error: error, stackTrace: stackTrace),
+        Sentry.captureException(error, stackTrace: stackTrace),
+      ]);
+    }
+  }
+
   static Future<void> signIn(String email) =>
       Posthog().identify(userId: email, userProperties: {'email': email});
 
   static Future<void> flush() => Posthog().flush();
+
+  /// Stands for a payment provider that is down.
+  static Never _chargeCard() => throw const PaymentFailure();
+}
+
+/// What the payment provider answers when it is down.
+class PaymentFailure implements Exception {
+  const PaymentFailure();
+
+  @override
+  String toString() => 'Payment provider unreachable';
 }
