@@ -121,7 +121,7 @@ answer, which the MCP server shows the agent as the tool's error. The text, one 
   project's group types.
 - `event_property_values` (`event_name`, `property_name`) and `entity_property_values` (`entity`,
   `property_name`): the 25 most common values (each cut to 200 characters) with their counts, among the newest
-  20,000 events of the project, persons, or groups of the type.
+  20,000 events of that name, persons, or groups of the type.
 - `action_properties` and `action_property_values` are refused: Oxtrail has no actions yet.
 
 ## Differences from PostHog

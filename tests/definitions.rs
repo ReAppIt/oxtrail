@@ -653,3 +653,52 @@ async fn read_taxonomy_answers_the_mcp_servers_data_schema_reads() {
         );
     }
 }
+
+/// An event's values come from its own newest events, however many others arrived after them.
+#[tokio::test]
+async fn property_values_read_the_newest_events_of_the_name() {
+    let setup = Setup::new().await;
+    let rows: Vec<(&str, String)> = ["late", "broken", "late"]
+        .iter()
+        .map(|reason| ("refund", json!({ "reason": reason }).to_string()))
+        .chain((0..20_001).map(|n| ("$pageview", json!({ "reason": n % 2 }).to_string())))
+        .collect();
+    for (at, chunk) in rows.chunks(500).enumerate() {
+        let values: Vec<String> = (0..chunk.len())
+            .map(|row| {
+                let first = row * 4 + 2;
+                format!(
+                    "(?{first}, ?1, ?{}, 'alice', ?{}, ?{}, ?{})",
+                    first + 1,
+                    first + 2,
+                    first + 2,
+                    first + 3
+                )
+            })
+            .collect();
+        let mut statement = toasty::sql::statement(format!(
+            "INSERT INTO events (uuid, project_id, event, distinct_id, timestamp_ms, received_at_ms, \
+             properties) VALUES {}",
+            values.join(", ")
+        ))
+        .bind(setup.project.as_bytes().to_vec());
+        for (row, (event, properties)) in chunk.iter().enumerate() {
+            statement = statement
+                .bind(uuid::Uuid::now_v7().as_bytes().to_vec())
+                .bind(event.to_string())
+                .bind(T0 + (at * 500 + row) as i64)
+                .bind(properties.clone());
+        }
+        statement.exec(&mut setup.db.clone()).await.unwrap();
+    }
+    let values = setup
+        .taxonomy(json!({ "kind": "event_property_values", "event_name": "refund", "property_name": "reason" }))
+        .await;
+    assert!(
+        values["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("\"refund\" events (with how many had each):\n- late (2)\n- broken (1)"),
+        "{values}"
+    );
+}

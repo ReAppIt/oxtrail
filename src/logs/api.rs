@@ -27,6 +27,8 @@ const MAX_LIMIT: i64 = 2_000;
 const MAX_OFFSET: usize = i64::MAX as usize;
 /// The newest lines of a range that attribute names and values are read from.
 const SAMPLE: i64 = 20_000;
+/// The newest lines of a range, matching the request's filters, that attribute values are looked for in.
+const WINDOW: i64 = if cfg!(test) { 30 } else { 200_000 };
 /// A body search over a range longer than this, in µs, scans the table: past it, that's the cheaper read.
 const SCAN_AFTER_US: i64 = 6 * 3_600_000_000;
 
@@ -720,9 +722,9 @@ fn sample(columns: &str, condition: &str) -> String {
     )
 }
 
-/// An attribute's values in the newest [`SAMPLE`] lines of the range that have one matching `?value=`,
-/// most frequent first. The resource's `service.name` in a range without an end: every service seen
-/// since it began, newest first.
+/// An attribute's values in the newest [`SAMPLE`] lines that have one matching `?value=`, among the newest
+/// [`WINDOW`] lines of the range, most frequent first. The resource's `service.name` in a range without
+/// an end: every service seen since it began, newest first.
 async fn values(
     _: CurrentUser,
     State(state): State<AppState>,
@@ -736,9 +738,28 @@ async fn values(
     let Some(key) = params.key.clone() else {
         return bad_request("key is required");
     };
+    match value_counts(&state.db, project.id, &params, &key).await {
+        Ok(rows) => {
+            let results: Vec<Value> = rows
+                .iter()
+                .map(|row| json!({ "id": row.text(0), "name": row.text(0), "count": row.int(1) }))
+                .collect();
+            Json(json!({ "results": results, "refreshing": false })).into_response()
+        }
+        Err(response) => response,
+    }
+}
+
+/// [`values`]' rows: each value and its count; a refused or failed read as its response.
+async fn value_counts(
+    db: &toasty::Db,
+    project: uuid::Uuid,
+    params: &ListParams,
+    key: &str,
+) -> Result<Vec<Row>, Response> {
     let filters = params.filters();
     let (_, kind) = params.column();
-    let mut sql = Sql::new(project.id);
+    let mut sql = Sql::new(project);
     let span = bounds(filters.date_range.as_ref(), "-1h");
     let limit = params.limit.unwrap_or(100).clamp(1, 1_000);
     let offset = params.offset.unwrap_or(0).min(MAX_OFFSET);
@@ -773,10 +794,8 @@ async fn values(
         )
     } else if services {
         // `log_resources` can't bound the end of a range: count the lines, by the indexed column.
-        let condition = match conditions(&mut sql, &filters, span, true, None) {
-            Ok(condition) => condition,
-            Err(refusal) => return refusal.into_response(),
-        };
+        let condition = conditions(&mut sql, &filters, span, true, None)
+            .map_err(IntoResponse::into_response)?;
         let search = search(&mut sql, "l.service_name");
         format!(
             "SELECT l.service_name, CAST(count(*) AS INTEGER) FROM log_records l \
@@ -784,15 +803,22 @@ async fn values(
              GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT {limit} OFFSET {offset}"
         )
     } else {
-        let property = match sql.property(kind, &key) {
-            Ok(property) => property,
-            Err(problem) => return bad_request(problem.0),
-        };
+        let property = sql
+            .property(kind, key)
+            .map_err(|problem| bad_request(problem.0))?;
         let text = property.text();
-        let condition = match conditions(&mut sql, &filters, span, true, None) {
-            Ok(condition) => condition,
-            Err(refusal) => return refusal.into_response(),
-        };
+        let mut first = Sql::new(project);
+        let condition = conditions(&mut first, &filters, span, true, None)
+            .map_err(IntoResponse::into_response)?;
+        let from = first
+            .binds
+            .query(db, &window_start(&condition), &[Type::I64])
+            .await
+            .map_err(unavailable)?
+            .first()
+            .map_or(span.0, |row| row.int(0));
+        let condition = conditions(&mut sql, &filters, (from, span.1), true, None)
+            .map_err(IntoResponse::into_response)?;
         let search = search(&mut sql, &text);
         let lines = sample(
             &format!("{text} AS v"),
@@ -803,20 +829,20 @@ async fn values(
              GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT {limit} OFFSET {offset}"
         )
     };
-    match sql
-        .binds
-        .query(&state.db, &statement, &[Type::String, Type::I64])
+    sql.binds
+        .query(db, &statement, &[Type::String, Type::I64])
         .await
-    {
-        Ok(rows) => {
-            let results: Vec<Value> = rows
-                .iter()
-                .map(|row| json!({ "id": row.text(0), "name": row.text(0), "count": row.int(1) }))
-                .collect();
-            Json(json!({ "results": results, "refreshing": false })).into_response()
-        }
-        Err(problem) => unavailable(problem),
-    }
+        .map_err(unavailable)
+}
+
+/// The time of the [`WINDOW`]th newest line matching `condition`, read from the time index alone; no row
+/// when the range holds fewer.
+fn window_start(condition: &str) -> String {
+    format!(
+        "SELECT l.timestamp_us FROM log_records l WHERE {condition} \
+         ORDER BY l.timestamp_us DESC, l.uuid DESC LIMIT 1 OFFSET {}",
+        WINDOW - 1
+    )
 }
 
 async fn has_logs(
@@ -834,5 +860,113 @@ async fn has_logs(
         Ok(rows) => Json(json!({ "hasLogs": rows.first().is_some_and(|row| row.int(0) > 0) }))
             .into_response(),
         Err(problem) => unavailable(problem),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INDEX: &str = "COVERING INDEX index_log_records_by_project_id_and_timestamp_us_and_uuid_and_severity_text_and_service_name";
+
+    fn params(key: &str, date_range: Value, services: &[&str], value: &str) -> ListParams {
+        ListParams {
+            attribute_type: None,
+            search: None,
+            key: Some(key.to_owned()),
+            value: Some(value.to_owned()),
+            limit: None,
+            offset: None,
+            date_range: Some(date_range.to_string()),
+            date_from: None,
+            date_to: None,
+            service_names: Some(json!(services).to_string()),
+        }
+    }
+
+    /// The window's start is read from the time index alone, in its order.
+    #[tokio::test]
+    async fn the_window_starts_by_the_index_alone() {
+        let db = crate::db::open("turso::memory:").await.unwrap();
+        let mut sql = Sql::new(uuid::Uuid::nil());
+        let filters = Filters {
+            service_names: Some(vec!["checkout".to_owned()]),
+            ..Filters::default()
+        };
+        let condition = conditions(&mut sql, &filters, (0, 1), true, None).unwrap();
+        let plan = sql.binds.plan(&db, &window_start(&condition)).await;
+        assert!(plan.iter().any(|step| step.contains(INDEX)), "{plan:?}");
+        assert!(!plan.iter().any(|step| step.contains("B-TREE")), "{plan:?}");
+    }
+
+    /// Values come from the newest [`WINDOW`] lines of the range at the request's services, never older.
+    #[tokio::test]
+    async fn values_are_looked_for_in_the_newest_lines_of_the_range() {
+        let mut db = crate::db::open("turso::memory:").await.unwrap();
+        let project = uuid::Uuid::now_v7();
+        let now = jiff::Timestamp::now().as_microsecond();
+        let minute = 60_000_000;
+        let lines = (0..10)
+            .map(|at| ("a", now - 50 * minute + at, json!({ "k": "old" })))
+            .chain((0..30).map(|at| {
+                let k = if at < 5 {
+                    json!({ "k": "new" })
+                } else {
+                    json!({})
+                };
+                ("a", now - 40 * minute + at, k)
+            }))
+            .chain((0..30).map(|at| ("b", now - 30 * minute + at, json!({ "k": "b" }))));
+        for (service, at, attributes) in lines {
+            toasty::sql::statement(
+                "INSERT INTO log_records (uuid, project_id, timestamp_us, observed_us, body, severity_text, \
+                 severity_number, service_name, attributes, resource_attributes, resource_fingerprint, \
+                 instrumentation_scope, event_name, trace_id, span_id) \
+                 VALUES (?1, ?2, ?3, ?3, '', 'info', 9, ?4, ?5, '{}', '', '', '', '', '')",
+            )
+            .bind(uuid::Uuid::now_v7().as_bytes().to_vec())
+            .bind(project.as_bytes().to_vec())
+            .bind(at)
+            .bind(service.to_owned())
+            .bind(attributes.to_string())
+            .exec(&mut db)
+            .await
+            .unwrap();
+        }
+        let iso = |ago: i64| iso(now - ago * minute);
+        let hour = json!({ "date_from": "-1h" });
+        let cases = [
+            (params("k", hour.clone(), &[], ""), vec![("b", 30)]),
+            (params("k", hour.clone(), &["a"], ""), vec![("new", 5)]),
+            (params("k", hour.clone(), &["a"], "OLD"), vec![]),
+            (
+                params(
+                    "k",
+                    json!({ "date_from": "-1h", "date_to": iso(35) }),
+                    &[],
+                    "",
+                ),
+                vec![("new", 5)],
+            ),
+            (
+                params(
+                    "k",
+                    json!({ "date_from": "-1h", "date_to": iso(45) }),
+                    &[],
+                    "",
+                ),
+                vec![("old", 10)],
+            ),
+        ];
+        for (at, (params, expected)) in cases.iter().enumerate() {
+            let rows = value_counts(&db, project, params, "k").await.unwrap();
+            let counts: Vec<(String, i64)> =
+                rows.iter().map(|row| (row.text(0), row.int(1))).collect();
+            let expected: Vec<(String, i64)> = expected
+                .iter()
+                .map(|(value, count)| (value.to_string(), *count))
+                .collect();
+            assert_eq!(counts, expected, "case {at}");
+        }
     }
 }

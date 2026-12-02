@@ -502,13 +502,22 @@ async fn persons_with_search_and_detail() {
     );
 }
 
-/// Every page of `path` (`?` already in it) at `limit` a page, followed through `next`: the event ids.
+/// Every page of `path` (`?` already in it) at `limit` a page, followed through `next` as returned, which
+/// keeps every parameter but the cursor: the event ids.
 async fn all_pages(setup: &Setup, path: &str, limit: usize) -> Vec<String> {
+    let params = |path: &str| -> Vec<(String, String)> {
+        let query = path.split_once('?').map_or("", |(_, query)| query);
+        form_urlencoded::parse(query.as_bytes())
+            .into_owned()
+            .filter(|(key, _)| key != "cursor")
+            .collect()
+    };
+    let first = format!("{path}&limit={limit}");
     let mut ids = Vec::new();
-    let mut next = Some(path.to_owned());
+    let mut next = Some(first.clone());
     while let Some(path) = next {
-        // `next` doesn't carry the limit.
-        let page = setup.get(&format!("{path}&limit={limit}")).await;
+        assert_eq!(params(&path), params(&first), "{path}");
+        let page = setup.get(&path).await;
         let results = page["results"].as_array().unwrap();
         assert!(results.len() <= limit);
         ids.extend(
@@ -596,17 +605,19 @@ async fn a_persons_events_across_their_distinct_ids() {
             );
         }
     }
-    let theirs = setup
+    let user = setup
         .get(&format!(
-            "/api/projects/{id}/events/?person_id={person}&limit=2"
+            "/api/projects/{id}/events/?distinct_id=user-1&limit=500"
         ))
         .await;
-    assert!(
-        theirs["next"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("person_id={person}"))
-    );
+    let user: Vec<String> = user["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["id"].as_str().unwrap().to_owned())
+        .collect();
+    let path = format!("/api/projects/{id}/events/?distinct_id=user-1");
+    assert_eq!(all_pages(&setup, &path, 1).await, user);
     let nobody = setup
         .get(&format!(
             "/api/projects/{id}/events/?person_id={}",

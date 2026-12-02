@@ -35,7 +35,19 @@ test("a funnel and a retention grid, saved onto a dashboard", async ({ page, bas
     .getByRole("navigation", { name: "Insights" })
     .getByRole("link", { name: "Funnels" })
     .click();
+  // The page opens on one step and calculates nothing until there are two.
+  const twoSteps = page.getByText("Funnels require at least two steps before calculating.");
+  await expect(twoSteps).toBeVisible();
+  await expect(page.getByLabel("Step 1")).toHaveValue("$pageview");
+  await expect(page.getByLabel("Date range")).toHaveValue("-7d");
+  await page.getByRole("button", { name: "Add step" }).click();
+  await expect(page.getByRole("heading", { name: "$pageview → $pageview" })).toBeVisible();
+  await expect(twoSteps).toBeHidden();
+  await page.getByRole("button", { name: "Remove step 2" }).click();
+  await expect(twoSteps).toBeVisible();
+  await expect(page.getByRole("button", { name: /^Remove step/ })).toHaveCount(0);
   await page.getByLabel("Step 1").selectOption("$identify");
+  await page.getByRole("button", { name: "Add step" }).click();
   await page.getByLabel("Step 2").selectOption("order_placed");
   const funnel = page.getByRole("region", { name: "Funnel" });
   await expect(funnel.getByRole("row", { name: /^2\. order_placed/ })).toContainText("100%");

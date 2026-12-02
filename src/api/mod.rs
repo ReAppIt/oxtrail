@@ -6,7 +6,7 @@ mod insights;
 pub(crate) mod rows;
 pub(crate) mod taxonomy;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, RawQuery, State};
 use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
@@ -522,12 +522,14 @@ struct EventFilters {
 }
 
 /// Newest first. A person filter covers every distinct ID merged into that person, each read on its own
-/// ([`PERSON_BRANCHES`] to a statement, merged here) up to [`PERSON_IDS`] of them.
+/// ([`PERSON_BRANCHES`] to a statement, merged here) up to [`PERSON_IDS`] of them. `next` is the request
+/// with every parameter it had and a new `cursor`.
 async fn list_events(
     _: CurrentUser,
     State(state): State<AppState>,
     Path(project): Path<String>,
     Query(filters): Query<EventFilters>,
+    RawQuery(raw): RawQuery,
 ) -> Response {
     let project = match find_project(&state, &project).await {
         Ok(project) => project,
@@ -648,21 +650,9 @@ async fn list_events(
     let next = has_more.then(|| {
         let last = &rows[limit - 1];
         let mut query = form_urlencoded::Serializer::new(String::new());
+        let given = form_urlencoded::parse(raw.as_deref().unwrap_or_default().as_bytes());
+        query.extend_pairs(given.filter(|(key, _)| key != "cursor"));
         query.append_pair("cursor", &format!("{}_{}", last.int(3), last.uuid(0)));
-        for (key, value) in [
-            ("event", &filters.event),
-            ("distinct_id", &filters.distinct_id),
-            ("after", &filters.after),
-            ("before", &filters.before),
-            ("properties", &filters.properties),
-        ] {
-            if let Some(value) = value {
-                query.append_pair(key, value);
-            }
-        }
-        if let Some(person) = filters.person_id {
-            query.append_pair("person_id", &person.to_string());
-        }
         format!(
             "/api/projects/{}/events/?{}",
             project.number,

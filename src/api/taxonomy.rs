@@ -335,20 +335,17 @@ async fn event_values(
     let event_bind = sql.binds.text(event);
     let statement = format!(
         "SELECT CAST(substr({value}, 1, {VALUE_CHARS}) AS TEXT), CAST(count(*) AS INTEGER) \
-         FROM (SELECT event, properties FROM events WHERE project_id = ?1 \
-         ORDER BY timestamp_ms DESC LIMIT {SAMPLE}) e \
-         WHERE e.event = {event_bind} AND {value} IS NOT NULL \
-         GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT {VALUES}"
+         FROM (SELECT properties FROM events WHERE project_id = ?1 AND event = {event_bind} \
+         ORDER BY timestamp_ms DESC, uuid DESC LIMIT {SAMPLE}) e \
+         WHERE {value} IS NOT NULL GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT {VALUES}"
     );
     let values = sample(state, sql, &statement).await?;
     Ok(if values.is_empty() {
-        format!(
-            "None of the newest {SAMPLE} events of this project is a \"{event}\" with \"{property}\" set."
-        )
+        format!("None of the newest {SAMPLE} \"{event}\" events has \"{property}\" set.")
     } else {
         format!(
             "Values of \"{property}\" on \"{event}\" events, the most common first, from the newest {SAMPLE} \
-             events of this project (with how many had each):\n{values}"
+             \"{event}\" events (with how many had each):\n{values}"
         )
     })
 }

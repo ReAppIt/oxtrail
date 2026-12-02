@@ -38,14 +38,14 @@ function parseSteps(value: unknown) {
   const steps = Array.isArray(value)
     ? value.filter((step): step is string => typeof step === "string").slice(0, MAX_STEPS)
     : [];
-  return steps.length >= 2 ? steps : ["$pageview", ""];
+  return steps.length > 0 ? steps : ["$pageview"];
 }
 
 export const Route = createFileRoute("/_app/project/$projectId/insights/funnels")({
   head: () => ({ meta: [{ title: "Funnels · Oxtrail" }] }),
   validateSearch: (search: Record<string, unknown>): FunnelSearch => ({
     steps: parseSteps(search.steps),
-    range: oneOf(RANGES, search.range, "-30d"),
+    range: oneOf(RANGES, search.range, "-7d"),
     window: oneOf(WINDOWS, search.window, "14 day"),
     order: oneOf(ORDERS, search.order, "ordered"),
     breakdown:
@@ -154,7 +154,7 @@ function Funnels() {
                 ))}
               </NativeSelect>
             </div>
-            {search.steps.length > 2 ? (
+            {search.steps.length > 1 ? (
               <Button
                 variant="outline"
                 onClick={() =>
@@ -170,7 +170,7 @@ function Funnels() {
           <div>
             <Button
               variant="outline"
-              onClick={() => update((previous) => ({ steps: [...previous.steps, ""] }))}
+              onClick={() => update((previous) => ({ steps: [...previous.steps, "$pageview"] }))}
             >
               Add step
             </Button>
@@ -184,7 +184,7 @@ function Funnels() {
           <NativeSelect
             id="range"
             value={search.range}
-            onChange={(change) => update({ range: oneOf(RANGES, change.target.value, "-30d") })}
+            onChange={(change) => update({ range: oneOf(RANGES, change.target.value, "-7d") })}
             className="w-40"
           >
             {RANGES.map(([value, name]) => (
