@@ -464,15 +464,14 @@ pub async fn run(
     })
 }
 
-/// The `events` columns a statement over a [`union`] reads: `outside` is the SQL around it, and
-/// `uuid` whether it orders by `e.uuid`. Without `e.properties` the branches read only the event index.
+/// The `events` columns a statement over a [`union`] reads: those `outside` (the SQL around it) names, and
+/// `e.uuid` when `uuid`. It reads only the event index unless `outside` names a column the index lacks.
 pub(super) fn event_columns(outside: &str, uuid: bool) -> String {
     let mut read = String::from("e.project_id, e.event, e.distinct_id, e.timestamp_ms");
-    if uuid {
-        read += ", e.uuid";
-    }
-    if outside.contains("e.properties") {
-        read += ", e.properties";
+    for column in ["uuid", "received_at_ms", "properties", "ip"] {
+        if (uuid && column == "uuid") || outside.contains(&format!("e.{column}")) {
+            read += &format!(", e.{column}");
+        }
     }
     read
 }
@@ -829,5 +828,38 @@ mod tests {
             })
             .count();
         assert_eq!(seeks, 2, "one per distinct name: {plan:?}");
+    }
+
+    /// A statement over the union may name any `events` column: one the branches miss fails here.
+    #[tokio::test]
+    async fn the_union_has_every_column_a_statement_names() {
+        let db = crate::db::open("turso::memory:").await.unwrap();
+        let schema = Sql::new(uuid::Uuid::nil())
+            .binds
+            .query(
+                &db,
+                "SELECT sql FROM sqlite_schema WHERE name = 'events' AND ?1 IS NOT NULL",
+                &[Type::String],
+            )
+            .await
+            .unwrap();
+        let schema = schema[0].text(0);
+        let (_, list) = schema.split_once('(').unwrap();
+        let columns: Vec<&str> = list
+            .split(',')
+            .filter_map(|part| part.trim().strip_prefix('"')?.split('"').next())
+            .collect();
+        assert!(columns.len() >= 8, "{schema}");
+        for column in columns {
+            let mut sql = Sql::new(uuid::Uuid::nil());
+            let in_range = format!("e.timestamp_ms >= {}", sql.binds.int(0));
+            let outside = format!("e.{column}");
+            let events = union(&mut sql, &["a"], &event_columns(&outside, false), &in_range);
+            let statement = format!("EXPLAIN QUERY PLAN SELECT {outside} FROM {events}");
+            let types = [Type::I64, Type::I64, Type::I64, Type::String];
+            if let Err(error) = sql.binds.query(&db, &statement, &types).await {
+                panic!("{column}: {error}");
+            }
+        }
     }
 }

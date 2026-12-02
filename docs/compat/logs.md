@@ -57,7 +57,8 @@ of event filters), `sessionId` (any of PostHog's session keys, in attributes or 
 | `GET has_logs/` | `{hasLogs}` |
 
 `attributes/` reads the newest 20,000 lines of the range, so a name seen only in older lines is left out. `values/`
-reads the newest 20,000 lines of the range that have the key (and contain `value`), and counts within them.
+looks in the newest 200,000 lines of the range from the `serviceNames` asked for, reads the newest 20,000 of them
+that have the key (and contain `value`), and counts within those; a value only in older lines is left out.
 `values/?key=service.name&attribute_type=resource` lists every service whose resource was seen since the range
 began, most recently seen first, each with `count` 0, narrowed by `value` and `serviceNames`; a range with an end
 (`date_to`) counts its lines by service instead, most frequent first.
