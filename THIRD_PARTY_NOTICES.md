@@ -39,6 +39,9 @@ filters (`posthog/session_recordings/queries/`). `src/geoip.rs` adapts the GeoIP
 `nodejs/src/ingestion/common/groups/`, `nodejs/src/common/groups/group-type-manager.ts`): type indexes,
 `$group_<index>` and `$groupidentify`'s updates. `src/groups/api.rs` adapts the groups API
 (`products/groups/backend/`): its routes, their validation and messages.
+`apps/app/src/components/live-tail.tsx` adapts the logs viewer's live tail
+(`products/logs/frontend/components/LogsViewer/data/logsViewerDataLogic.ts`): its poll interval and back-off, the
+250-line cap, the merge by uuid and newest first, and what stops it.
 Nothing comes from
 PostHog's `ee/` directory, which is not under this license.
 

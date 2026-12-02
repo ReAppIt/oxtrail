@@ -217,7 +217,8 @@ from PostHog's own capture and flags services. Persons (`$identify`, aliases,
 `$groupidentify`; [`docs/compat/groups.md`](docs/compat/groups.md)). `$exception` events and
 Sentry errors are grouped into issues as PostHog groups them
 ([`docs/compat/errors.md`](docs/compat/errors.md)), and logs are kept as PostHog's
-logs intake keeps them ([`docs/compat/logs.md`](docs/compat/logs.md)).
+logs intake keeps them ([`docs/compat/logs.md`](docs/compat/logs.md)); the Logs tab
+tails them live, polling with PostHog's `liveLogsCheckpoint`.
 Recordings are summed per session as PostHog's replay ingestion sums them
 ([`docs/compat/replay.md`](docs/compat/replay.md)).
 

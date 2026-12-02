@@ -5,6 +5,7 @@ pub mod api;
 
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::sync::{Mutex, PoisonError};
 
 use axum::body::Bytes;
 use axum::extract::{Query, State};
@@ -33,6 +34,81 @@ const ATTRIBUTE_OVERHEAD_BYTES: usize = 64;
 const ROWS_PER_TRANSACTION: usize = 1_000;
 /// Timestamps further than this from now are replaced by the time received.
 const MAX_SKEW_US: i64 = 24 * 3_600 * 1_000_000;
+
+/// The arrival times handed out, and those of each project's requests not all stored yet.
+static ARRIVALS: Mutex<Arrivals> = Mutex::new(Arrivals {
+    last_us: 0,
+    pending: BTreeMap::new(),
+});
+
+struct Arrivals {
+    /// The latest time handed out, so that times never go back when the clock does.
+    last_us: i64,
+    /// `(project, observed_us)` → how many requests with that time are still being stored.
+    pending: BTreeMap<(uuid::Uuid, i64), usize>,
+}
+
+impl Arrivals {
+    fn lock() -> std::sync::MutexGuard<'static, Self> {
+        ARRIVALS.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn now(&mut self) -> i64 {
+        self.last_us = self.last_us.max(jiff::Timestamp::now().as_microsecond());
+        self.last_us
+    }
+}
+
+/// A request's logs from arrival until stored or dropped; its time is their `observed_us`.
+pub(crate) struct Arrival {
+    project: uuid::Uuid,
+    pub(crate) observed_us: i64,
+}
+
+impl Arrival {
+    pub(crate) fn new(project: uuid::Uuid) -> Self {
+        let mut arrivals = Arrivals::lock();
+        let observed_us = arrivals.now();
+        *arrivals.pending.entry((project, observed_us)).or_default() += 1;
+        Self {
+            project,
+            observed_us,
+        }
+    }
+}
+
+impl Drop for Arrival {
+    fn drop(&mut self) {
+        let mut arrivals = Arrivals::lock();
+        let key = (self.project, self.observed_us);
+        if let Some(count) = arrivals.pending.get_mut(&key) {
+            *count -= 1;
+            if *count == 0 {
+                arrivals.pending.remove(&key);
+            }
+        }
+    }
+}
+
+/// PostHog's `live_logs_checkpoint`: every log of `project` observed before it is stored. Take it
+/// before reading, and the read sees them all; later arrivals are observed at it or after.
+pub(crate) fn checkpoint(project: uuid::Uuid) -> i64 {
+    let mut arrivals = Arrivals::lock();
+    let earliest = arrivals
+        .pending
+        .range((project, i64::MIN)..=(project, i64::MAX))
+        .next()
+        .map(|((_, observed_us), _)| *observed_us);
+    earliest.unwrap_or_else(|| arrivals.now())
+}
+
+/// The lowest v7 uuid of the millisecond `us` falls in; rows observed at `us` or later sort at or above it.
+pub(crate) fn first_uuid_at(us: i64) -> uuid::Uuid {
+    let millis = u64::try_from(us.div_euclid(1_000)).unwrap_or(0);
+    let mut bytes = [0; 16];
+    bytes[..6].copy_from_slice(&millis.to_be_bytes()[2..]);
+    uuid::Uuid::from_bytes(bytes)
+}
 
 pub fn routes() -> Router<AppState> {
     let cors = CorsLayer::new()
@@ -362,6 +438,12 @@ fn rows(
     now_us: i64,
 ) -> Result<Rows, Refusal> {
     let mut rows = Rows::default();
+    // Uuids from the arrival time, never earlier, which `first_uuid_at` relies on.
+    let ids = uuid::ContextV7::new();
+    let (seconds, nanos) = (
+        u64::try_from(now_us.div_euclid(1_000_000)).unwrap_or(0),
+        u32::try_from(now_us.rem_euclid(1_000_000) * 1_000).unwrap_or(0),
+    );
     for resource_logs in request.resource_logs {
         let resource = attributes(
             resource_logs
@@ -425,7 +507,7 @@ fn rows(
                         + attribute_count * ATTRIBUTE_OVERHEAD_BYTES,
                 )?;
                 rows.records.push(LogRecord {
-                    uuid: uuid::Uuid::now_v7(),
+                    uuid: uuid::Uuid::new_v7(uuid::Timestamp::from_unix(&ids, seconds, nanos)),
                     project_id,
                     timestamp_us,
                     observed_us: now_us,
@@ -478,7 +560,8 @@ async fn export(
             value.split(';').next().unwrap_or_default().trim() == "application/x-protobuf"
         });
     if let Some(project) = project {
-        let now_us = jiff::Timestamp::now().as_microsecond();
+        let arrival = Arrival::new(project);
+        let now_us = arrival.observed_us;
         let rows = cpu::run(move || {
             let body = decompress(&headers, &query, &body)?;
             rows(project, decode(&body)?, now_us)
@@ -488,7 +571,14 @@ async fn export(
             Ok(rows) => rows,
             Err(refusal) => return refusal.into_response(),
         };
-        if state.events.store_logs(rows).await.is_err() {
+        // A task of its own, so the arrival lasts until the writer is done even if the client leaves.
+        let events = state.events.clone();
+        let stored = tokio::spawn(async move {
+            let _arrival = arrival;
+            events.store_logs(rows).await
+        })
+        .await;
+        if !matches!(stored, Ok(Ok(()))) {
             return error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Logs can't be stored now: try again later",
@@ -634,6 +724,37 @@ mod tests {
         );
         let protobuf = decode(&ExportLogsServiceRequest::default().encode_to_vec()).unwrap();
         assert!(protobuf.resource_logs.is_empty());
+    }
+
+    #[test]
+    fn the_checkpoint_waits_for_logs_on_their_way() {
+        let (project, other) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        let first = Arrival::new(project);
+        let second = Arrival::new(project);
+        let elsewhere = Arrival::new(other);
+        let (first_us, second_us) = (first.observed_us, second.observed_us);
+        assert!(first_us <= second_us && second_us <= elsewhere.observed_us);
+        assert_eq!(checkpoint(project), first_us);
+        drop(first);
+        assert_eq!(checkpoint(project), second_us);
+        drop(second);
+        let quiet = checkpoint(project);
+        assert!(quiet >= second_us);
+        assert!(Arrival::new(project).observed_us >= quiet);
+        assert_eq!(checkpoint(other), elsewhere.observed_us);
+    }
+
+    #[test]
+    fn uuids_start_at_the_arrival_millisecond() {
+        let body = br#"{"resourceLogs":[{"scopeLogs":[{"logRecords":[{},{},{}]}]}]}"#;
+        let now = 1_796_119_205_123_999;
+        let records = rows(uuid::Uuid::nil(), decode(body).unwrap(), now)
+            .unwrap()
+            .records;
+        let ids: Vec<uuid::Uuid> = records.iter().map(|row| row.uuid).collect();
+        assert!(ids.is_sorted());
+        assert!(ids[0] >= first_uuid_at(now));
+        assert!(ids[2] < first_uuid_at(now + 1_000));
     }
 
     #[test]

@@ -48,7 +48,7 @@ of event filters), `sessionId` (any of PostHog's session keys, in attributes or 
 
 | Action | Answer |
 |---|---|
-| `POST query/` (+ `orderBy` `latest`/`earliest`, `limit` 1000 up to 2000, `after` cursor, `excludeAttributes`) | `{query, results, hasMore, nextCursor, maxExportableLogs: 10000, columns: null}`; each row `{uuid, trace_id, span_id (uppercase hex, zeros when unset), body, attributes, timestamp, observed_timestamp, severity_text, severity_number, level, resource_attributes, resource_fingerprint, instrumentation_scope, event_name, live_logs_checkpoint}`. The cursor is base64 of `{"timestamp", "uuid"}` |
+| `POST query/` (+ `orderBy` `latest`/`earliest`, `limit` 1000 up to 2000, `after` cursor, `excludeAttributes`, `liveLogsCheckpoint`) | `{query, results, hasMore, nextCursor, maxExportableLogs: 10000, columns: null}`; each row `{uuid, trace_id, span_id (uppercase hex, zeros when unset), body, attributes, timestamp, observed_timestamp, severity_text, severity_number, level, resource_attributes, resource_fingerprint, instrumentation_scope, event_name, live_logs_checkpoint}`. The cursor is base64 of `{"timestamp", "uuid"}` |
 | `POST count/` | `{count}` over `[from, to)` |
 | `POST count-ranges/` (+ `targetBuckets`, 10, at most 100) | `{ranges: [{date_from, date_to, count}], interval: "5m"}`, empty buckets left out |
 | `POST sparkline/` (+ `sparklineBreakdownBy` `severity` or `service`) | `[{time, severity\|service, count}]` over about 50 buckets; the top 10 values, the rest as `$$_posthog_breakdown_other_$$`; empty buckets as `(no value)`, 0 |
@@ -58,6 +58,36 @@ of event filters), `sessionId` (any of PostHog's session keys, in attributes or 
 
 Not yet: `facet_values`, `impact`, `group-by`, `services`, `patterns`, `context`, anomalies, alerts, saved views and
 `customColumns`, `personId`.
+
+### Live tail
+
+From PostHog's logs viewer (`products/logs/frontend/components/LogsViewer/data/logsViewerDataLogic.ts`) and query
+runner (`products/logs/backend/logs_query_runner.py`).
+
+- `live_logs_checkpoint`, the same on every row: every line of the project observed before it is stored. It's the
+  arrival time of the earliest request still being written, else now, taken before the rows are read. PostHog's is
+  the earliest, over its Kafka partitions, of the latest `observed_timestamp` ingested.
+- `liveLogsCheckpoint` (on `query/` only, as in PostHog): the lines observed at it or after, `observed_timestamp >=
+  checkpoint`, with the other filters, the range, the order and `limit` as without it. ISO 8601, without an offset
+  meaning UTC, as Python's `fromisoformat` reads it; empty means none; anything else → 400 `{"error": "The
+  liveLogsCheckpoint isn't valid."}` (PostHog's runner raises a `ValueError`).
+- A client that sends back the checkpoint of its last answer gets each line stored since: a late batch timed before
+  the lines it shows, the lines of a request half-written when it last asked, and lines that share a microsecond.
+  As in PostHog, some come twice (those observed at the checkpoint, and those of a request still being written);
+  tell them apart by `uuid`. Also as in PostHog: when more than `limit` lines arrive between two polls, only the
+  newest `limit` by `timestamp` come and the next checkpoint passes the rest; a line timed outside the range never
+  comes; an answer without rows carries no checkpoint, so the client keeps its old one.
+- A checkpoint inside the range is read through the `uuid` key, not the range: a line's v7 uuid is never older than
+  its arrival, so the lines since a checkpoint are among those from its millisecond's first uuid. An older
+  checkpoint reads the range.
+- The dashboard's Logs tab, as PostHog's viewer: "Live tail" polls `query/` with the page's filters, range and the
+  last checkpoint, 250 lines at a time, a second after each answer, waiting 1.5 times longer after each that brought
+  nothing, up to 5 s; new lines go in by uuid, newest first, and the page keeps the newest 250. A new search or a
+  failed poll stops it; a hidden tab doesn't poll. Unlike PostHog's, a hidden tab picks up again once shown, a
+  stopped tail can start again at any time (PostHog's expires 30 s after it stops, until the next search), and "Load
+  more" goes on after the last line kept.
+
+Not yet, for live tail: the sparkline's live merge (Oxtrail's Logs tab has no sparkline) and keyboard shortcuts.
 
 ## 3. Retention
 
