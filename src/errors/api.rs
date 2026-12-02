@@ -503,16 +503,21 @@ async fn one_issue(
             "change_percent": (earlier > 0).then(|| ((occurrences - earlier) as f64 * 100.0 / earlier as f64).round()),
         }),
     );
-    object.insert("latest_release".into(), Value::Null);
+    object.insert("latest_release".into(), latest_release(&properties));
     object.insert("first_release".into(), Value::Null);
     object.insert("summary_status".into(), json!("unavailable"));
     Json(body).into_response()
 }
 
-/// The newest event's last in-app frame: where the error happened in the app's own code.
+/// The newest event's last in-app frame: where the error happened in the app's own code. A resolved
+/// stack trace names it as cymbal does.
 fn top_frame(properties: &Value) -> Value {
-    let frames = properties
-        .pointer("/$exception_list/0/stacktrace/frames")
+    let Some(stack) = properties.pointer("/$exception_list/0/stacktrace") else {
+        return Value::Null;
+    };
+    let resolved = stack.get("type").and_then(Value::as_str) == Some("resolved");
+    let frames = stack
+        .get("frames")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
@@ -520,16 +525,36 @@ fn top_frame(properties: &Value) -> Value {
         .iter()
         .rev()
         .find(|frame| frame.get("in_app").and_then(Value::as_bool).unwrap_or(true))
-        .map(|frame| {
-            json!({
+        .map(|frame| match resolved {
+            true => json!({
+                "function": frame.get("resolved_name").or_else(|| frame.get("mangled_name")),
+                "source": frame.get("source"),
+                "line": frame.get("line"),
+                "column": frame.get("column"),
+                "in_app": true,
+            }),
+            false => json!({
                 "function": frame.get("function"),
                 "source": frame.get("filename").or_else(|| frame.get("abs_path")),
                 "line": frame.get("lineno"),
                 "column": frame.get("colno"),
                 "in_app": true,
-            })
+            }),
         })
         .unwrap_or(Value::Null)
+}
+
+/// The release of the newest event, in the shape of PostHog's issue `latest_release`.
+fn latest_release(properties: &Value) -> Value {
+    match properties.get("$exception_release") {
+        Some(release @ Value::Object(_)) => json!({
+            "id": release.get("id"),
+            "version": release.get("version"),
+            "project": release.get("project"),
+            "created_at": release.get("timestamp"),
+        }),
+        _ => Value::Null,
+    }
 }
 
 async fn issue_events(

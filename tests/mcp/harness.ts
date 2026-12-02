@@ -29,6 +29,8 @@ export type Seed = {
   issue: string;
   person: string;
   session: string;
+  /** A source map uploaded as PostHog's CLI uploads one. */
+  symbolSet: { id: string; ref: string };
 };
 
 export type Harness = {
@@ -123,6 +125,21 @@ async function api(url: string, auth: Record<string, string>, method: string, bo
   const text = await response.text();
   if (!response.ok) throw new Error(`${method} ${url}: ${response.status} ${text}`);
   return { response, json: text ? JSON.parse(text) : null };
+}
+
+/** PostHog's symbol data, uncompressed: a minified script and its source map, as its CLI uploads them. */
+function symbolData(source: string, map: string): Buffer {
+  const header = Buffer.alloc(31);
+  header.write("posthog_error_tracking", 0, "ascii");
+  header.writeUInt32LE(2, 22);
+  header.writeUInt32LE(2, 26);
+  const part = (text: string) => {
+    const bytes = Buffer.from(text);
+    const length = Buffer.alloc(8);
+    length.writeBigUInt64LE(BigInt(bytes.length));
+    return [length, bytes];
+  };
+  return Buffer.concat([header, ...part(source), ...part(map)]);
 }
 
 /** Signs up the first user, then sends everything the tools look for. */
@@ -258,6 +275,26 @@ async function seed(oxtrail: string): Promise<Seed> {
       },
     },
   });
+  const ref = "0e9b3c7a-5d1f-42a8-b6c4-e2d0f8a17593";
+  const bytes = symbolData(
+    "function a(){throw Error(`x`)}",
+    JSON.stringify({ version: 3, sources: ["cart.ts"], names: [], mappings: "AAAA" }),
+  );
+  const { json: started } = await api(
+    at("error_tracking/symbol_sets/bulk_start_upload"),
+    auth,
+    "POST",
+    {
+      symbol_sets: [{ chunk_id: ref, content_hash: "seed", content_length: bytes.length }],
+    },
+  );
+  const target = started.id_map[ref];
+  const put = await fetch(target.presigned_put_url, { method: "PUT", body: new Uint8Array(bytes) });
+  if (!put.ok) throw new Error(`PUT the symbol set: ${put.status}`);
+  await api(at("error_tracking/symbol_sets/bulk_finish_upload"), auth, "POST", {
+    content_hashes: { [target.symbol_set_id]: "seed" },
+  });
+
   const { json: dashboard } = await api(at("dashboards/"), auth, "POST", { name: "Shop overview" });
   await api(at(`dashboards/${dashboard.id}/add_insight/`), auth, "POST", {
     insight_id: insight.id,
@@ -287,6 +324,7 @@ async function seed(oxtrail: string): Promise<Seed> {
     issue,
     person,
     session,
+    symbolSet: { id: target.symbol_set_id, ref },
   };
 }
 

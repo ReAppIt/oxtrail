@@ -155,6 +155,7 @@ async fn accept(
         }
     };
     let writer = state.events.clone();
+    let symbols = state.symbols.clone();
     cpu::run(move || {
         let mut batch = batch;
         let sent_at_ms = batch
@@ -170,7 +171,7 @@ async fn accept(
             if engage && batch.split.single && !raw.contains_key("event") {
                 raw.insert("event".into(), Value::String("$identify".into()));
             }
-            let event = parse_event(raw)?;
+            let event = parse_event(raw, Some((&symbols, project_id)))?;
             batch
                 .held
                 .take(event.properties.len())
@@ -312,7 +313,10 @@ impl LegacyEvent {
     }
 }
 
-fn parse_event(mut raw: Map<String, Value>) -> Result<LegacyEvent, Rejection> {
+fn parse_event(
+    mut raw: Map<String, Value>,
+    symbols: Option<(&crate::errors::symbols::Symbols, uuid::Uuid)>,
+) -> Result<LegacyEvent, Rejection> {
     let name = match raw.get("event") {
         Some(Value::String(name)) if !name.is_empty() => name.clone(),
         _ => {
@@ -363,7 +367,7 @@ fn parse_event(mut raw: Map<String, Value>) -> Result<LegacyEvent, Rejection> {
     }
     let ignore_sent_at = properties.get("$ignore_sent_at") == Some(&Value::Bool(true));
     let person = persons::prepare(&name, &mut properties);
-    let exception = crate::errors::prepare(&name, &mut properties);
+    let exception = crate::errors::prepare_with(&name, &mut properties, symbols);
     let properties = Value::Object(properties).to_string();
     if properties.len() > MAX_EVENT_BYTES {
         return Err(Rejection::TooLarge("one event is larger than 1 MiB".into()));

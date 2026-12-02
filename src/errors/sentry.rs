@@ -1,6 +1,7 @@
 //! Sentry SDKs' errors: `POST /api/<number>/envelope/` and `/store/`, by DSN, turned into the `$exception`
 //! events PostHog's SDKs send (docs/compat/errors.md §3). Other item types are accepted and dropped.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use axum::body::Bytes;
@@ -12,6 +13,7 @@ use axum::{Json, Router};
 use serde_json::{Map, Value, json};
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 
+use super::symbols::Symbols;
 use crate::client::ClientAddress;
 use crate::http::AppState;
 use crate::intake::budget::Held;
@@ -282,6 +284,7 @@ async fn envelope(
         }
     };
     let writer = state.events.clone();
+    let symbols = state.symbols.clone();
     let ip = address.text();
     cpu::run(move || {
         let _held = held;
@@ -294,7 +297,14 @@ async fn envelope(
             let Ok(event) = serde_json::from_slice::<Value>(payload) else {
                 return refuse(StatusCode::BAD_REQUEST, "an event item isn't JSON");
             };
-            events.extend(to_event(project.id, &event, &header, &headers, ip.clone()));
+            events.extend(to_event(
+                project.id,
+                &event,
+                &header,
+                &headers,
+                ip.clone(),
+                Some(&symbols),
+            ));
         }
         accept(
             &writer,
@@ -318,6 +328,7 @@ async fn store(
         Err(response) => return response,
     };
     let writer = state.events.clone();
+    let symbols = state.symbols.clone();
     let ip = address.text();
     let mut held = state.in_flight.share();
     cpu::run(move || {
@@ -331,9 +342,16 @@ async fn store(
         let Ok(event) = serde_json::from_slice::<Value>(&body) else {
             return refuse(StatusCode::BAD_REQUEST, "the event isn't JSON");
         };
-        let events = to_event(project.id, &event, &Value::Null, &headers, ip)
-            .into_iter()
-            .collect();
+        let events = to_event(
+            project.id,
+            &event,
+            &Value::Null,
+            &headers,
+            ip,
+            Some(&symbols),
+        )
+        .into_iter()
+        .collect();
         accept(
             &writer,
             events,
@@ -371,6 +389,7 @@ fn to_event(
     envelope: &Value,
     headers: &HeaderMap,
     ip: Option<String>,
+    symbols: Option<&Symbols>,
 ) -> Option<NewEvent> {
     let received_at_ms = clock::now_ms();
     let text = |pointer: &str| {
@@ -397,11 +416,12 @@ fn to_event(
         Some(Value::Array(values)) => values.clone(),
         _ => Vec::new(),
     };
+    let debug_ids = debug_ids(event);
     let mut list: Vec<Value> = values
         .iter()
         .rev()
         .filter(|value| value.get("type").is_some() || value.get("value").is_some())
-        .map(|value| exception(value, &platform, &sdk))
+        .map(|value| exception(value, &platform, &sdk, &debug_ids))
         .collect();
     if list.is_empty() {
         // A message (`captureMessage`), as posthog-ios sends messages.
@@ -517,7 +537,11 @@ fn to_event(
         .and_then(|id| uuid::Uuid::parse_str(id).ok())
         .unwrap_or_else(uuid::Uuid::now_v7);
     let person = persons::prepare("$exception", &mut properties);
-    let exception = super::prepare("$exception", &mut properties);
+    let exception = super::prepare_with(
+        "$exception",
+        &mut properties,
+        symbols.map(|symbols| (symbols, project_id)),
+    );
     Some(NewEvent {
         uuid,
         project_id,
@@ -576,8 +600,29 @@ fn fingerprint(event: &Value) -> Option<String> {
     )
 }
 
+/// Sentry's `debug_meta.images` of type `sourcemap`: each script's debug id, by its URL.
+fn debug_ids(event: &Value) -> HashMap<String, String> {
+    event
+        .pointer("/debug_meta/images")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|image| image.get("type").and_then(Value::as_str) == Some("sourcemap"))
+        .filter_map(|image| {
+            let file = image.get("code_file").and_then(Value::as_str)?;
+            let id = image.get("debug_id").and_then(Value::as_str)?;
+            Some((file.to_owned(), id.to_owned()))
+        })
+        .collect()
+}
+
 /// A Sentry exception value as a `$exception_list` item, its frames in the platform PostHog uses.
-fn exception(value: &Value, platform: &str, sdk: &str) -> Value {
+fn exception(
+    value: &Value,
+    platform: &str,
+    sdk: &str,
+    debug_ids: &HashMap<String, String>,
+) -> Value {
     let text = |key: &str| value.get(key).and_then(Value::as_str);
     let node = platform == "node"
         || [
@@ -616,14 +661,19 @@ fn exception(value: &Value, platform: &str, sdk: &str) -> Value {
     {
         let frames: Vec<Value> = frames
             .iter()
-            .map(|frame| self::frame(frame, platform, node))
+            .map(|frame| self::frame(frame, platform, node, debug_ids))
             .collect();
         item["stacktrace"] = json!({ "type": "raw", "frames": frames });
     }
     item
 }
 
-fn frame(frame: &Value, event_platform: &str, node: bool) -> Value {
+fn frame(
+    frame: &Value,
+    event_platform: &str,
+    node: bool,
+    debug_ids: &HashMap<String, String>,
+) -> Value {
     let platform = frame
         .get("platform")
         .and_then(Value::as_str)
@@ -659,6 +709,15 @@ fn frame(frame: &Value, event_platform: &str, node: bool) -> Value {
     // PostHog's JavaScript frames carry no module; Sentry Node's would split issues.
     if !js && let Some(module) = frame.get("module").filter(|module| !module.is_null()) {
         out.insert("module".into(), module.clone());
+    }
+    // PostHog's CLI adopts a bundle's debug id as its chunk id, so a Sentry frame finds the same set.
+    if posthog == "web:javascript"
+        && let Some(id) = ["abs_path", "filename"]
+            .iter()
+            .filter_map(|key| frame.get(*key).and_then(Value::as_str))
+            .find_map(|file| debug_ids.get(file))
+    {
+        out.insert("chunk_id".into(), json!(id));
     }
     out.entry("function").or_insert_with(|| json!("?"));
     out.entry("filename").or_insert_with(|| json!(""));
@@ -702,6 +761,7 @@ mod tests {
             &event,
             &Value::Null,
             &HeaderMap::new(),
+            None,
             None,
         )
         .unwrap();

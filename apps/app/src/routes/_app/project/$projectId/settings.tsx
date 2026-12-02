@@ -5,12 +5,27 @@ import { NativeSelect, NativeSelectOption } from "@oxtrail/ui/components/native-
 import { createFileRoute, getRouteApi, useRouter } from "@tanstack/react-router";
 import { useState } from "react";
 
-import { type Project, type RecordingRetention, api } from "@/lib/api";
+import {
+  type CountedPage,
+  type Project,
+  type RecordingRetention,
+  type Release,
+  type SymbolSet,
+  api,
+} from "@/lib/api";
+import { formatTime } from "@/lib/format";
 
 const project = getRouteApi("/_app/project/$projectId");
 
 export const Route = createFileRoute("/_app/project/$projectId/settings")({
   head: () => ({ meta: [{ title: "Settings · Oxtrail" }] }),
+  loader: async ({ params }) => {
+    const [symbolSets, releases] = await Promise.all([
+      api.symbolSets(params.projectId),
+      api.releases(params.projectId),
+    ]);
+    return { symbolSets, releases };
+  },
   component: Settings,
 });
 
@@ -62,6 +77,175 @@ function Settings() {
           {dsn(host, current.api_token, current.id)}
         </code>
       </section>
+      <SourceMaps project={current} host={host} />
+    </div>
+  );
+}
+
+const bytes = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+
+function formatBytes(size: number) {
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 * 1024) return `${bytes.format(size / 1024)} KB`;
+  return `${bytes.format(size / (1024 * 1024))} MB`;
+}
+
+/** `name version`, a git commit shortened to 7 characters. */
+function releaseName(release: Release) {
+  const version = /^[0-9a-f]{40}$/.test(release.version)
+    ? release.version.slice(0, 7)
+    : release.version;
+  return `${release.project} ${version}`;
+}
+
+/** How to upload source maps with PostHog's CLI, and what has been uploaded. */
+function SourceMaps({ project: current, host }: { project: Project; host: string }) {
+  const { symbolSets, releases } = Route.useLoaderData();
+  const router = useRouter();
+  // Pages after the first, once "Show more" has loaded them.
+  const [more, setMore] = useState<{ sets: SymbolSet[]; next: string | null } | null>(null);
+  const [note, setNote] = useState("");
+  const sets = [...symbolSets.results, ...(more?.sets ?? [])];
+  const next = more ? more.next : symbolSets.next;
+
+  async function showMore() {
+    if (!next) return;
+    const page: CountedPage<SymbolSet> = await api.nextCounted(next);
+    setMore({ sets: [...(more?.sets ?? []), ...page.results], next: page.next });
+  }
+
+  async function remove(action: () => Promise<void>, done: string) {
+    setNote("");
+    try {
+      await action();
+      setMore(null);
+      await router.invalidate();
+      setNote(done);
+    } catch (error) {
+      setNote(error instanceof Error ? error.message : "Not deleted. Try again.");
+    }
+  }
+
+  return (
+    <section aria-labelledby="source-maps" className="grid grid-cols-[minmax(0,1fr)] gap-3">
+      <div>
+        <h2 id="source-maps" className="text-lg font-semibold">
+          Source maps
+        </h2>
+        <p className="mt-1 text-sm text-muted-foreground">
+          PostHog's CLI uploads a production build's source maps here, with a personal API key
+          (Account → API keys) and this project's ID, {current.id}. Errors from the minified build
+          then show the original file, line, function and source.
+        </p>
+      </div>
+      <pre className="overflow-x-auto rounded-md border bg-muted px-3 py-2 text-xs">
+        {`POSTHOG_CLI_HOST=${host} POSTHOG_CLI_PROJECT_ID=${current.id} \\
+POSTHOG_CLI_API_KEY=phx_… npx @posthog/cli sourcemap process --directory dist`}
+      </pre>
+
+      <h3 className="text-sm font-semibold">Symbol sets ({symbolSets.count})</h3>
+      {sets.length === 0 ? (
+        <p className="text-sm text-muted-foreground">None uploaded yet.</p>
+      ) : (
+        <ul aria-label="Symbol sets" className="grid grid-cols-[minmax(0,1fr)] text-sm">
+          {sets.map((set) => (
+            <li
+              key={set.id}
+              className="flex flex-wrap items-start justify-between gap-2 border-b py-2 last:border-0"
+            >
+              <div className="min-w-0">
+                <p className="font-mono text-xs break-all">{set.ref}</p>
+                <p className="text-xs text-muted-foreground">
+                  {set.failure_reason
+                    ? `Can't be read: ${set.failure_reason}`
+                    : set.has_uploaded_file
+                      ? `Uploaded ${formatTime(set.created_at)}`
+                      : "Upload not finished"}
+                  {set.size !== null ? ` · ${formatBytes(set.size)}` : ""}
+                  {set.release ? ` · ${releaseName(set.release)}` : ""}
+                  {set.last_used ? ` · last used ${formatTime(set.last_used)}` : ""}
+                </p>
+              </div>
+              <ConfirmDelete
+                label={`Delete symbol set ${set.ref}`}
+                question="Delete this symbol set? Errors from its build stay minified."
+                onConfirm={() =>
+                  remove(() => api.deleteSymbolSet(String(current.id), set.id), "Deleted.")
+                }
+              />
+            </li>
+          ))}
+        </ul>
+      )}
+      {next ? (
+        <div>
+          <Button variant="outline" onClick={() => void showMore()}>
+            Show more
+          </Button>
+        </div>
+      ) : null}
+
+      <h3 className="text-sm font-semibold">Releases ({releases.count})</h3>
+      {releases.results.length === 0 ? (
+        <p className="text-sm text-muted-foreground">None yet.</p>
+      ) : (
+        <ul aria-label="Releases" className="grid grid-cols-[minmax(0,1fr)] text-sm">
+          {releases.results.map((release) => (
+            <li
+              key={release.id}
+              className="flex flex-wrap items-start justify-between gap-2 border-b py-2 last:border-0"
+            >
+              <div className="min-w-0">
+                <p className="font-mono text-xs break-all">{releaseName(release)}</p>
+                <p className="text-xs text-muted-foreground">
+                  Created {formatTime(release.created_at)}
+                </p>
+              </div>
+              <ConfirmDelete
+                label={`Delete release ${releaseName(release)}`}
+                question="Delete this release and its symbol sets?"
+                onConfirm={() =>
+                  remove(() => api.deleteRelease(String(current.id), release.id), "Deleted.")
+                }
+              />
+            </li>
+          ))}
+        </ul>
+      )}
+      <p aria-live="polite" className="text-sm text-muted-foreground">
+        {note}
+      </p>
+    </section>
+  );
+}
+
+/** A Delete button that asks once more. */
+function ConfirmDelete({
+  label,
+  question,
+  onConfirm,
+}: {
+  label: string;
+  question: string;
+  onConfirm: () => Promise<void>;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  if (!confirming) {
+    return (
+      <Button variant="outline" size="sm" aria-label={label} onClick={() => setConfirming(true)}>
+        Delete
+      </Button>
+    );
+  }
+  return (
+    <div className="flex flex-wrap items-center gap-2 text-xs">
+      <span>{question}</span>
+      <Button variant="destructive" size="sm" onClick={() => void onConfirm()}>
+        Yes, delete
+      </Button>
+      <Button variant="outline" size="sm" onClick={() => setConfirming(false)}>
+        Cancel
+      </Button>
     </div>
   );
 }

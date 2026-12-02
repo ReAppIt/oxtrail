@@ -319,6 +319,95 @@ pub struct ErrorFingerprint {
     pub first_seen_ms: i64,
 }
 
+/// A release of a project's app, as PostHog's error tracking keeps it: a name and a version,
+/// found again by their hash.
+#[derive(Debug, toasty::Model)]
+#[unique(project_id, hash_id)]
+pub struct ErrorRelease {
+    #[key]
+    pub id: uuid::Uuid,
+
+    pub project_id: uuid::Uuid,
+
+    /// At most 128 characters; PostHog's CLI sends the SHA-512 hex of the name then the version.
+    pub hash_id: String,
+
+    pub version: String,
+
+    /// PostHog's `project`: the app's name, such as its repository's.
+    pub name: String,
+
+    /// A JSON object as text, such as `{"git": {...}}`.
+    pub metadata: Option<String>,
+
+    /// Unix time in milliseconds.
+    pub created_at_ms: i64,
+}
+
+/// An uploaded symbol set, such as a minified script and its source map; its bytes are a file
+/// in the data directory.
+#[derive(Debug, Clone, toasty::Model)]
+#[unique(project_id, reference)]
+#[index(release_id)]
+pub struct ErrorSymbolSet {
+    #[key]
+    pub id: uuid::Uuid,
+
+    pub project_id: uuid::Uuid,
+
+    /// PostHog's `ref`: the chunk id frames name it by.
+    pub reference: String,
+
+    pub release_id: Option<uuid::Uuid>,
+
+    /// The CLI's hash of the content; unset while an upload is pending.
+    pub content_hash: Option<String>,
+
+    /// Bytes of the stored file; unset until an upload is finished.
+    pub size: Option<i64>,
+
+    /// When the stored file was finished; Unix time in milliseconds.
+    pub uploaded_at_ms: Option<i64>,
+
+    /// The pending upload's declared bytes, the SHA-256 of its token, and when it expires.
+    pub upload_length: Option<i64>,
+    pub upload_token_hash: Option<String>,
+    pub upload_expires_ms: Option<i64>,
+
+    /// Why the stored file can't be read; it isn't tried again until replaced.
+    pub failure_reason: Option<String>,
+
+    /// Unix time in milliseconds.
+    pub created_at_ms: i64,
+
+    /// The last upload or resolution that used it; Unix time in milliseconds.
+    pub last_used_ms: Option<i64>,
+}
+
+/// A stack frame as resolution left it, with its source context, as PostHog's stack frame records.
+#[derive(Debug, toasty::Model)]
+#[key(project_id, raw_id)]
+#[index(symbol_set_id)]
+pub struct ErrorStackFrame {
+    pub project_id: uuid::Uuid,
+
+    /// `<SHA-512 hex of the raw frame>/<part>`, as on the event's resolved frame.
+    pub raw_id: String,
+
+    pub symbol_set_id: Option<uuid::Uuid>,
+
+    /// The resolved frame as JSON.
+    pub contents: String,
+
+    pub resolved: bool,
+
+    /// `{before, line, after}` lines of the original source as JSON, when the map holds it.
+    pub context: Option<String>,
+
+    /// Unix time in milliseconds.
+    pub created_at_ms: i64,
+}
+
 /// One log line from OTLP, as PostHog's logs table keeps it.
 #[derive(Debug, toasty::Model)]
 #[index(project_id, timestamp_us)]

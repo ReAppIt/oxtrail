@@ -18,6 +18,8 @@ pub struct Config {
     pub https: Https,
     /// `OXTRAIL_TRUSTED_PROXIES`: `auto` (default) or how many proxies append to `X-Forwarded-For`.
     pub proxies: Proxies,
+    /// `OXTRAIL_SYMBOL_SETS_MAX_GB`, default 10: the bytes uploaded symbol sets may take on disk.
+    pub symbol_sets_max_bytes: u64,
 }
 
 impl Config {
@@ -37,12 +39,25 @@ impl Config {
         let proxies = Proxies::parse(&proxies).with_context(|| {
             format!("OXTRAIL_TRUSTED_PROXIES is {proxies:?}; use auto or a number")
         })?;
+        let symbol_sets_max_bytes = match std::env::var("OXTRAIL_SYMBOL_SETS_MAX_GB") {
+            Ok(gib) if !gib.trim().is_empty() => gib
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|gib| (1..=1 << 20).contains(gib))
+                .map(|gib| gib << 30)
+                .with_context(|| {
+                    format!("OXTRAIL_SYMBOL_SETS_MAX_GB is {gib:?}; use a whole number of GiB, at least 1")
+                })?,
+            _ => crate::errors::symbols::DEFAULT_MAX_TOTAL_BYTES,
+        };
         Ok(Self {
             listen,
             data_dir,
             allow_registration,
             https,
             proxies,
+            symbol_sets_max_bytes,
         })
     }
 

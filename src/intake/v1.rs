@@ -19,6 +19,7 @@ use super::{MAX_EVENT_BYTES, is_placeholder_distinct_id, normalize_distinct_id};
 use super::{cpu, raw};
 use crate::client::ClientAddress;
 use crate::clock::now_ms;
+use crate::errors::symbols::Symbols;
 use crate::http::AppState;
 use crate::persons;
 
@@ -209,9 +210,16 @@ pub async fn handle(
     };
     let ip = address.text();
     let writer = state.events.clone();
+    let symbols = state.symbols.clone();
     let (results, queued) = cpu::run(move || {
-        let (results, new_events) =
-            process(batch, project_id, request_timestamp_ms, received_at_ms, ip);
+        let (results, new_events) = process(
+            batch,
+            project_id,
+            request_timestamp_ms,
+            received_at_ms,
+            ip,
+            Some(&symbols),
+        );
         drop(held);
         (results, writer.try_send_all(new_events))
     })
@@ -322,6 +330,7 @@ fn process(
     request_timestamp_ms: i64,
     received_at_ms: i64,
     ip: Option<String>,
+    symbols: Option<&Symbols>,
 ) -> (Map<String, Value>, Vec<NewEvent>) {
     let mut results = Map::new();
     let mut duplicates: HashMap<uuid::Uuid, u64> = HashMap::new();
@@ -337,16 +346,16 @@ fn process(
         let result = match check(&mut event) {
             Err(details) => json!({"result": "drop", "details": details}),
             Ok(checked) => {
-                let person_processing_disabled = is_placeholder_distinct_id(&event.distinct_id);
+                let person_processing_disabled = checked.person_processing_disabled;
                 if let Some(project_id) = project_id {
                     new_events.push(to_new_event(
                         event,
                         checked,
-                        person_processing_disabled,
                         project_id,
                         request_timestamp_ms,
                         received_at_ms,
                         ip.clone(),
+                        symbols,
                     ));
                 }
                 if person_processing_disabled {
@@ -368,6 +377,8 @@ fn process(
 
 struct Checked {
     timestamp_ms: i64,
+    /// The distinct ID is a placeholder: the event is kept without person processing.
+    person_processing_disabled: bool,
     /// `properties` as sent, or `None` when absent or `null`.
     properties: Option<Box<RawValue>>,
     options: Map<String, Value>,
@@ -420,6 +431,7 @@ fn check(event: &mut V1Event) -> Result<Checked, &'static str> {
     }
     Ok(Checked {
         timestamp_ms,
+        person_processing_disabled: is_placeholder_distinct_id(&event.distinct_id),
         properties,
         options,
     })
@@ -428,14 +440,15 @@ fn check(event: &mut V1Event) -> Result<Checked, &'static str> {
 fn to_new_event(
     event: V1Event,
     checked: Checked,
-    person_processing_disabled: bool,
     project_id: uuid::Uuid,
     request_timestamp_ms: i64,
     received_at_ms: i64,
     ip: Option<String>,
+    symbols: Option<&Symbols>,
 ) -> NewEvent {
     let Checked {
         timestamp_ms,
+        person_processing_disabled,
         properties,
         options,
     } = checked;
@@ -481,7 +494,11 @@ fn to_new_event(
         properties.insert("$process_person_profile".into(), Value::Bool(false));
     }
     let person = persons::prepare(&event.event, &mut properties);
-    let exception = crate::errors::prepare(&event.event, &mut properties);
+    let exception = crate::errors::prepare_with(
+        &event.event,
+        &mut properties,
+        symbols.map(|symbols| (symbols, project_id)),
+    );
     let mut properties = Value::Object(properties).to_string();
     if oversized || properties.len() > MAX_EVENT_BYTES {
         tracing::warn!(uuid = %event.uuid, "event properties over 1 MiB were replaced by {{}}");
@@ -553,6 +570,7 @@ mod tests {
             NOW + 5_000,
             NOW,
             None,
+            None,
         );
         assert_eq!(
             results[&ok.to_string()],
@@ -581,6 +599,7 @@ mod tests {
             None,
             NOW,
             NOW,
+            None,
             None,
         );
         assert_eq!(results.len(), 1);

@@ -233,6 +233,51 @@ export type IssueEvent = {
   properties: Record<string, unknown>;
 };
 
+/** A release of the project's app, as PostHog's CLI makes it from git. */
+export type Release = {
+  id: string;
+  hash_id: string;
+  created_at: string;
+  metadata: Record<string, unknown> | null;
+  version: string;
+  /** The app's name, such as its repository's. */
+  project: string;
+};
+
+/** An uploaded source map and the minified script it maps, as PostHog's CLI uploads them. */
+export type SymbolSet = {
+  id: string;
+  ref: string;
+  created_at: string;
+  last_used: string | null;
+  failure_reason: string | null;
+  has_uploaded_file: boolean;
+  /** Bytes on disk. */
+  size: number | null;
+  release: Release | null;
+};
+
+export type ContextLine = { number: number; line: string };
+
+/** A resolved frame's original source: lines before, its own line, lines after. */
+export type FrameContext = { before: ContextLine[]; line: ContextLine; after: ContextLine[] };
+
+/** A frame resolved through a symbol set, with its source context. */
+export type StackFrameRecord = {
+  raw_id: string;
+  resolved: boolean;
+  context: FrameContext | null;
+  symbol_set_ref: string | null;
+};
+
+/** PostHog's `{count, next, previous, results}` pages. */
+export type CountedPage<T> = {
+  count: number;
+  next: string | null;
+  previous: string | null;
+  results: T[];
+};
+
 /** One log line, as PostHog's logs API returns it. */
 export type LogRow = {
   uuid: string;
@@ -391,6 +436,31 @@ export const api = {
     ),
   updateIssue: (project: string, id: string, body: Record<string, unknown>) =>
     request<ErrorIssue>("PATCH", `/api/projects/${project}/error_tracking/issues/${id}/`, body),
+  symbolSets: (project: string) =>
+    request<CountedPage<SymbolSet>>(
+      "GET",
+      `/api/projects/${project}/error_tracking/symbol_sets/${query({ limit: "100" })}`,
+    ),
+  deleteSymbolSet: (project: string, id: string) =>
+    request<void>("DELETE", `/api/projects/${project}/error_tracking/symbol_sets/${id}/`),
+  /** Newest first. */
+  releases: (project: string) =>
+    request<CountedPage<Release>>(
+      "GET",
+      `/api/projects/${project}/error_tracking/releases/${query({ limit: "100" })}`,
+    ),
+  /** Deletes the release and its symbol sets. */
+  deleteRelease: (project: string, id: string) =>
+    request<void>("DELETE", `/api/projects/${project}/error_tracking/releases/${id}/`),
+  /** The records of resolved frames, by their `raw_id`, with their source context. */
+  stackFrames: (project: string, rawIds: string[]) =>
+    request<{ results: StackFrameRecord[] }>(
+      "POST",
+      `/api/projects/${project}/error_tracking/stack_frames/batch_get/`,
+      { raw_ids: rawIds },
+    ),
+  /** The page after this one: `next` from a counted page. */
+  nextCounted: <T>(next: string) => request<CountedPage<T>>("GET", next),
   logs: (project: string, body: Record<string, unknown>) =>
     request<LogsPage>("POST", `/api/projects/${project}/logs/query/`, { query: body }),
   /** The services that sent logs lately, most active first. */

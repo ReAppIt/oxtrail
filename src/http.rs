@@ -12,6 +12,7 @@ use tower_http::catch_panic::CatchPanicLayer;
 use crate::auth::password::Gate;
 use crate::auth::throttle::Limits;
 use crate::client::{Https, Proxies};
+use crate::errors::symbols::{self, Symbols};
 use crate::intake::budget::Budget;
 use crate::intake::token::ProjectTokens;
 use crate::intake::writer::EventWriter;
@@ -36,11 +37,17 @@ pub struct AppState {
     pub passwords: Gate,
     /// The bytes intake holds for requests it is reading.
     pub in_flight: Budget,
+    /// Uploaded symbol sets, and the maps resolution parsed from them.
+    pub symbols: Symbols,
 }
 
 impl AppState {
+    /// Symbol sets go to a new directory under the system's temporary one until `symbols` is set.
     pub fn new(db: toasty::Db, events: EventWriter) -> Self {
+        let scratch =
+            std::env::temp_dir().join(format!("oxtrail-symbols-{}", uuid::Uuid::now_v7().simple()));
         Self {
+            symbols: Symbols::new(db.clone(), scratch, symbols::DEFAULT_MAX_TOTAL_BYTES),
             tokens: ProjectTokens::new(db.clone()),
             db,
             events,
@@ -70,6 +77,9 @@ pub fn router(state: AppState) -> Router {
         .merge(api::routes())
         .merge(query::routes())
         .merge(errors::api::routes())
+        .merge(errors::releases::routes())
+        .merge(errors::symbol_sets::routes())
+        .merge(errors::frames::routes())
         .merge(logs::api::routes())
         .merge(replay::api::routes())
         .fallback(ui::serve)

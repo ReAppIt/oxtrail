@@ -109,6 +109,22 @@ impl Row {
         }
     }
 
+    /// A text column; NULL reads as `None`.
+    pub fn optional_text(&self, index: usize) -> Option<String> {
+        match self.cell(index) {
+            Cell::String(text) => Some(text.clone()),
+            _ => None,
+        }
+    }
+
+    /// An integer column; NULL reads as `None`.
+    pub fn optional_int(&self, index: usize) -> Option<i64> {
+        match self.cell(index) {
+            Cell::I64(number) => Some(*number),
+            _ => None,
+        }
+    }
+
     /// A `REAL` column; NULL reads as `None`.
     pub fn float(&self, index: usize) -> Option<f64> {
         match self.cell(index) {
