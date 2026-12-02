@@ -53,8 +53,14 @@ of event filters), `sessionId` (any of PostHog's session keys, in attributes or 
 | `POST count-ranges/` (+ `targetBuckets`, 10, at most 100) | `{ranges: [{date_from, date_to, count}], interval: "5m"}`, empty buckets left out |
 | `POST sparkline/` (+ `sparklineBreakdownBy` `severity` or `service`) | `[{time, severity\|service, count}]` over about 50 buckets; the top 10 values, the rest as `$$_posthog_breakdown_other_$$`; empty buckets as `(no value)`, 0 |
 | `GET attributes/?attribute_type=log\|resource&search=&limit=&offset=&dateRange=` | `{results: [{name, propertyFilterType, matchedOn: "key"}], count}` |
-| `GET values/?key=&attribute_type=&value=&limit=&offset=` | `{results: [{id, name, count}], refreshing: false}`, most frequent first |
+| `GET values/?key=&attribute_type=&value=&limit=&offset=` | `{results: [{id, name, count}], refreshing: false}`, most frequent first (resources' `service.name`: below) |
 | `GET has_logs/` | `{hasLogs}` |
+
+`attributes/` reads the newest 20,000 lines of the range, so a name seen only in older lines is left out. `values/`
+reads the newest 20,000 lines of the range that have the key (and contain `value`), and counts within them.
+`values/?key=service.name&attribute_type=resource` lists every service whose resource was seen since the range
+began, most recently seen first, each with `count` 0, narrowed by `value` and `serviceNames`; a range with an end
+(`date_to`) counts its lines by service instead, most frequent first.
 
 Not yet: `facet_values`, `impact`, `group-by`, `services`, `patterns`, `context`, anomalies, alerts, saved views and
 `customColumns`, `personId`.

@@ -87,6 +87,19 @@ impl Binds {
     }
 }
 
+#[cfg(test)]
+impl Binds {
+    /// The steps of Turso's `EXPLAIN QUERY PLAN` for `sql`, such as `SEARCH e USING INDEX …`.
+    pub async fn plan(self, db: &toasty::Db, sql: &str) -> Vec<String> {
+        let types = [Type::I64, Type::I64, Type::I64, Type::String];
+        let rows = self
+            .query(db, &format!("EXPLAIN QUERY PLAN {sql}"), &types)
+            .await
+            .unwrap();
+        rows.iter().map(|row| row.text(3)).collect()
+    }
+}
+
 /// One result row; the readers fall back to empty values, since the columns are typed.
 pub struct Row(Vec<Cell>);
 

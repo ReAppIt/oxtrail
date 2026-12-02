@@ -350,6 +350,25 @@ async fn otlp_in_and_queries_out() {
         )
         .await;
     assert_eq!(searched["results"].as_array().unwrap().len(), 2);
+    // Past six hours a search scans the table instead of walking the time index: the same lines.
+    let uuids =
+        |page: &Value| -> Vec<Value> { rows(page).iter().map(|row| row["uuid"].clone()).collect() };
+    for order in ["latest", "earliest"] {
+        let day = json!({ "date_from": "-24h" });
+        let scanned = setup
+            .logs(
+                "query",
+                json!({ "dateRange": day, "searchTerm": "PAYMENT", "orderBy": order }),
+            )
+            .await;
+        let walked = setup
+            .logs(
+                "query",
+                json!({ "dateRange": range, "searchTerm": "PAYMENT", "orderBy": order }),
+            )
+            .await;
+        assert_eq!(uuids(&scanned), uuids(&walked), "{order}");
+    }
     let session = setup
         .logs("query", json!({ "dateRange": range, "sessionId": "s-1" }))
         .await;
@@ -410,7 +429,11 @@ async fn otlp_in_and_queries_out() {
         .iter()
         .map(|value| value["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["checkout", "web", "worker"]);
+    assert_eq!(
+        names,
+        ["worker", "web", "checkout"],
+        "most recently seen first"
+    );
     let (_, has) = setup.send(Request::get(path("has_logs/")), None).await;
     assert_eq!(has["hasLogs"], true);
     let (status, _) = setup
@@ -633,4 +656,282 @@ async fn live_tail_misses_no_line_while_a_request_is_written() {
     }
     assert_eq!(post.await.unwrap(), StatusCode::OK);
     assert_eq!(seen.len(), 1_900);
+}
+
+impl Setup {
+    /// One text column from SQL over the stored tables, a row each.
+    async fn texts(&self, sql: &str) -> Vec<String> {
+        let rows = toasty::sql::query(sql)
+            .column_types([toasty::stmt::Type::String])
+            .exec(&mut self.db.clone())
+            .await
+            .unwrap();
+        rows.into_iter()
+            .filter_map(|row| match row {
+                toasty::stmt::Value::Record(record) => match &record.fields[0] {
+                    toasty::stmt::Value::String(text) => Some(text.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn get(&self, rest: &str) -> Value {
+        let path = format!("/api/projects/{}/logs/{rest}", self.project);
+        let (status, body) = self.send(Request::get(path), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
+}
+
+fn names(list: &Value) -> Vec<String> {
+    list["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// One OTLP/JSON log record `ago` seconds old, with string `attributes`.
+fn record(ago: i64, attributes: Value) -> Value {
+    let attributes: Vec<Value> = attributes
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(key, value)| json!({ "key": key, "value": { "stringValue": value } }))
+        .collect();
+    json!({ "timeUnixNano": now_nanos(-ago), "body": { "stringValue": "line" }, "attributes": attributes })
+}
+
+/// One OTLP/JSON request of `records` from the resource `service` on `host`.
+fn from_host(service: &str, host: &str, records: Vec<Value>) -> Value {
+    json!({ "resourceLogs": [{
+        "resource": { "attributes": [
+            { "key": "service.name", "value": { "stringValue": service } },
+            { "key": "host.name", "value": { "stringValue": host } }
+        ] },
+        "scopeLogs": [{ "logRecords": records }]
+    }] })
+}
+
+fn counted(list: &Value) -> Vec<(String, i64)> {
+    list["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| {
+            (
+                value["name"].as_str().unwrap().to_owned(),
+                value["count"].as_i64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// `dateRange` as a query parameter.
+fn range(range: Value) -> String {
+    form_urlencoded::byte_serialize(range.to_string().as_bytes()).collect()
+}
+
+/// Attribute names and values come from the newest lines of the range: below that many lines, all of them.
+#[tokio::test]
+async fn attribute_names_and_values_of_the_newest_lines() {
+    let setup = Setup::new().await;
+    let resource = from_host;
+    setup
+        .export(resource(
+            "checkout",
+            "checkout-1",
+            vec![
+                record(50, json!({ "http.route": "/cart", "tenant": "acme" })),
+                record(40, json!({ "http.route": "/cart", "region": "eu" })),
+                record(30, json!({ "http.route": "/orders" })),
+            ],
+        ))
+        .await;
+    setup
+        .export(resource(
+            "web",
+            "web-1",
+            vec![
+                record(20, json!({ "http.route": "/cart", "retry": "1" })),
+                record(10, json!({ "page": "/home" })),
+            ],
+        ))
+        .await;
+
+    let keys = setup.get("attributes/?limit=1000").await;
+    let all = setup
+        .texts("SELECT DISTINCT j.key FROM log_records l, json_each(l.attributes) j ORDER BY 1")
+        .await;
+    assert_eq!(names(&keys), all);
+    assert_eq!(keys["count"], all.len());
+    assert_eq!(
+        names(&setup.get("attributes/?search=ROU").await),
+        ["http.route"]
+    );
+    let resource_keys = setup.get("attributes/?attribute_type=resource").await;
+    assert_eq!(names(&resource_keys), ["host.name", "service.name"]);
+
+    let counted = counted(&setup.get("values/?key=http.route").await);
+    let scanned = setup
+        .texts(
+            "SELECT r || ':' || n FROM (SELECT json_extract(attributes, '$.\"http.route\"') AS r, \
+             count(*) AS n FROM log_records GROUP BY 1) WHERE r IS NOT NULL ORDER BY n DESC, r",
+        )
+        .await;
+    assert_eq!(
+        counted
+            .iter()
+            .map(|(name, count)| format!("{name}:{count}"))
+            .collect::<Vec<_>>(),
+        scanned
+    );
+    assert_eq!(
+        counted,
+        [("/cart".to_owned(), 3), ("/orders".to_owned(), 1)]
+    );
+    assert_eq!(
+        names(&setup.get("values/?key=http.route&value=ORD").await),
+        ["/orders"]
+    );
+    let hosts = setup
+        .get("values/?key=host.name&attribute_type=resource")
+        .await;
+    assert_eq!(names(&hosts), ["checkout-1", "web-1"]);
+    assert_eq!(hosts["results"][0]["count"], 3);
+}
+
+/// The service list reads each resource once: every service seen since the range began, without counts.
+#[tokio::test]
+async fn services_come_from_the_resources_seen_in_the_range() {
+    let setup = Setup::new().await;
+    setup
+        .export(otlp(
+            "checkout",
+            &[(5, "INFO", "up", 200), (7_200, "INFO", "up", 200)],
+        ))
+        .await;
+    for service in ["web", "worker"] {
+        setup.export(otlp(service, &[(5, "INFO", "up", 200)])).await;
+    }
+    // Lines aren't read: a service whose lines are gone is still listed while its resource was seen.
+    toasty::sql::statement("DELETE FROM log_records WHERE service_name = 'web'")
+        .exec(&mut setup.db.clone())
+        .await
+        .unwrap();
+    let two_hours_ago = (jiff::Timestamp::now().as_microsecond() - 7_200_000_000).to_string();
+    toasty::sql::statement(format!(
+        "UPDATE log_resources SET last_seen_us = {two_hours_ago} \
+         WHERE json_extract(attributes, '$.\"service.name\"') = 'worker'"
+    ))
+    .exec(&mut setup.db.clone())
+    .await
+    .unwrap();
+
+    let services = |from: &str, value: &str| {
+        let range = range(json!({ "date_from": from }));
+        format!("values/?key=service.name&attribute_type=resource&dateRange={range}&value={value}")
+    };
+    let hour = setup.get(&services("-1h", "")).await;
+    assert_eq!(names(&hour), ["web", "checkout"]);
+    assert!(
+        hour["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["count"] == 0)
+    );
+    assert_eq!(
+        names(&setup.get(&services("-3h", "")).await),
+        ["web", "checkout", "worker"]
+    );
+    assert_eq!(names(&setup.get(&services("-3h", "OR")).await), ["worker"]);
+    let named = range(json!(["worker", "web", "nobody"]));
+    let picked = format!("{}&serviceNames={named}", services("-3h", ""));
+    assert_eq!(names(&setup.get(&picked).await), ["web", "worker"]);
+
+    // With an end, the range's lines are counted: the resources' sightings can't bound it.
+    let iso = |ago_us: i64| {
+        let at = jiff::Timestamp::now().as_microsecond() - ago_us;
+        jiff::Timestamp::from_microsecond(at).unwrap().to_string()
+    };
+    let resource = "values/?key=service.name&attribute_type=resource";
+    let early = range(json!({ "date_from": "-3h", "date_to": iso(3_600_000_000) }));
+    let early = setup.get(&format!("{resource}&dateRange={early}")).await;
+    assert_eq!(counted(&early), [("checkout".to_owned(), 1)]);
+    let until = form_urlencoded::byte_serialize(iso(-60_000_000).as_bytes()).collect::<String>();
+    let all = format!("{resource}&date_from=-3h&date_to={until}");
+    assert_eq!(
+        counted(&setup.get(&all).await),
+        [("checkout".to_owned(), 2), ("worker".to_owned(), 1)]
+    );
+    let one = format!("{all}&serviceNames={}", range(json!(["worker"])));
+    assert_eq!(counted(&setup.get(&one).await), [("worker".to_owned(), 1)]);
+    let typed = format!("{all}&value=KOUT");
+    assert_eq!(
+        counted(&setup.get(&typed).await),
+        [("checkout".to_owned(), 2)]
+    );
+}
+
+/// `values/` counts the newest lines that have the key and the value typed, however old they are in the
+/// range; `attributes/` names only what the newest lines of the range hold.
+#[tokio::test]
+async fn values_past_the_newest_lines() {
+    let setup = Setup::new().await;
+    let quiet: Vec<Value> = (0..50)
+        .map(|n| {
+            record(
+                9_000,
+                json!({ "qk": format!("q{}", n % 2), "common": "cq" }),
+            )
+        })
+        .collect();
+    setup.export(from_host("quiet", "q-1", quiet)).await;
+    let old: Vec<Value> = (0..300)
+        .map(|n| record(7_200, json!({ "rare": format!("r{}", n % 3) })))
+        .collect();
+    setup.export(from_host("batch", "b-1", old)).await;
+    for part in 0..5 {
+        let chatty: Vec<Value> = (0..4_010)
+            .map(|n| {
+                record(
+                    1 + (part * 4_010 + n) % 3_000,
+                    json!({ "common": "cc", "route": "/x" }),
+                )
+            })
+            .collect();
+        setup.export(from_host("chatty", "c-1", chatty)).await;
+    }
+    let six = range(json!({ "date_from": "-6h" }));
+    let values =
+        |key: &str, value: &str| format!("values/?key={key}&value={value}&dateRange={six}");
+
+    assert_eq!(
+        counted(&setup.get(&values("qk", "")).await),
+        [("q0".to_owned(), 25), ("q1".to_owned(), 25)]
+    );
+    assert_eq!(
+        counted(&setup.get(&values("rare", "")).await),
+        [
+            ("r0".to_owned(), 100),
+            ("r1".to_owned(), 100),
+            ("r2".to_owned(), 100)
+        ]
+    );
+    assert_eq!(
+        counted(&setup.get(&values("common", "Q")).await),
+        [("cq".to_owned(), 50)]
+    );
+    assert_eq!(
+        counted(&setup.get(&values("common", "")).await),
+        [("cc".to_owned(), 20_000)],
+        "counted within the newest 20,000 lines that have it"
+    );
+    assert!(counted(&setup.get(&values("common", "nothing")).await).is_empty());
+    let keys = setup.get(&format!("attributes/?dateRange={six}")).await;
+    assert_eq!(names(&keys), ["common", "route"]);
 }

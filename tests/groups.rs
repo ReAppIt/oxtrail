@@ -847,6 +847,114 @@ async fn funnels_and_retention_aggregate_by_group() {
     );
 }
 
+/// Active users by a group property, counted once per person over distinct pairs, agree with the
+/// statement that joins every event's person; person and group filters combine; retention by group
+/// reads two events.
+#[tokio::test]
+async fn groups_beside_persons() {
+    let setup = Setup::new().await;
+    let mut fixtures = companies();
+    let acme = json!({ "$groups": { "company": "acme" } });
+    fixtures.push(("$pageview", "anon-2", acme, "2026-11-25T12:00:00Z"));
+    let merge = json!({ "$anon_distinct_id": "anon-2", "$set": { "email": "u2@acme.example" } });
+    fixtures.push(("$identify", "u2", merge, "2026-11-25T12:05:00Z"));
+    setup.ingest(&fixtures).await;
+    let series = |math: &str| json!([{ "kind": "EventsNode", "event": "$pageview", "math": math }]);
+    let rows = |body: &Value| -> Vec<(String, Value)> {
+        let mut rows: Vec<(String, Value)> = body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| (row["breakdown_value"].to_string(), row["data"].clone()))
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    };
+    let plan =
+        json!({ "breakdown_type": "group", "breakdown": "plan", "breakdown_group_type_index": 0 });
+    // True of everyone: it makes the statement join each event's person.
+    let anyone = json!([{ "type": "person", "key": "nothing", "operator": "is_not_set" }]);
+    for math in ["dau", "weekly_active", "monthly_active"] {
+        for interval in ["hour", "day"] {
+            let pairs = trends(
+                series(math),
+                json!({ "interval": interval, "breakdownFilter": plan }),
+            );
+            let mut joined = pairs.clone();
+            joined["properties"] = anyone.clone();
+            let pairs = rows(&setup.query(pairs).await);
+            assert_eq!(
+                pairs,
+                rows(&setup.query(joined).await),
+                "{math} by {interval}"
+            );
+            if interval == "day" {
+                let pro = &pairs.iter().find(|row| row.0 == "\"pro\"").unwrap().1;
+                let expected = if math == "dau" { [2, 1, 1] } else { [2, 2, 2] };
+                assert_eq!(pro, &json!(expected), "{math}");
+            }
+        }
+    }
+
+    let both = json!([
+        { "type": "person", "key": "email", "operator": "is_set" },
+        { "type": "group", "key": "plan", "value": ["pro"], "operator": "exact", "group_type_index": 0 }
+    ]);
+    for math in ["total", "dau"] {
+        let body = setup
+            .query(trends(series(math), json!({ "properties": both })))
+            .await;
+        assert_eq!(body["results"][0]["data"], json!([1, 1, 1]), "{math}");
+    }
+    let (_, u2) = setup.get("events/?distinct_id=u2&limit=1").await;
+    let person = u2["results"][0]["person"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pro = json!([both[1]]).to_string();
+    let query: String = form_urlencoded::Serializer::new(String::new())
+        .append_pair("person_id", &person)
+        .append_pair("properties", &pro)
+        .finish();
+    let (status, body) = setup.get(&format!("events/?{query}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let found: Vec<&str> = body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["distinct_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(found, ["u2", "anon-2", "u2"]);
+
+    let retention = json!({
+        "kind": "RetentionQuery",
+        "dateRange": { "date_from": "2026-11-24", "date_to": "2026-11-26" },
+        "aggregation_group_type_index": 0,
+        "retentionFilter": {
+            "targetEntity": { "id": "signed_up", "type": "events" },
+            "returningEntity": { "id": "$pageview", "type": "events" },
+            "retentionType": "retention_recurring",
+            "totalIntervals": 3,
+            "period": "Day"
+        }
+    });
+    let body = setup.query(retention).await;
+    let grid: Vec<Vec<i64>> = body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            row["values"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value["count"].as_f64().unwrap() as i64)
+                .collect()
+        })
+        .collect();
+    assert_eq!(grid, [vec![1, 1, 1], vec![0, 0, 0], vec![0, 0, 0]]);
+}
+
 /// `count` `$groupidentify` events for company `key`, each setting `set(at)`.
 fn identifies(key: &str, count: usize, set: impl Fn(usize) -> Value) -> Vec<(String, Value)> {
     (0..count)

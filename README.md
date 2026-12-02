@@ -58,6 +58,10 @@ docker compose start oxtrail
 
 ## Operations
 
+- **Upgrades.** A new image applies its migrations at start, before it listens. The first start
+  with `0015_read_indexes` builds new indexes on events and logs, about 90 s and a 2.5 GiB memory
+  peak for 4 million events and 1.7 million log lines, during which the health check fails and
+  intake is refused.
 - **Retention.** Each project's Settings say how long logs (14 days unless
   changed) and session recordings (30 days unless changed) are kept, with
   PostHog's settings. Every hour, starting a minute after Oxtrail starts, the

@@ -227,6 +227,30 @@ async fn newest(
         .collect())
 }
 
+/// The properties of the issue's event at `at`, its newest from [`aggregates`], by one seek of the event index;
+/// at the same millisecond the lowest uuid, as [`newest`] orders them. `Null` without one.
+async fn newest_at(
+    db: &toasty::Db,
+    project: uuid::Uuid,
+    issue: uuid::Uuid,
+    at: i64,
+) -> toasty::Result<Value> {
+    let mut sql = Sql::new(project);
+    let statement = format!(
+        "SELECT e.properties FROM events e JOIN error_fingerprints f ON f.project_id = e.project_id \
+         AND f.fingerprint = json_extract(e.properties, '$.\"$exception_fingerprint\"') \
+         WHERE e.project_id = ?1 AND e.event = '$exception' AND e.timestamp_ms = {} AND f.issue_id = {} \
+         ORDER BY e.uuid LIMIT 1",
+        sql.binds.int(at),
+        sql.binds.uuid(issue)
+    );
+    let rows = sql.binds.query(db, &statement, &[Type::String]).await?;
+    Ok(rows
+        .first()
+        .and_then(|row| serde_json::from_str(&row.text(0)).ok())
+        .unwrap_or(Value::Null))
+}
+
 fn last_of(properties: &Value, key: &str) -> Value {
     properties
         .get(key)
@@ -353,13 +377,10 @@ async fn list_issues(
     let mut results = Vec::new();
     for row in page {
         let issue = &issues[&row.issue];
-        let latest = match newest(&state.db, project.id, bounds, row.issue, 0, 1, false).await {
-            Ok(latest) => latest.into_iter().next(),
+        let properties = match newest_at(&state.db, project.id, row.issue, row.last_seen).await {
+            Ok(properties) => properties,
             Err(error) => return unavailable(error),
         };
-        let properties = latest
-            .map(|(_, _, _, properties)| properties)
-            .unwrap_or(Value::Null);
         let mut aggregations = json!({ "occurrences": row.occurrences, "users": row.users.min(row.occurrences), "sessions": row.sessions.min(row.occurrences) });
         if resolution > 0 {
             let counts = volumes
@@ -452,21 +473,23 @@ async fn one_issue(
         Ok(first) => first,
         Err(error) => return unavailable(error),
     };
-    let (current, before, latest) = match (
+    let (current, before) = match (
         aggregates(&state.db, project.id, bounds, Some(issue.id), None).await,
         aggregates(&state.db, project.id, previous, Some(issue.id), None).await,
-        newest(&state.db, project.id, bounds, issue.id, 0, 1, false).await,
     ) {
-        (Ok(current), Ok(before), Ok(latest)) => (current, before, latest),
-        (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => return unavailable(error),
+        (Ok(current), Ok(before)) => (current, before),
+        (Err(error), _) | (_, Err(error)) => return unavailable(error),
     };
     let now = current.first();
     let occurrences = now.map_or(0, |row| row.occurrences);
     let earlier = before.first().map_or(0, |row| row.occurrences);
-    let properties = latest
-        .first()
-        .map(|(_, _, _, properties)| properties.clone())
-        .unwrap_or(Value::Null);
+    let properties = match now {
+        Some(row) => match newest_at(&state.db, project.id, issue.id, row.last_seen).await {
+            Ok(properties) => properties,
+            Err(error) => return unavailable(error),
+        },
+        None => Value::Null,
+    };
     let first_seen_ms = first.get(&issue.id).copied();
     let direction = if first_seen_ms.is_some_and(|first| first >= bounds.0) {
         "new"

@@ -42,7 +42,13 @@ pub struct Project {
 
 /// One event as an SDK sent it.
 #[derive(Debug, toasty::Model)]
-#[index(project_id, timestamp_ms)]
+#[allow(
+    clippy::duplicated_attributes,
+    reason = "three indexes, not one attribute three times"
+)]
+#[index(project_id, timestamp_ms, uuid)]
+#[index(project_id, event, timestamp_ms, uuid, distinct_id)]
+#[index(project_id, distinct_id, timestamp_ms, uuid)]
 pub struct Event {
     /// The SDK's `uuid`, or a new UUIDv7 when it sent none; a repeated one is ignored.
     #[key]
@@ -416,7 +422,7 @@ pub struct ErrorStackFrame {
 
 /// One log line from OTLP, as PostHog's logs table keeps it.
 #[derive(Debug, toasty::Model)]
-#[index(project_id, timestamp_us)]
+#[index(project_id, timestamp_us, uuid, severity_text, service_name)]
 pub struct LogRecord {
     #[key]
     pub uuid: uuid::Uuid,

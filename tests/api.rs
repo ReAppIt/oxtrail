@@ -501,3 +501,186 @@ async fn persons_with_search_and_detail() {
         StatusCode::NOT_FOUND
     );
 }
+
+/// Every page of `path` (`?` already in it) at `limit` a page, followed through `next`: the event ids.
+async fn all_pages(setup: &Setup, path: &str, limit: usize) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut next = Some(path.to_owned());
+    while let Some(path) = next {
+        // `next` doesn't carry the limit.
+        let page = setup.get(&format!("{path}&limit={limit}")).await;
+        let results = page["results"].as_array().unwrap();
+        assert!(results.len() <= limit);
+        ids.extend(
+            results
+                .iter()
+                .map(|event| event["id"].as_str().unwrap().to_owned()),
+        );
+        next = page["next"].as_str().map(str::to_owned);
+    }
+    ids
+}
+
+/// A person's events are read one distinct ID at a time and merged: the same rows and pages as the
+/// project's list keeps for those IDs, whatever else the request filters by.
+#[tokio::test]
+async fn a_persons_events_across_their_distinct_ids() {
+    let setup = Setup::new().await;
+    let (_, project) = setup
+        .call(
+            Method::POST,
+            "/api/projects/",
+            Some(json!({ "name": "Web" })),
+        )
+        .await;
+    let id = project["id"].as_i64().unwrap();
+    let project_id = uuid::Uuid::parse_str(project["uuid"].as_str().unwrap()).unwrap();
+    setup
+        .send(project_id, &[
+            ("$pageview", "anon-1", json!({}), 0),
+            ("$pageview", "other", json!({}), 1),
+            ("$pageview", "anon-2", json!({}), 2),
+            ("$identify", "user-1", json!({ "$anon_distinct_id": "anon-1", "$set": { "email": "ann@shop.example" } }), 3),
+            ("signed_up", "user-1", json!({ "plan": "pro" }), 4),
+            // The same minute from three IDs: the uuid orders them, across the person's IDs too.
+            ("$pageview", "anon-2", json!({ "plan": "free" }), 5),
+            ("$pageview", "other", json!({}), 5),
+            ("$pageview", "anon-1", json!({}), 5),
+            ("$identify", "user-1", json!({ "$anon_distinct_id": "anon-2" }), 6),
+            ("$pageview", "user-1", json!({}), 7),
+            ("$pageview", "other", json!({}), 8),
+        ])
+        .await;
+    let all = setup
+        .get(&format!("/api/projects/{id}/events/?distinct_id=user-1"))
+        .await;
+    let person = all["results"][0]["person"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ann = ["user-1", "anon-1", "anon-2"];
+
+    let encode = |value: Value| {
+        form_urlencoded::byte_serialize(value.to_string().as_bytes()).collect::<String>()
+    };
+    for query in [
+        String::new(),
+        "event=%24pageview".to_owned(),
+        "after=2026-01-01T00:02:00Z&before=2026-01-01T00:07:00Z".to_owned(),
+        format!(
+            "properties={}",
+            encode(json!([{ "key": "plan", "operator": "is_set", "type": "event" }]))
+        ),
+        format!(
+            "properties={}",
+            encode(json!([{ "key": "email", "value": "ann@shop.example", "type": "person" }]))
+        ),
+    ] {
+        let list = setup
+            .get(&format!("/api/projects/{id}/events/?{query}&limit=500"))
+            .await;
+        let expected: Vec<String> = list["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| ann.contains(&event["distinct_id"].as_str().unwrap()))
+            .map(|event| event["id"].as_str().unwrap().to_owned())
+            .collect();
+        assert!(!expected.is_empty(), "{query}");
+        for limit in [1, 2, 100] {
+            let path = format!("/api/projects/{id}/events/?person_id={person}&{query}");
+            assert_eq!(
+                all_pages(&setup, &path, limit).await,
+                expected,
+                "{query}, {limit} a page"
+            );
+        }
+    }
+    let theirs = setup
+        .get(&format!(
+            "/api/projects/{id}/events/?person_id={person}&limit=2"
+        ))
+        .await;
+    assert!(
+        theirs["next"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("person_id={person}"))
+    );
+    let nobody = setup
+        .get(&format!(
+            "/api/projects/{id}/events/?person_id={}",
+            uuid::Uuid::now_v7()
+        ))
+        .await;
+    assert_eq!(nobody, json!({ "results": [], "next": null }));
+}
+
+/// A person with `ids` distinct IDs, each with an event at an interleaved minute, in a project of its own:
+/// the project's number, the person and the ids of the person's events, newest first.
+async fn person_with_ids(setup: &Setup, ids: usize) -> (i64, String, Vec<String>) {
+    let (_, project) = setup
+        .call(
+            Method::POST,
+            "/api/projects/",
+            Some(json!({ "name": format!("Web {ids}") })),
+        )
+        .await;
+    let id = project["id"].as_i64().unwrap();
+    let project_id = uuid::Uuid::parse_str(project["uuid"].as_str().unwrap()).unwrap();
+    let anons: Vec<String> = (1..ids).map(|n| format!("anon-{n}")).collect();
+    let mut events = Vec::new();
+    for (n, anon) in anons.iter().enumerate() {
+        events.push(("$pageview", anon.as_str(), json!({}), (n * 7 % ids) as i64));
+        events.push(("$pageview", "other", json!({}), (n * 11 % ids) as i64));
+    }
+    for (n, anon) in anons.iter().enumerate() {
+        let identify = json!({ "$anon_distinct_id": anon });
+        events.push(("$identify", "big", identify, (ids + n) as i64));
+    }
+    setup.send(project_id, &events).await;
+    let big = setup
+        .get(&format!(
+            "/api/projects/{id}/events/?distinct_id=big&limit=1"
+        ))
+        .await;
+    let person = big["results"][0]["person"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let detail = setup
+        .get(&format!("/api/projects/{id}/persons/{person}/"))
+        .await;
+    assert_eq!(detail["distinct_ids"].as_array().unwrap().len(), ids);
+    let list = setup
+        .get(&format!("/api/projects/{id}/events/?limit=500"))
+        .await;
+    let theirs: Vec<String> = list["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["distinct_id"] != "other")
+        .map(|event| event["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(theirs.len(), 2 * (ids - 1));
+    (id, person, theirs)
+}
+
+/// A person's distinct IDs are read 50 to a statement and merged: the same pages as the project's list.
+#[tokio::test]
+async fn a_person_with_many_distinct_ids() {
+    let setup = Setup::new().await;
+    for ids in [50, 51, 120] {
+        let (id, person, expected) = person_with_ids(&setup, ids).await;
+        let path = format!("/api/projects/{id}/events/?person_id={person}");
+        for limit in [7, 40, 500] {
+            assert_eq!(
+                all_pages(&setup, &path, limit).await,
+                expected,
+                "{ids} ids, {limit} a page"
+            );
+        }
+        let pageviews = format!("{path}&event=%24pageview");
+        assert_eq!(all_pages(&setup, &pageviews, 13).await.len(), ids - 1);
+    }
+}

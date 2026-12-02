@@ -181,7 +181,20 @@ impl Series {
             None => ACTOR.to_owned(),
         }
     }
+
+    /// The math counts persons, so the statement needs each event's person.
+    fn counts_persons(&self) -> bool {
+        self.group.is_none()
+            && matches!(
+                self.math,
+                Math::Dau | Math::WeeklyActive | Math::MonthlyActive
+            )
+    }
 }
+
+/// [`ACTOR`] of the `x` rows of [`Source::pairs`].
+const PAIR_ACTOR: &str =
+    "(CASE WHEN d.person_id IS NULL THEN 'd:' || x.distinct_id ELSE hex(d.person_id) END)";
 
 struct Breakdowns {
     /// `(kind, key, group type index)` per breakdown.
@@ -505,14 +518,59 @@ fn parse_breakdowns(filter: Option<&BreakdownFilter>) -> Result<Breakdowns, Quer
     Ok(breakdowns)
 }
 
-/// `FROM … WHERE …` for one series over `[lower, upper]` milliseconds, with the breakdown columns' SQL.
+/// One series' events: what they must match, the group joins that needs, and the breakdown columns.
+struct Source {
+    conditions: String,
+    group_joins: String,
+    columns: Vec<String>,
+    /// A filter, breakdown or math property reads person properties (`p`).
+    person: bool,
+}
+
+impl Source {
+    /// `FROM … WHERE …`; each event's person is joined when `persons` or a person property asks for it.
+    fn from(&self, persons: bool) -> String {
+        let mut joins = String::new();
+        if persons || self.person {
+            joins += " LEFT JOIN person_distinct_ids d ON d.project_id = e.project_id \
+                      AND d.distinct_id = e.distinct_id";
+        }
+        if self.person {
+            joins += " LEFT JOIN people p ON p.id = d.person_id";
+        }
+        format!(
+            "FROM events e{joins}{} WHERE {}",
+            self.group_joins, self.conditions
+        )
+    }
+
+    /// `FROM` the distinct `(keys…, distinct ID)` of the events, each joined to its person once, and the keys
+    /// as read from it; count persons with [`PAIR_ACTOR`]. Only without person properties.
+    fn pairs(&self, keys: &[String]) -> (String, Vec<String>) {
+        let mut inner: Vec<String> = keys
+            .iter()
+            .enumerate()
+            .map(|(at, key)| format!("{key} AS k{at}"))
+            .collect();
+        inner.push("e.distinct_id AS distinct_id".to_owned());
+        let from = format!(
+            "FROM (SELECT DISTINCT {} {}) x \
+             LEFT JOIN person_distinct_ids d ON d.project_id = ?1 AND d.distinct_id = x.distinct_id",
+            inner.join(", "),
+            self.from(false)
+        );
+        (from, (0..keys.len()).map(|at| format!("x.k{at}")).collect())
+    }
+}
+
+/// One series' events over `[lower, upper]` milliseconds, with the breakdown columns' SQL.
 fn source(
     sql: &mut Sql,
     query: &TrendsQuery,
     series: &Series,
     breakdowns: &Breakdowns,
     (lower, upper): (i64, i64),
-) -> Result<(String, Vec<String>), QueryError> {
+) -> Result<Source, QueryError> {
     let mut conditions = vec![
         "e.project_id = ?1".to_owned(),
         format!("e.timestamp_ms >= {}", sql.binds.int(lower)),
@@ -544,21 +602,12 @@ fn source(
         )
         .map(|property| property.map(|property| property.breakdown()))
         .collect::<Result<Vec<_>, _>>()?;
-    let person_join = if sql.person {
-        " LEFT JOIN people p ON p.id = d.person_id"
-    } else {
-        ""
-    };
-    Ok((
-        format!(
-            "FROM events e \
-             LEFT JOIN person_distinct_ids d ON d.project_id = e.project_id AND d.distinct_id = e.distinct_id\
-             {person_join}{} WHERE {}",
-            sql.group_joins("e"),
-            conditions.join(" AND ")
-        ),
+    Ok(Source {
+        conditions: conditions.join(" AND "),
+        group_joins: sql.group_joins("e"),
         columns,
-    ))
+        person: sql.person,
+    })
 }
 
 type Key = Option<Vec<String>>;
@@ -614,12 +663,20 @@ async fn series_values(
             Interval::Minute | Interval::Hour => bucket_sql(range.interval),
             _ => bucket_sql(Interval::Day),
         };
-        let (from, columns) = source(&mut sql, query, series, breakdowns, (lower - window, upper))?;
-        let select = select_list(
-            &[format!("CAST({truncate} AS INTEGER)"), series.actor()],
-            &columns,
-        );
-        let statement = format!("SELECT DISTINCT {select} {from}");
+        let source = source(&mut sql, query, series, breakdowns, (lower - window, upper))?;
+        let day = format!("CAST({truncate} AS INTEGER)");
+        let statement = if series.counts_persons() && !source.person {
+            let (from, keys) = source.pairs(&[[day].as_slice(), &source.columns].concat());
+            let select = select_list(&[keys[0].clone(), PAIR_ACTOR.to_owned()], &keys[1..]);
+            format!("SELECT DISTINCT {select} {from}")
+        } else {
+            let select = select_list(&[day, series.actor()], &source.columns);
+            format!(
+                "SELECT DISTINCT {select} {}",
+                source.from(series.counts_persons())
+            )
+        };
+        let columns = source.columns;
         let types = types(&[Type::I64, Type::String], columns.len());
         let rows = sql.binds.query(db, &statement, &types).await?;
         let mut seen: HashMap<Vec<String>, Vec<(i64, String)>> = HashMap::new();
@@ -649,9 +706,11 @@ async fn series_values(
 
     let bucket = format!("CAST({} AS INTEGER)", bucket_sql(range.interval));
     let aggregate = aggregate_sql(&mut sql, series)?;
-    let (from, columns) = source(&mut sql, query, series, breakdowns, (lower, upper))?;
+    let source = source(&mut sql, query, series, breakdowns, (lower, upper))?;
+    let from = source.from(series.counts_persons());
+    let columns = &source.columns;
     if let Math::Quantile(q) = math {
-        let select = select_list(&[bucket, format!("CAST({aggregate} AS REAL)")], &columns);
+        let select = select_list(&[bucket, format!("CAST({aggregate} AS REAL)")], columns);
         let statement = format!("SELECT {select} {from} AND {aggregate} IS NOT NULL");
         let rows = sql
             .binds
@@ -683,12 +742,19 @@ async fn series_values(
         return finish(values, breakdowns, buckets.len());
     }
 
-    let select = select_list(&[bucket, format!("CAST({aggregate} AS REAL)")], &columns);
     let group: Vec<String> = std::iter::once(1)
         .chain(3..3 + columns.len())
         .map(|n| n.to_string())
         .collect();
-    let statement = format!("SELECT {select} {from} GROUP BY {}", group.join(", "));
+    let statement = if series.counts_persons() && !source.person {
+        let (from, keys) = source.pairs(&[[bucket].as_slice(), columns].concat());
+        let count = format!("CAST(count(DISTINCT {PAIR_ACTOR}) AS REAL)");
+        let select = select_list(&[keys[0].clone(), count], &keys[1..]);
+        format!("SELECT {select} {from} GROUP BY {}", group.join(", "))
+    } else {
+        let select = select_list(&[bucket, format!("CAST({aggregate} AS REAL)")], columns);
+        format!("SELECT {select} {from} GROUP BY {}", group.join(", "))
+    };
     let rows = sql
         .binds
         .query(
@@ -733,10 +799,12 @@ async fn totals(
     }
     let mut sql = Sql::new(project);
     let aggregate = aggregate_sql(&mut sql, series)?;
-    let (from, columns) = source(&mut sql, query, series, breakdowns, (lower, upper))?;
+    let source = source(&mut sql, query, series, breakdowns, (lower, upper))?;
+    let from = source.from(series.counts_persons());
+    let columns = &source.columns;
     let mut values = Values::new();
     if let Math::Quantile(q) = series.math {
-        let select = select_list(&[format!("CAST({aggregate} AS REAL)")], &columns);
+        let select = select_list(&[format!("CAST({aggregate} AS REAL)")], columns);
         let statement = format!("SELECT {select} {from} AND {aggregate} IS NOT NULL");
         let rows = sql
             .binds
@@ -754,8 +822,17 @@ async fn totals(
         }
         return finish(values, breakdowns, 1);
     }
-    let select = select_list(&[format!("CAST({aggregate} AS REAL)")], &columns);
-    let mut statement = format!("SELECT {select} {from}");
+    let mut statement = if series.counts_persons() && !source.person {
+        let (from, keys) = source.pairs(columns);
+        let select = select_list(
+            &[format!("CAST(count(DISTINCT {PAIR_ACTOR}) AS REAL)")],
+            &keys,
+        );
+        format!("SELECT {select} {from}")
+    } else {
+        let select = select_list(&[format!("CAST({aggregate} AS REAL)")], columns);
+        format!("SELECT {select} {from}")
+    };
     if !columns.is_empty() {
         let group: Vec<String> = (2..=columns.len() + 1).map(|n| n.to_string()).collect();
         statement += &format!(" GROUP BY {}", group.join(", "));

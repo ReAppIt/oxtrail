@@ -381,6 +381,272 @@ async fn retention_cohorts_like_posthog() {
     assert_eq!(grid(&body)[0], [2.0, 2.0, 2.0]);
 }
 
+fn page(path: &str, browser: Option<&str>) -> Value {
+    let mut properties = json!({ "$pathname": path });
+    if let Some(browser) = browser {
+        properties["$browser"] = json!(browser);
+    }
+    properties
+}
+
+/// Funnels and retention read each event name once: two steps or entities on `$pageview` with their own
+/// filters, exclusions and breakdowns answer as when every event of the range was read.
+#[tokio::test]
+async fn steps_and_entities_on_one_event() {
+    let setup = Setup::new().await;
+    let project = setup
+        .project(&[
+            // A converts; B cancels between the product and the cart; C views the cart first.
+            (
+                "$pageview",
+                "a",
+                page("/product", Some("Chrome")),
+                "2026-11-24T10:00:00Z",
+            ),
+            (
+                "$pageview",
+                "a",
+                page("/cart", Some("Chrome")),
+                "2026-11-24T10:05:00Z",
+            ),
+            ("order_completed", "a", json!({}), "2026-11-24T10:10:00Z"),
+            (
+                "$pageview",
+                "b",
+                page("/product", Some("Safari")),
+                "2026-11-25T10:00:00Z",
+            ),
+            (
+                "$pageview",
+                "b",
+                page("/cart", Some("Safari")),
+                "2026-11-25T10:05:00Z",
+            ),
+            ("cancelled", "b", json!({}), "2026-11-25T10:06:00Z"),
+            ("order_completed", "b", json!({}), "2026-11-25T10:10:00Z"),
+            (
+                "$pageview",
+                "c",
+                page("/cart", Some("Chrome")),
+                "2026-11-26T10:00:00Z",
+            ),
+            (
+                "$pageview",
+                "c",
+                page("/product", Some("Chrome")),
+                "2026-11-26T10:05:00Z",
+            ),
+            (
+                "$pageview",
+                "d",
+                page("/product", None),
+                "2026-11-27T10:00:00Z",
+            ),
+            (
+                "$pageview",
+                "d",
+                page("/product", None),
+                "2026-11-27T10:01:00Z",
+            ),
+            (
+                "$pageview",
+                "d",
+                page("/cart", None),
+                "2026-11-27T10:02:00Z",
+            ),
+        ])
+        .await;
+    let step = |path: &str| {
+        json!({ "kind": "EventsNode", "event": "$pageview", "properties": [
+            { "key": "$pathname", "value": path, "operator": "exact", "type": "event" }
+        ] })
+    };
+    let funnel = |series: Value, extra: Value| {
+        let mut query = json!({
+            "kind": "FunnelsQuery",
+            "series": series,
+            "dateRange": { "date_from": "2026-11-24", "date_to": "2026-11-30" },
+        });
+        query
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        query
+    };
+    let steps = json!([step("/product"), step("/cart"), { "kind": "EventsNode", "event": "order_completed" }]);
+    let plain = setup
+        .query(&project, funnel(steps.clone(), json!({})))
+        .await;
+    assert_eq!(counts(&plain["results"]), [4, 3, 2]);
+    // A step without an event reads every event of the range, and agrees.
+    let anything = json!([step("/product"), { "kind": "EventsNode", "properties": [
+        { "key": "$pathname", "value": "/cart", "operator": "exact", "type": "event" }
+    ] }, { "kind": "EventsNode", "event": "order_completed" }]);
+    let without = setup.query(&project, funnel(anything, json!({}))).await;
+    assert_eq!(counts(&without["results"]), [4, 3, 2]);
+
+    let cancelled = json!({ "funnelsFilter": { "exclusions": [
+        { "kind": "EventsNode", "event": "cancelled", "funnelFromStep": 1, "funnelToStep": 2 }
+    ] } });
+    let excluded = setup
+        .query(&project, funnel(steps.clone(), cancelled.clone()))
+        .await;
+    assert_eq!(counts(&excluded["results"]), [3, 2, 1]);
+    let mut broken = cancelled;
+    broken["breakdownFilter"] = json!({ "breakdown": "$browser", "breakdown_type": "event" });
+    let groups = setup.query(&project, funnel(steps, broken)).await;
+    let groups: Vec<(Value, Vec<i64>)> = groups["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|steps| (steps[0]["breakdown_value"].clone(), counts(steps)))
+        .collect();
+    assert_eq!(
+        groups,
+        [
+            (json!(["Chrome"]), vec![2, 1, 1]),
+            (json!([""]), vec![1, 1, 0])
+        ]
+    );
+
+    let project = setup
+        .project(&[
+            (
+                "$pageview",
+                "p1",
+                page("/product", Some("Chrome")),
+                "2026-11-28T09:00:00Z",
+            ),
+            (
+                "$pageview",
+                "p1",
+                page("/cart", Some("Chrome")),
+                "2026-11-29T09:00:00Z",
+            ),
+            (
+                "$pageview",
+                "p1",
+                page("/product", Some("Chrome")),
+                "2026-11-30T09:00:00Z",
+            ),
+            (
+                "$pageview",
+                "p2",
+                page("/cart", Some("Safari")),
+                "2026-11-28T10:00:00Z",
+            ),
+            (
+                "$pageview",
+                "p2",
+                page("/cart", Some("Safari")),
+                "2026-11-30T10:00:00Z",
+            ),
+            (
+                "$pageview",
+                "p3",
+                page("/product", Some("Safari")),
+                "2026-11-29T10:00:00Z",
+            ),
+            ("signed_up", "p4", json!({}), "2026-11-28T11:00:00Z"),
+            (
+                "$pageview",
+                "p4",
+                page("/product", None),
+                "2026-11-29T11:00:00Z",
+            ),
+        ])
+        .await;
+    let entities = |target: Value, returning: Value, kind: &str| {
+        let mut query = retention(kind);
+        query["retentionFilter"]["targetEntity"] = target;
+        query["retentionFilter"]["returningEntity"] = returning;
+        query
+    };
+    let pageview = json!({ "id": "$pageview", "type": "events" });
+    let on = |path: &str| {
+        json!({ "id": "$pageview", "type": "events", "properties": [
+            { "key": "$pathname", "value": path, "operator": "exact", "type": "event" }
+        ] })
+    };
+    let same = setup
+        .query(
+            &project,
+            entities(pageview.clone(), pageview.clone(), "retention_recurring"),
+        )
+        .await;
+    assert_eq!(
+        grid(&same),
+        [
+            vec![2.0, 1.0, 2.0],
+            vec![3.0, 1.0, 0.0],
+            vec![2.0, 0.0, 0.0]
+        ]
+    );
+    let first = setup
+        .query(
+            &project,
+            entities(pageview.clone(), pageview.clone(), "retention_first_time"),
+        )
+        .await;
+    assert_eq!(
+        grid(&first),
+        [
+            vec![2.0, 1.0, 2.0],
+            vec![2.0, 0.0, 0.0],
+            vec![0.0, 0.0, 0.0]
+        ]
+    );
+    let product_then_cart = setup
+        .query(
+            &project,
+            entities(on("/product"), on("/cart"), "retention_recurring"),
+        )
+        .await;
+    assert_eq!(
+        grid(&product_then_cart),
+        [
+            vec![1.0, 1.0, 0.0],
+            vec![2.0, 0.0, 0.0],
+            vec![1.0, 0.0, 0.0]
+        ]
+    );
+    let breakdown = json!({ "breakdown": "$browser", "breakdown_type": "event" });
+    let mut by_browser = entities(pageview.clone(), pageview.clone(), "retention_recurring");
+    by_browser["breakdownFilter"] = breakdown.clone();
+    let body = setup.query(&project, by_browser).await;
+    let values: Vec<&Value> = body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| &row["breakdown_value"])
+        .step_by(3)
+        .collect();
+    assert_eq!(values, [&json!("Chrome"), &json!("Safari"), &json!("")]);
+    assert_eq!(
+        grid(&body),
+        [
+            vec![1.0, 1.0, 1.0],
+            vec![1.0, 1.0, 0.0],
+            vec![1.0, 0.0, 0.0],
+            vec![1.0, 0.0, 1.0],
+            vec![1.0, 0.0, 0.0],
+            vec![1.0, 0.0, 0.0],
+            vec![0.0, 0.0, 0.0],
+            vec![1.0, 0.0, 0.0],
+            vec![0.0, 0.0, 0.0],
+        ]
+    );
+    let mut signups = entities(
+        json!({ "id": "signed_up", "type": "events" }),
+        pageview,
+        "retention_recurring",
+    );
+    signups["breakdownFilter"] = breakdown;
+    let body = setup.query(&project, signups).await;
+    assert_eq!(body["results"][0]["breakdown_value"], "");
+    assert_eq!(grid(&body)[0], [1.0, 1.0, 0.0]);
+}
+
 #[tokio::test]
 async fn saved_insights_on_dashboards() {
     let setup = Setup::new().await;
