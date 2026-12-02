@@ -289,3 +289,88 @@ async fn posthog_and_sentry_errors_share_issues() {
         .await;
     assert_eq!(found.len(), 1);
 }
+
+impl Setup {
+    /// Sends `events` as one posthog-js batch and waits until `count` events are stored.
+    async fn batch(&self, events: Value, count: usize) {
+        let body = json!({ "api_key": self.token, "batch": events });
+        let (status, _) = self.call(Method::POST, "/batch/", Some(body), None).await;
+        assert_eq!(status, StatusCode::OK);
+        self.stored(count).await;
+    }
+
+    /// Sends one event as Sentry's browser SDK does and waits until `count` events are stored.
+    async fn sentry(&self, event: Value, count: usize) {
+        let envelope = format!("{{}}\n{{\"type\":\"event\"}}\n{event}");
+        let path = format!("/api/{}/envelope/?sentry_key={}", self.number, self.token);
+        let (status, _) = self.call(Method::POST, &path, None, Some(&envelope)).await;
+        assert_eq!(status, StatusCode::OK);
+        self.stored(count).await;
+    }
+}
+
+fn sentry_type_error(event_id: &str, user: &str) -> Value {
+    let list = type_error("getCartItem");
+    json!({
+        "event_id": event_id, "platform": "javascript", "level": "error",
+        "exception": { "values": [{ "type": list[0]["type"], "value": list[0]["value"],
+            "mechanism": list[0]["mechanism"], "stacktrace": { "frames": list[0]["stacktrace"]["frames"] } }] },
+        "user": { "id": user },
+        "sdk": { "name": "sentry.javascript.browser", "version": "11.21.0" }
+    })
+}
+
+/// An app that gives Sentry PostHog's distinct ID as the user: both SDKs' reports count one person.
+#[tokio::test]
+async fn a_sentry_user_that_is_a_distinct_id_is_that_person() {
+    let setup = Setup::new().await;
+    setup
+        .batch(
+            json!([{ "event": "$exception", "distinct_id": "anon-1", "properties": {
+                "$lib": "web", "$exception_list": type_error("getCartItem"), "$process_person_profile": false } }]),
+            1,
+        )
+        .await;
+    setup
+        .sentry(
+            sentry_type_error("6b3a1f0c9d2e4a7b8c1d2e3f4a5b6c70", "anon-1"),
+            2,
+        )
+        .await;
+    setup
+        .batch(
+            json!([{ "event": "$identify", "distinct_id": "ann@example.com",
+                "properties": { "$anon_distinct_id": "anon-1" } }]),
+            3,
+        )
+        .await;
+    setup
+        .sentry(
+            sentry_type_error("6b3a1f0c9d2e4a7b8c1d2e3f4a5b6c71", "ann@example.com"),
+            4,
+        )
+        .await;
+
+    let issues = setup.issues(json!({})).await;
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0]["aggregations"]["occurrences"], 3);
+    assert_eq!(issues[0]["aggregations"]["users"], 1);
+    let (_, persons) = setup
+        .call(
+            Method::GET,
+            &format!("/api/projects/{}/persons/", setup.project),
+            None,
+            None,
+        )
+        .await;
+    let persons = persons["results"].as_array().unwrap();
+    assert_eq!(persons.len(), 1, "{persons:?}");
+    let mut ids: Vec<&str> = persons[0]["distinct_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["ann@example.com", "anon-1"]);
+}

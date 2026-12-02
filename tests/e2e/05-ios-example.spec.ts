@@ -61,6 +61,13 @@ test("posthog-ios and sentry-cocoa: events, the identified person, a log and the
   await page.getByRole("link", { name: email }).first().click();
   await expect(page.getByRole("heading", { name: email })).toBeVisible();
   await expect(page.getByText("Identified")).toBeVisible();
+  // Sentry's user is PostHog's distinct ID: both reports of the failure are this person's.
+  await expect(async () => {
+    await page.reload();
+    await expect(page.getByRole("button", { name: "$exception", exact: true })).toHaveCount(2, {
+      timeout: 1_000,
+    });
+  }).toPass({ timeout: 30_000 });
 
   await waitForLog(page, "Added to cart", "ios-shop");
 

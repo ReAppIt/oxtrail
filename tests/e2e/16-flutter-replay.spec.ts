@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { type Page, expect, test } from "@playwright/test";
+import { type Locator, type Page, expect, test } from "@playwright/test";
 
 import { createProject, signIn, waitForEvent, waitForLog } from "./admin.ts";
 
@@ -15,6 +15,16 @@ test.skip(
 
 function tab(page: Page, name: string) {
   return page.getByRole("navigation", { name: "Project" }).getByRole("link", { name });
+}
+
+/** Each row's occurrences and users, as the Errors tab lists them. */
+function issueCounts(rows: Locator) {
+  return rows.evaluateAll((found) =>
+    found.map((row) => {
+      const cells = row.querySelectorAll("td");
+      return { occurrences: Number(cells[0]?.textContent), users: Number(cells[1]?.textContent) };
+    }),
+  );
 }
 
 test("posthog_flutter and sentry_flutter on an emulator: events, a log, a recording and the failed checkout", async ({
@@ -76,17 +86,16 @@ test("posthog_flutter and sentry_flutter on an emulator: events, a log, a record
   await expect(page.locator("dt:text-is('Sent by') + dd")).toHaveText(/^posthog-/);
   await expect(page.frameLocator(".replay-screen iframe").locator("img").first()).toBeVisible();
 
-  // Same frames from the same trace, but each SDK marks an async gap its own way: count both reports, in one issue or two.
+  // Same frames from the same trace, async gaps matched at intake: count both reports, in one issue or two.
   await tab(page, "Errors").click();
   const issues = page.getByRole("row").filter({ hasText: "Payment provider unreachable" });
   await expect(async () => {
     await page.reload();
-    const occurrences = await issues.evaluateAll((rows) =>
-      rows.map((row) => Number(row.querySelector("td")?.textContent)),
-    );
-    expect(occurrences.reduce((sum, count) => sum + count, 0)).toBe(2);
+    const counts = await issueCounts(issues);
+    expect(counts.reduce((sum, issue) => sum + issue.occurrences, 0)).toBe(2);
+    expect(counts.map((issue) => issue.users)).toEqual(counts.map(() => 1));
   }).toPass({ timeout: 60_000 });
-  test.info().annotations.push({ type: "error issues", description: String(await issues.count()) });
+  console.log(`Flutter: the failed checkout's reports are in ${await issues.count()} issue(s)`);
   await issues.first().getByRole("link").click();
   await expect(page.getByRole("heading", { name: "PaymentFailure", exact: true })).toBeVisible();
   await expect(page.getByRole("list", { name: "PaymentFailure stack trace" })).toContainText(

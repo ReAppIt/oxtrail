@@ -15,9 +15,14 @@ export function connect(host: string, token: string, { replay = false } = {}) {
   });
 }
 
-/** Starts Sentry for errors only: no session updates, no performance tracing. An empty `dsn` leaves it off. */
-export function startSentry(dsn: string) {
+/**
+ * Starts Sentry for errors only: no session updates, no performance tracing. An empty `dsn` leaves it off.
+ * Resolves once Sentry's user is PostHog's distinct ID, which the client reads from its storage first.
+ */
+export async function startSentry(dsn: string, posthog: PostHog) {
   Sentry.init({ dsn, enableAutoSessionTracking: false, enableAutoPerformanceTracing: false });
+  await posthog.ready();
+  Sentry.setUser({ id: posthog.getDistinctId() });
 }
 
 export function addToCart(posthog: PostHog) {
@@ -41,6 +46,7 @@ export function checkOut(posthog: PostHog) {
 
 export function signIn(posthog: PostHog, email: string) {
   posthog.identify(email, { email });
+  Sentry.setUser({ id: posthog.getDistinctId() });
 }
 
 /** Stands for a payment provider that is down. */

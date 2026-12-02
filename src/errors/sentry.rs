@@ -616,7 +616,19 @@ fn debug_ids(event: &Value) -> HashMap<String, String> {
         .collect()
 }
 
-/// A Sentry exception value as a `$exception_list` item, its frames in the platform PostHog uses.
+/// The `abs_path` of the frame both Dart SDKs put between the traces of an asynchronous chain.
+const ASYNC_GAP: &str = "<asynchronous suspension>";
+
+/// Sentry Dart's gap frame (only `abs_path`, `sentry_stack_trace_factory.dart`) as posthog_flutter's
+/// (`dart_exception_processor.dart`); `None` for any other frame.
+fn dart_gap(frame: &Value) -> Option<Value> {
+    let bare = frame.get("platform").and_then(Value::as_str).is_none();
+    (bare && frame.get("abs_path").and_then(Value::as_str) == Some(ASYNC_GAP)).then(
+        || json!({ "platform": "dart", "abs_path": ASYNC_GAP, "in_app": false, "synthetic": true }),
+    )
+}
+
+/// A Sentry exception value as a `$exception_list` item, its frames as the platform's PostHog SDK sends them.
 fn exception(
     value: &Value,
     platform: &str,
@@ -632,6 +644,7 @@ fn exception(
         ]
         .iter()
         .any(|name| sdk.starts_with(name));
+    let dart = sdk.starts_with("sentry.dart");
     let mut item = json!({
         "type": text("type").unwrap_or("Error"),
         "value": text("value").unwrap_or_default(),
@@ -659,10 +672,17 @@ fn exception(
         .pointer("/stacktrace/frames")
         .and_then(Value::as_array)
     {
-        let frames: Vec<Value> = frames
+        let mut frames: Vec<Value> = frames
             .iter()
-            .map(|frame| self::frame(frame, platform, node, debug_ids))
+            .map(|frame| match dart_gap(frame) {
+                Some(gap) if dart => gap,
+                _ => self::frame(frame, platform, node, debug_ids),
+            })
             .collect();
+        // posthog-js, posthog-node and posthog-react-native fold repeated cycles; Sentry's JavaScript SDKs don't.
+        if sdk.starts_with("sentry.javascript.") {
+            super::cycles::fold(&mut frames);
+        }
         item["stacktrace"] = json!({ "type": "raw", "frames": frames });
     }
     item
@@ -778,5 +798,90 @@ mod tests {
         let properties: Value = serde_json::from_str(&event.properties).unwrap();
         assert_eq!(properties["$lib"], "sentry.javascript.browser");
         assert_eq!(properties["$pathname"], "/checkout");
+    }
+
+    fn sentry_fingerprint(event: &Value) -> (String, Value) {
+        let event = to_event(
+            uuid::Uuid::nil(),
+            event,
+            &Value::Null,
+            &HeaderMap::new(),
+            None,
+            None,
+        )
+        .unwrap();
+        let properties: Value = serde_json::from_str(&event.properties).unwrap();
+        (
+            event.exception.unwrap().fingerprint,
+            properties["$exception_list"][0]["stacktrace"]["frames"].clone(),
+        )
+    }
+
+    fn posthog_fingerprint(lib: &str, kind: &str, frames: Value) -> String {
+        let mut properties = json!({ "$lib": lib, "$exception_list": [{ "type": kind,
+            "value": "Payment provider unreachable", "stacktrace": { "type": "raw", "frames": frames } }] });
+        super::super::prepare("$exception", properties.as_object_mut().unwrap())
+            .unwrap()
+            .fingerprint
+    }
+
+    /// posthog_flutter's and sentry_flutter's frames of one trace, an asynchronous gap included: one issue.
+    #[test]
+    fn a_sentry_dart_gap_fingerprints_like_posthog_flutters() {
+        let dart = |abs_path: &str, function: &str, line: u64| {
+            json!({ "platform": "dart", "abs_path": abs_path, "function": function, "in_app": true,
+                "filename": abs_path.rsplit('/').next(), "package": "oxtrail_shop", "lineno": line, "colno": 5 })
+        };
+        let shop = "package:oxtrail_shop/shop.dart";
+        let posthog = json!([dart(shop, "Shop.load", 9),
+            { "platform": "dart", "abs_path": ASYNC_GAP, "in_app": false, "synthetic": true },
+            dart(shop, "Shop.checkOut", 52), dart(shop, "Shop._chargeCard", 64)]);
+        let sentry = json!({ "event_id": "6b3a1f0c9d2e4a7b8c1d2e3f4a5b6c7e", "platform": "other",
+            "exception": { "values": [{ "type": "PaymentFailure", "value": "Payment provider unreachable",
+                "stacktrace": { "frames": [dart(shop, "Shop.load", 9), { "abs_path": ASYNC_GAP },
+                    dart(shop, "Shop.checkOut", 52), dart(shop, "Shop._chargeCard", 64)] } }] },
+            "sdk": { "name": "sentry.dart.flutter", "version": "10.5.0" } });
+        let (fingerprint, frames) = sentry_fingerprint(&sentry);
+        assert_eq!(frames[1], posthog[1]);
+        assert_eq!(
+            fingerprint,
+            posthog_fingerprint("posthog-flutter", "PaymentFailure", posthog)
+        );
+    }
+
+    /// A recursion from one call site, which posthog-react-native folds and Sentry sends whole: one issue.
+    #[test]
+    fn a_sentry_javascript_stack_folds_like_posthogs() {
+        let js = |function: &str, line: u64, column: u64| json!({ "filename": "app:///index.android.bundle", "function": function, "lineno": line, "colno": column });
+        let with_platform = |frames: &[Value]| {
+            let mut frames = frames.to_vec();
+            for frame in &mut frames {
+                frame["platform"] = json!("hermes");
+            }
+            Value::Array(frames)
+        };
+        let outer = js("onPress", 1, 400);
+        let retry = js("retry", 1, 230);
+        let posthog = [
+            outer.clone(),
+            retry.clone(),
+            js("retry", 1, 260),
+            js("chargeCard", 1, 90),
+        ];
+        let mut sent = posthog.to_vec();
+        sent.insert(1, retry);
+        let sentry = json!({ "event_id": "6b3a1f0c9d2e4a7b8c1d2e3f4a5b6c7f", "platform": "javascript",
+            "exception": { "values": [{ "type": "Error", "value": "Payment provider unreachable",
+                "stacktrace": { "frames": sent } }] },
+            "sdk": { "name": "sentry.javascript.react-native", "version": "8.36.0" } });
+        let (fingerprint, frames) = sentry_fingerprint(&sentry);
+        assert_eq!(frames.as_array().unwrap().len(), 4);
+        assert_eq!(
+            fingerprint,
+            posthog_fingerprint("posthog-react-native", "Error", with_platform(&posthog))
+        );
+        let mut android = sentry.clone();
+        android["sdk"]["name"] = json!("sentry.java.android");
+        assert_eq!(sentry_fingerprint(&android).1.as_array().unwrap().len(), 5);
     }
 }

@@ -22,6 +22,10 @@ if (host && token) {
 }
 if (dsn) {
   Sentry.init({ dsn });
+  // Sentry's user follows PostHog's distinct ID, identify included, so both SDKs' reports count one user.
+  const shareUser = () => Sentry.setUser({ id: posthog.get_distinct_id() });
+  shareUser();
+  posthog.on("eventCaptured", shareUser);
 }
 
 createRoot(document.getElementById("root")!).render(

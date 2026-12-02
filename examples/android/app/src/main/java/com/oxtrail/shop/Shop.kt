@@ -6,6 +6,7 @@ import com.posthog.android.PostHogAndroid
 import com.posthog.android.PostHogAndroidConfig
 import io.sentry.Sentry
 import io.sentry.android.core.SentryAndroid
+import io.sentry.protocol.User
 
 /** What the shop sends to Oxtrail, through posthog-android and Sentry's Android SDK as any app would use them. */
 object Shop {
@@ -36,6 +37,12 @@ object Shop {
             options.isEnableAutoSessionTracking = false
             options.isAnrEnabled = false
         }
+        shareUser()
+    }
+
+    /** Makes Sentry's user PostHog's distinct ID, so both SDKs' reports count one user. */
+    private fun shareUser() {
+        Sentry.setUser(User().apply { id = PostHog.distinctId() })
     }
 
     fun addToCart() {
@@ -55,6 +62,7 @@ object Shop {
 
     fun signIn(email: String) {
         PostHog.identify(email, userProperties = mapOf("email" to email))
+        shareUser()
     }
 
     fun flush() {

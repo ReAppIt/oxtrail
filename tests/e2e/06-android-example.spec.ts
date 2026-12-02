@@ -60,13 +60,14 @@ test("posthog-android and Sentry's Android SDK: events, the person, a log and on
 
   await waitForLog(page, "Added to cart", "android-shop");
 
-  // Both SDKs send the Throwable's own frames, class as module and method as function: one fingerprint.
+  // Both SDKs send the Throwable's own frames, and Sentry's user is PostHog's distinct ID: one issue, one user.
   await tab(page, "Errors").click();
   const issue = page.getByRole("row", { name: /Payment provider unreachable/ });
   await expect(async () => {
     await page.reload();
     await expect(issue.getByRole("cell").first()).toHaveText("2", { timeout: 1_000 });
   }).toPass({ timeout: 30_000 });
+  await expect(issue.getByRole("cell").nth(1)).toHaveText("1");
   await issue.getByRole("link").click();
   await expect(
     page.getByRole("heading", { name: "IllegalStateException", exact: true }),

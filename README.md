@@ -321,9 +321,13 @@ Each mobile example also reports a failed checkout twice: with PostHog's SDK and
 platform's Sentry SDK (sentry-cocoa, sentry-android, sentry_flutter, `@sentry/react-native`),
 which takes the DSN from the project's Settings (`SENTRY_DSN` for the runners, `-PsentryDsn=`,
 `--dart-define=SENTRY_DSN=`, `EXPO_PUBLIC_SENTRY_DSN`, `-sentryDsn`); without a DSN Sentry stays
-off. On the Android emulator the DSN's host is `10.0.2.2:<port>`. The React Native example
-leaves out Sentry's Expo config plugin, and the workspace drops `@sentry/cli` (FSL-1.1-MIT) with
-a pnpm override, so no build tries to upload source maps.
+off. Each example, the React one too, gives Sentry PostHog's distinct ID as the user, so the two
+reports count one user; they land in one issue, except on iOS, whose Sentry frames need Apple
+symbolication, and in the Flutter runner, whose test harness hands posthog_flutter a longer chain
+([`docs/compat/errors.md`](docs/compat/errors.md#3-sentry-sdks)). On the Android emulator the
+DSN's host is `10.0.2.2:<port>`. The React Native example leaves out Sentry's Expo config plugin,
+and the workspace drops `@sentry/cli` (FSL-1.1-MIT) with a pnpm override, so no build tries to
+upload source maps.
 
 The portal checks run each example and then find what it sent in the
 dashboard.
