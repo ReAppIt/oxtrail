@@ -204,7 +204,8 @@ impl EventWriter {
         &self,
         snapshot: crate::replay::Snapshot,
     ) -> Result<(), QueueFull> {
-        let budget = self.reserve(BUDGET_UNIT + snapshot.block.len())?;
+        let bytes = BUDGET_UNIT + snapshot.block.len() + snapshot.summary.console_bytes();
+        let budget = self.reserve(bytes)?;
         self.job(Write::Recording(Box::new(snapshot)), Some(budget))
             .await
             .map(drop)
@@ -329,7 +330,7 @@ async fn store_fresh(db: &mut toasty::Db, chunk: Vec<NewEvent>) -> anyhow::Resul
         }
     }
     if !fresh.is_empty() {
-        write(db, &fresh, &mut Known::default()).await?;
+        write_all(db, &fresh, &mut Known::default()).await?;
     }
     Ok(fresh.len())
 }
@@ -497,29 +498,54 @@ async fn write_step(db: &mut toasty::Db, write: &mut Write) -> Result<Option<u64
 const ATTEMPTS: u32 = 10;
 
 async fn write_with_retries(db: &mut toasty::Db, batch: &[Queued], known: &mut Known) {
+    let mut rest = batch;
     let mut delay = Duration::from_millis(100);
-    for attempt in 1..=ATTEMPTS {
-        match write(db, batch, known).await {
-            Ok(()) => return,
+    let mut attempt = 1;
+    while !rest.is_empty() && attempt <= ATTEMPTS {
+        match write(db, rest, known).await {
+            Ok(written) => rest = &rest[written..],
             Err(error) => {
-                tracing::error!(%error, attempt, count = batch.len(), "batch write failed; retrying");
+                tracing::error!(%error, attempt, count = rest.len(), "batch write failed; retrying");
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(Duration::from_secs(30));
+                attempt += 1;
             }
         }
     }
-    for queued in batch {
+    for queued in rest {
         if let Err(error) = write(db, std::slice::from_ref(queued), known).await {
             tracing::error!(%error, uuid = %queued.event.uuid, "event lost: it can't be written");
         }
     }
 }
 
-/// Writes `batch` and what it adds to the definitions in one transaction.
-async fn write(db: &mut toasty::Db, batch: &[Queued], known: &mut Known) -> toasty::Result<()> {
+/// Writes all of `batch`, in as many transactions as [`write`] needs.
+async fn write_all(db: &mut toasty::Db, batch: &[Queued], known: &mut Known) -> toasty::Result<()> {
+    let mut rest = batch;
+    while !rest.is_empty() {
+        let written = write(db, rest, known).await?;
+        rest = &rest[written..];
+    }
+    Ok(())
+}
+
+/// Writes the first events of `batch` and what they add to the definitions in one transaction, which ends
+/// once the events and the person and group properties read and written pass [`MAX_BATCH_BYTES`]. Returns how
+/// many events it wrote, at least one.
+async fn write(db: &mut toasty::Db, batch: &[Queued], known: &mut Known) -> toasty::Result<usize> {
     let mut tx = db.transaction().await?;
     let mut sightings = Sightings::default();
+    let mut types = crate::groups::Types::default();
+    let mut groups = crate::groups::Groups::default();
+    let mut bytes = 0;
+    let mut written = 0;
     for Queued { event, .. } in batch {
+        if written > 0 && bytes + groups.bytes() > MAX_BATCH_BYTES {
+            break;
+        }
+        written += 1;
+        bytes += event.weight();
+        let mut properties = std::borrow::Cow::Borrowed(event.properties.as_str());
         match &event.person {
             PersonStep::Drop => continue,
             PersonStep::Personless => {}
@@ -533,15 +559,23 @@ async fn write(db: &mut toasty::Db, batch: &[Queued], known: &mut Known) -> toas
                     uuid: event.uuid,
                 };
                 match store::apply(&mut savepoint, &event_ref, ops).await {
-                    Ok(()) => savepoint.commit().await?,
+                    Ok(person_bytes) => {
+                        savepoint.commit().await?;
+                        bytes += person_bytes;
+                    }
                     Err(error) => {
                         tracing::error!(%error, uuid = %event.uuid, "person update failed");
                         savepoint.rollback().await?;
                     }
                 }
+                if crate::groups::touches(&event.event, &event.properties)
+                    && let Some(changed) =
+                        group_step(&mut tx, &mut types, &mut groups, &mut sightings, event).await?
+                {
+                    properties = std::borrow::Cow::Owned(changed);
+                }
             }
         }
-        let mut properties = std::borrow::Cow::Borrowed(event.properties.as_str());
         if let Some(step) = event
             .exception
             .as_ref()
@@ -578,7 +612,7 @@ async fn write(db: &mut toasty::Db, batch: &[Queued], known: &mut Known) -> toas
                 }
                 Ok(Linked::Issue(issue)) => {
                     savepoint.commit().await?;
-                    properties = std::borrow::Cow::Owned(with_issue(&event.properties, issue));
+                    properties = std::borrow::Cow::Owned(with_issue(&properties, issue));
                 }
                 Err(error) => {
                     tracing::error!(%error, uuid = %event.uuid, "linking an exception to its issue failed");
@@ -604,6 +638,15 @@ async fn write(db: &mut toasty::Db, batch: &[Queued], known: &mut Known) -> toas
             event.received_at_ms,
         );
     }
+    // A savepoint, so failed group writes never cost the events.
+    let mut savepoint = tx.transaction().await?;
+    match groups.flush(&mut savepoint).await {
+        Ok(()) => savepoint.commit().await?,
+        Err(error) => {
+            tracing::error!(%error, "group update failed");
+            savepoint.rollback().await?;
+        }
+    }
     let unknown = known.unknown(sightings);
     let mut stored = false;
     if !unknown.is_empty() {
@@ -624,7 +667,37 @@ async fn write(db: &mut toasty::Db, batch: &[Queued], known: &mut Known) -> toas
     if stored {
         known.remember(&unknown);
     }
-    Ok(())
+    Ok(written)
+}
+
+/// The group step in a savepoint, so a failed group update loses only itself, never the event.
+async fn group_step(
+    tx: &mut toasty::Transaction<'_>,
+    types: &mut crate::groups::Types,
+    groups: &mut crate::groups::Groups,
+    sightings: &mut Sightings,
+    event: &NewEvent,
+) -> toasty::Result<Option<String>> {
+    let mut savepoint = tx.transaction().await?;
+    let stored = crate::groups::Stored {
+        project_id: event.project_id,
+        event: &event.event,
+        properties: &event.properties,
+        timestamp_ms: event.timestamp_ms,
+    };
+    let now = crate::clock::now_ms();
+    match crate::groups::apply(&mut savepoint, types, groups, sightings, &stored, now).await {
+        Ok(changed) => {
+            savepoint.commit().await?;
+            Ok(changed)
+        }
+        Err(error) => {
+            tracing::error!(%error, uuid = %event.uuid, "group update failed");
+            savepoint.rollback().await?;
+            types.forget(event.project_id);
+            Ok(None)
+        }
+    }
 }
 
 /// The event's properties with `$exception_issue_id` set, as cymbal writes it back.
@@ -644,7 +717,7 @@ mod tests {
 
     use super::*;
     use crate::logs::Rows;
-    use crate::models::{LogRecord, Project};
+    use crate::models::{LogRecord, Person, PersonDistinctId, Project};
 
     fn log_row() -> LogRecord {
         LogRecord {
@@ -788,6 +861,152 @@ mod tests {
         job.await.unwrap().unwrap();
         assert_eq!(count(&db, "log_records").await, 20_000);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn queued(event: &str, distinct_id: &str, properties: serde_json::Value) -> Queued {
+        let mut properties = properties.as_object().cloned().unwrap_or_default();
+        let person = crate::persons::prepare(event, &mut properties);
+        Queued {
+            event: NewEvent {
+                event: event.into(),
+                distinct_id: distinct_id.into(),
+                person,
+                ..pageview(serde_json::Value::Object(properties).to_string())
+            },
+            segment: None,
+            _budget: None,
+        }
+    }
+
+    /// Writes `batch` as the writer does; returns how many events each transaction took.
+    async fn transactions(db: &mut toasty::Db, batch: &[Queued]) -> Vec<usize> {
+        let (mut rest, mut sizes) = (batch, Vec::new());
+        while !rest.is_empty() {
+            let written = write(db, rest, &mut Known::default()).await.unwrap();
+            sizes.push(written);
+            rest = &rest[written..];
+        }
+        sizes
+    }
+
+    /// The review's amplification: small events that each rewrite a large group or person.
+    #[tokio::test]
+    async fn a_transaction_ends_once_the_properties_it_rewrites_pass_its_bound() {
+        let mut db = crate::db::open("turso::memory:").await.unwrap();
+        let project = uuid::Uuid::nil();
+        let large: serde_json::Map<String, serde_json::Value> =
+            [("blob".to_owned(), "x".repeat(600_000).into())]
+                .into_iter()
+                .collect();
+        toasty::sql::statement(
+            "INSERT INTO group_types (project_id, group_type_index, group_type, created_at_ms) \
+             VALUES (?1, 0, 'company', 0)",
+        )
+        .bind(project.as_bytes().to_vec())
+        .exec(&mut db)
+        .await
+        .unwrap();
+        for at in 0..20 {
+            let key = format!("g{at}");
+            crate::groups::insert(&mut db, project, 0, &key, &large, 0)
+                .await
+                .unwrap();
+        }
+        let identify = |at: usize| {
+            queued(
+                "$groupidentify",
+                "d",
+                serde_json::json!({ "$group_type": "company", "$group_key": format!("g{at}"),
+                    "$group_set": { "n": at } }),
+            )
+        };
+        let batch: Vec<Queued> = (0..20).map(identify).collect();
+        let sizes = transactions(&mut db, &batch).await;
+        assert!(sizes.len() > 1, "{sizes:?}");
+        assert!(sizes.iter().all(|size| *size <= 14), "{sizes:?}");
+        for at in 0..20 {
+            let group = crate::groups::find(&mut db, project, 0, &format!("g{at}"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(group.properties["n"], at, "g{at}");
+        }
+
+        // Many changes to one group in a transaction cost one read and one write of it.
+        let batch: Vec<Queued> = (0..200).map(|_| identify(0)).collect();
+        assert_eq!(transactions(&mut db, &batch).await, [200]);
+
+        let large = serde_json::Value::Object(large).to_string();
+        for at in 0..20 {
+            let distinct_id = format!("p{at}");
+            let person = toasty::create!(Person {
+                id: crate::persons::store::person_id(project, &distinct_id),
+                project_id: project,
+                properties: large.clone(),
+                is_identified: false,
+                created_at_ms: 0,
+            })
+            .exec(&mut db)
+            .await
+            .unwrap();
+            toasty::create!(PersonDistinctId {
+                project_id: project,
+                distinct_id: distinct_id,
+                person_id: person.id,
+            })
+            .exec(&mut db)
+            .await
+            .unwrap();
+        }
+        let batch: Vec<Queued> = (0..20)
+            .map(|at| {
+                queued(
+                    "$set",
+                    &format!("p{at}"),
+                    serde_json::json!({ "$set": { "n": at } }),
+                )
+            })
+            .collect();
+        let sizes = transactions(&mut db, &batch).await;
+        assert!(sizes.len() > 1, "{sizes:?}");
+        assert!(sizes.iter().all(|size| *size <= 14), "{sizes:?}");
+    }
+
+    #[tokio::test]
+    async fn a_recordings_console_lines_count_against_the_budget() {
+        let mut db = crate::db::open("turso::memory:").await.unwrap();
+        let (writer, _task) = EventWriter::spawn(db.clone(), 10, 2 * 1024 * 1024, None);
+        // An open transaction stalls the writer, so the reservation is still held when checked.
+        let tx = db.transaction().await.unwrap();
+        let line = crate::replay::ConsoleLine {
+            timestamp_ms: 0,
+            level: "info",
+            message: "x".repeat(crate::replay::CONSOLE_MESSAGE_BYTES),
+        };
+        let snapshot = || crate::replay::Snapshot {
+            project_id: uuid::Uuid::nil(),
+            session_id: "s".into(),
+            distinct_id: "d".into(),
+            source: "web".into(),
+            library: None,
+            received_ms: 0,
+            retention_days: 30,
+            summary: crate::replay::Summary {
+                event_count: 1,
+                console_lines: vec![line.clone(); 100],
+                ..Default::default()
+            },
+            block: vec![0; 10],
+        };
+        let (one, two) = (snapshot(), snapshot());
+        let first = tokio::spawn({
+            let writer = writer.clone();
+            async move { writer.store_recording(one).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(writer.store_recording(two).await, Err(QueueFull));
+        tx.commit().await.unwrap();
+        assert_eq!(first.await.unwrap(), Ok(()));
     }
 
     #[tokio::test]

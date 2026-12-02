@@ -8,7 +8,15 @@ import { type EventRow, type Page, api } from "@/lib/api";
 import { formatTime } from "@/lib/format";
 
 /** Events newest first; a row opens its properties, "Load more" fetches the next page. */
-export function EventsTable({ projectId, first }: { projectId: string; first: Page<EventRow> }) {
+export function EventsTable({
+  projectId,
+  first,
+  empty = "No events yet.",
+}: {
+  projectId: string;
+  first: Page<EventRow>;
+  empty?: string;
+}) {
   const [rows, setRows] = useState(first.results);
   const [next, setNext] = useState(first.next);
   const [open, setOpen] = useState<string>();
@@ -27,7 +35,7 @@ export function EventsTable({ projectId, first }: { projectId: string; first: Pa
   }
 
   if (rows.length === 0) {
-    return <p className="text-sm text-muted-foreground">No events yet.</p>;
+    return <p className="text-sm text-muted-foreground">{empty}</p>;
   }
 
   return (

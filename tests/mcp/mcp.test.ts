@@ -223,6 +223,13 @@ describe("event and property definitions", () => {
       "email",
     ));
 
+  test("read-data-schema group properties", () =>
+    answers(
+      "read-data-schema",
+      { query: { kind: "entity_properties", entity: "company" } },
+      "plan: String",
+    ));
+
   test("read-data-schema event_property_values", () =>
     answers(
       "read-data-schema",
@@ -426,6 +433,24 @@ describe("queries", () => {
 
   test("query-web-stats", () =>
     answers("query-web-stats", { breakdownBy: "Page", dateRange: week }, "/"));
+
+  test("query-web-vitals", async () => {
+    const answer = await answers(
+      "query-web-vitals",
+      {
+        kind: "WebVitalsPathBreakdownQuery",
+        metric: "LCP",
+        percentile: "p75",
+        thresholds: [2500, 4000],
+        properties: [],
+        dateRange: week,
+      },
+      "/cart",
+    );
+    const [bands] = oxtrailSaid(answer, /\/query\/$/).results;
+    expect(bands.good).toEqual([{ path: "/", value: 1200, count: 1 }]);
+    expect(bands.needs_improvements).toEqual([{ path: "/cart", value: 3200, count: 1 }]);
+  });
 });
 
 describe("error tracking", () => {
@@ -501,6 +526,21 @@ describe("logs", () => {
 describe("session recordings", () => {
   test("query-session-recordings-list", () =>
     answers("query-session-recordings-list", { date_from: "-1d" }, harness.seed.session));
+  test("query-session-recordings-list by an event property of the session", async () => {
+    const step = (value: string) => [
+      { type: "event", key: "step", operator: "exact", value: [value] },
+    ];
+    await answers(
+      "query-session-recordings-list",
+      { date_from: "-1d", properties: step("payment") },
+      harness.seed.session,
+    );
+    const none = await answers("query-session-recordings-list", {
+      date_from: "-1d",
+      properties: step("shipping"),
+    });
+    expect(oxtrailSaid(none, /\/query\/$/).results).toEqual([]);
+  });
   test("session-recording-get", () =>
     answers("session-recording-get", { id: harness.seed.session }, "https://shop.example/"));
   test("session-recording-console-logs-list", () =>
@@ -510,6 +550,39 @@ describe("session recordings", () => {
     await answers("session-recording-delete", { id: harness.seed.session });
     const answer = await answers("query-session-recordings-list", { date_from: "-1d" });
     expect(oxtrailSaid(answer, /\/query\/$/).results).toEqual([]);
+  });
+});
+
+describe("groups", () => {
+  // PostHog's MCP server has its group tools from its build of 2026-12-01; an older one skips these.
+  const groupTool = (name: string, run: () => Promise<unknown>) =>
+    test(name, async (context) => {
+      const { tools: listed } = await tools.listTools();
+      if (!listed.some((tool) => tool.name === name)) context.skip();
+      await run();
+    });
+  const acme = { group_type_index: 0, group_key: "acme" };
+
+  groupTool("groups-types-list", () => answers("groups-types-list", {}, "company"));
+  groupTool("groups-list", async () => {
+    await answers("groups-list", { group_type_index: 0 }, "acme");
+    const answer = await answers("groups-list", { group_type_index: 0, search: "nobody" });
+    expect(oxtrailSaid(answer, /\/groups\/\?/).results).toEqual([]);
+  });
+  groupTool("groups-find", () => answers("groups-find", acme, "Acme", "pro"));
+  groupTool("groups-create", () =>
+    answers(
+      "groups-create",
+      { group_type_index: 0, group_key: "globex", group_properties: { name: "Globex" } },
+      "globex",
+    ),
+  );
+  groupTool("groups-update-property", () =>
+    answers("groups-update-property", { ...acme, key: "seats", value: 12 }, "seats"),
+  );
+  groupTool("groups-delete-property", async () => {
+    const answer = await answers("groups-delete-property", { ...acme, property_name: "plan" });
+    expect(oxtrailSaid(answer, /\/delete_property\//).group_properties).not.toHaveProperty("plan");
   });
 });
 

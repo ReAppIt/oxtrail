@@ -50,11 +50,11 @@ jobs:
       - run: vp run build
       - run: vp -C tests/sdk exec playwright install --with-deps chromium
       - run: cargo test --locked --test ui --test sdk_node --test sdk_browser -- --include-ignored
-      # PostHog's MCP server, built from its MIT sources (never ee/) at master of 2026-11-16 (tests/mcp).
+      # PostHog's MCP server, built from its MIT sources (never ee/) at master of 2026-12-01 (tests/mcp).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: PostHog/posthog
-          ref: 5be523f1f4d7dcd5f2afa525830d8b67f65e8f01
+          ref: 5519d055e38f764e3b9e1f93361f29b14f69988f
           path: posthog
           persist-credentials: false
           sparse-checkout-cone-mode: false
@@ -114,6 +114,8 @@ jobs:
       - run: vp -C tests/e2e exec playwright test
         env:
           OXTRAIL_E2E_URL: http://127.0.0.1:8199
+          # Set for the container in tests/e2e/compose.ci.yaml; here it tells the GeoIP check to run.
+          OXTRAIL_GEOIP_DB: /geoip.mmdb
       - if: failure()
         run: $COMPOSE logs
       - if: always()
@@ -136,6 +138,8 @@ jobs:
       - run: vp -C tests/e2e exec playwright install chromium
       # Android runs in the image job.
       - run: vp -C tests/e2e exec playwright test --grep-invert posthog-android
+        env:
+          OXTRAIL_GEOIP_DB: ${{ github.workspace }}/tests/fixtures/geoip.mmdb
 
   licenses:
     runs-on: ubuntu-24.04

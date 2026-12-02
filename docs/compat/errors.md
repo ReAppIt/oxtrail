@@ -79,6 +79,19 @@ PostHog's SDKs send `$exception` events with `$exception_list`: items `{type, va
   unresolved in Sentry's errors.
 - Dropped: transactions, sessions, replays, profiles, logs, metrics, check-ins, feedback, attachments, breadcrumbs,
   frame variables and addresses.
+- The mobile pairs (`examples/`, each reporting one failure with PostHog's SDK and its platform's Sentry SDK):
+  - posthog-android and sentry-android send the same Throwable's frames (class as module, method as function): one
+    issue.
+  - posthog-react-native and @sentry/react-native parse the same `error.stack` with the same parser; without source
+    maps only function names count, so one issue, unless the stack repeats a frame sequence, which
+    posthog-react-native folds and Sentry keeps.
+  - posthog_flutter and sentry_flutter build the same Dart frames but mark an asynchronous gap differently (a `dart`
+    frame against a frame without platform, read as `other`), so a trace with an `<asynchronous suspension>` lands
+    in two issues.
+  - sentry-cocoa's `capture(error:)` sends a Swift error with its NSError domain as the type and its stack,
+    unsymbolicated, under `threads`. Oxtrail reads only exception stack traces and doesn't symbolicate Apple frames,
+    so the report has no frames and lands in a different issue from posthog-ios's.
+  - Users: sentry-android and sentry-cocoa send an installation id, so their reports don't join the PostHog person.
 
 ## 4. The API (`/api/projects/:id/error_tracking/…`, also under `/api/environments/`)
 

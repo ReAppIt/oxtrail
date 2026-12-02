@@ -29,6 +29,17 @@ function SettingsLayout() {
       <div className="mt-6">
         <Outlet />
       </div>
+      <p className="mt-10 text-xs text-muted-foreground">
+        <a
+          href="/licenses.md"
+          target="_blank"
+          rel="noreferrer"
+          className="underline-offset-4 hover:underline"
+        >
+          Open-source licenses
+        </a>{" "}
+        of the packages in this dashboard
+      </p>
     </div>
   );
 }

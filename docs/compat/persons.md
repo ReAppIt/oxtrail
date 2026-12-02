@@ -30,7 +30,8 @@ The stored event keeps the resulting `$set`/`$set_once`.
   `$set_once` and `$unset`, and touches no person. `$identify`, `$create_alias`, `$merge_dangerously` and
   `$groupidentify` sent this way are not stored at all.
 - Anything else, including a non-boolean value: on, and `$process_person_profile` is removed from the event.
-  `$groupidentify` loses `$set`, `$set_once` and `$unset` but still creates the person.
+  `$groupidentify` loses `$set`, `$set_once` and `$unset` but still creates the person, and sets its group's
+  properties ([groups.md](groups.md)). Only events with person processing get `$group_<index>` from `$groups`.
 
 A personless event's distinct ID maps to a person later if an `$identify` or alias links it; queries resolve
 persons through `person_distinct_ids`, so earlier events follow.
@@ -84,4 +85,4 @@ Then the event's property changes apply to the survivor (not to a person the mer
   Oxtrail's is the stricter. Past it, an `$identify` still marks the person identified, a new person is created
   without the event's `$set` and `$set_once`, and a merge keeps the survivor's own properties; PostHog rejects
   that whole write. PostHog also trims a person already past the limit to 512 KiB, which can't happen here.
-- Not yet: `last_seen_at`, groups (`$groupidentify`), person-merge and size ingestion warnings, and the per-team `$feature_flag_called` personless default (off by default in PostHog too).
+- Not yet: `last_seen_at`, person-merge and size ingestion warnings, and the per-team `$feature_flag_called` personless default (off by default in PostHog too).

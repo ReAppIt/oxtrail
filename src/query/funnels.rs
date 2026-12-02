@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use toasty::stmt::Type;
 
 use super::dates::{DateRangeInput, Interval, Range};
-use super::filters::{ACTOR, Sql};
+use super::filters::{ACTOR, Sql, group_key};
 use super::trends::{BreakdownFilter, earliest};
 use super::{Answer, Failure, QueryError};
 
@@ -136,9 +136,15 @@ pub async fn run(
             .into());
         }
     }
-    if query.aggregation_group_type_index.is_some() {
-        return Err(QueryError::new("Funnels by group aren't supported yet.").into());
-    }
+    let group = match query.aggregation_group_type_index {
+        Some(index) if !(0..crate::groups::MAX_GROUP_TYPES).contains(&index) => {
+            return Err(QueryError::new(format!(
+                "aggregation_group_type_index {index} isn't one of 0 to 4."
+            ))
+            .into());
+        }
+        index => index,
+    };
     let order = match filter.and_then(|filter| filter.order.as_deref()) {
         None | Some("ordered") => Order::Ordered,
         Some("strict") => Order::Strict,
@@ -275,19 +281,25 @@ pub async fn run(
                 .join(" OR ")
         ));
     }
-    let actor = if by_session {
-        "CAST(json_extract(e.properties, '$.\"$session_id\"') AS TEXT)".to_owned()
-    } else {
-        ACTOR.to_owned()
+    // A group type's groups take precedence over sessions, as in PostHog.
+    let actor = match group {
+        Some(index) => group_key("e", index),
+        None if by_session => {
+            "CAST(json_extract(e.properties, '$.\"$session_id\"') AS TEXT)".to_owned()
+        }
+        None => ACTOR.to_owned(),
     };
-    if by_session {
+    if by_session || group.is_some() {
         conditions.push(format!("{actor} IS NOT NULL AND {actor} <> ''"));
     }
     let breakdown_columns = breakdown
         .iter()
-        .map(|(kind, key)| {
-            sql.property(kind, key)
-                .map(|property| format!("COALESCE({}, '')", property.text()))
+        .map(|(kind, key, index)| {
+            let property = match index {
+                Some(index) => sql.group_property(*index, key),
+                None => sql.property(kind, key),
+            };
+            property.map(|property| format!("COALESCE({}, '')", property.text()))
         })
         .collect::<Result<Vec<_>, _>>()?;
     let mut columns = vec![actor, "CAST(e.timestamp_ms AS INTEGER)".to_owned()];
@@ -305,8 +317,9 @@ pub async fn run(
     let statement = format!(
         "SELECT {} FROM events e \
          LEFT JOIN person_distinct_ids d ON d.project_id = e.project_id AND d.distinct_id = e.distinct_id\
-         {person_join} WHERE {} ORDER BY 1, 2, e.uuid",
+         {person_join}{} WHERE {} ORDER BY 1, 2, e.uuid",
         columns.join(", "),
+        sql.group_joins("e"),
         conditions.join(" AND "),
     );
     let mut types = vec![Type::String, Type::I64];
@@ -453,10 +466,10 @@ fn window_ms(filter: Option<&FunnelsFilter>) -> Result<i64, QueryError> {
     Ok(count.saturating_mul(unit_ms))
 }
 
-/// The breakdown's `(kind, property)` parts: the single form only, as PostHog's funnels read it.
+/// The breakdown's `(kind, property, group type index)` parts: the single form only, as PostHog's funnels read it.
 fn breakdown_properties(
     filter: Option<&BreakdownFilter>,
-) -> Result<Vec<(String, String)>, QueryError> {
+) -> Result<Vec<(String, String, Option<i64>)>, QueryError> {
     let Some(filter) = filter else {
         return Ok(Vec::new());
     };
@@ -478,12 +491,23 @@ fn breakdown_properties(
             ));
         }
     };
-    if kind != "event" && kind != "person" {
-        return Err(QueryError::new(format!(
-            "{kind} is not a supported breakdown type for funnels yet: use event or person."
-        )));
-    }
-    Ok(names.into_iter().map(|name| (kind.clone(), name)).collect())
+    let index = match kind.as_str() {
+        "event" | "person" => None,
+        "group" => Some(
+            filter
+                .breakdown_group_type_index
+                .ok_or_else(|| QueryError::new("A group breakdown needs a group type index."))?,
+        ),
+        _ => {
+            return Err(QueryError::new(format!(
+                "{kind} is not a supported breakdown type for funnels yet: use event, person or group."
+            )));
+        }
+    };
+    Ok(names
+        .into_iter()
+        .map(|name| (kind.clone(), name, index))
+        .collect())
 }
 
 /// Ordered and strict funnels, after PostHog's `funnel-udf` (MIT): each step-1 event opens an attempt,

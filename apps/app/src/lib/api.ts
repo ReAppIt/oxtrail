@@ -69,6 +69,10 @@ export type Project = {
   session_recording_retention_period: RecordingRetention;
   /** `null` keeps logs for the default 14 days. */
   logs_settings: { retention_days?: number } | null;
+  /** posthog-js sends `$web_vitals` events. */
+  autocapture_web_vitals_opt_in: boolean;
+  /** `null`: all four metrics. */
+  autocapture_web_vitals_allowed_metrics: ("LCP" | "CLS" | "FCP" | "INP")[] | null;
 };
 
 export type RecordingRetention = "30d" | "90d" | "1y" | "5y";
@@ -112,6 +116,22 @@ export type Person = {
   distinct_ids: string[];
   properties: Record<string, unknown>;
   is_identified: boolean;
+  created_at: string;
+};
+
+/** A kind of group events name in `$groups`, such as "company", at its index 0 to 4. */
+export type GroupType = {
+  group_type: string;
+  group_type_index: number;
+  name_singular: string | null;
+  name_plural: string | null;
+  created_at: string;
+};
+
+export type Group = {
+  group_type_index: number;
+  group_key: string;
+  group_properties: Record<string, unknown>;
   created_at: string;
 };
 
@@ -292,6 +312,13 @@ export type LogRow = {
 
 export type LogsPage = { results: LogRow[]; hasMore: boolean; nextCursor: string | null };
 
+/** The `OXTRAIL_GEOIP_DB` file in use. */
+export type GeoipDatabase = {
+  database_type: string;
+  build_epoch: number;
+  description: string | null;
+};
+
 function query(params: Record<string, string | undefined>) {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
@@ -322,6 +349,7 @@ export const api = {
   deleteApiKey: (id: string) => request<void>("DELETE", `/api/personal_api_keys/${id}/`),
   logIn: (body: { email: string; password: string }) => request<User>("POST", "/api/login", body),
   logOut: () => request<void>("POST", "/api/logout"),
+  geoip: () => request<{ database: GeoipDatabase | null }>("GET", "/api/geoip/"),
   projects: () => request<Page<Project>>("GET", "/api/projects/"),
   project: (id: string | number) => request<Project>("GET", `/api/projects/${id}/`),
   createProject: (name: string) => request<Project>("POST", "/api/projects/", { name }),
@@ -337,10 +365,23 @@ export const api = {
         | "capture_console_log_opt_in"
         | "session_recording_retention_period"
         | "logs_settings"
+        | "autocapture_web_vitals_opt_in"
+        | "autocapture_web_vitals_allowed_metrics"
       >
     >,
   ) => request<Project>("PATCH", `/api/projects/${id}/`, changes),
-  recordings: (project: string, filters: { date_from?: string; limit?: string; after?: string }) =>
+  /** `events` and `console_log_filters` are JSON lists, as PostHog's list takes them. */
+  recordings: (
+    project: string,
+    filters: {
+      date_from?: string;
+      limit?: string;
+      after?: string;
+      events?: string;
+      console_log_filters?: string;
+      operand?: "AND" | "OR";
+    },
+  ) =>
     request<RecordingPage>("GET", `/api/projects/${project}/session_recordings/${query(filters)}`),
   recording: (project: string, id: string) =>
     request<Recording>("GET", `/api/projects/${project}/session_recordings/${id}/`),
@@ -368,12 +409,27 @@ export const api = {
       "GET",
       `/api/projects/${project}/session_recordings/${id}/console_logs/?limit=500`,
     ),
-  events: (project: string, filters: { event?: string; person_id?: string }) =>
-    request<Page<EventRow>>("GET", `/api/projects/${project}/events/${query(filters)}`),
+  /** `properties` is a JSON list of PostHog's property filters; `after` an ISO time. */
+  events: (
+    project: string,
+    filters: { event?: string; person_id?: string; properties?: string; after?: string },
+  ) => request<Page<EventRow>>("GET", `/api/projects/${project}/events/${query(filters)}`),
   persons: (project: string, filters: { search?: string }) =>
     request<Page<Person>>("GET", `/api/projects/${project}/persons/${query(filters)}`),
   person: (project: string, id: string) =>
     request<Person>("GET", `/api/projects/${project}/persons/${id}/`),
+  groupTypes: (project: string) =>
+    request<GroupType[]>("GET", `/api/projects/${project}/groups_types/`),
+  groups: (project: string, filters: { group_type_index: number; search?: string }) =>
+    request<Page<Group>>(
+      "GET",
+      `/api/projects/${project}/groups/${query({ group_type_index: String(filters.group_type_index), search: filters.search })}`,
+    ),
+  group: (project: string, index: number, key: string) =>
+    request<Group>(
+      "GET",
+      `/api/projects/${project}/groups/find/${query({ group_type_index: String(index), group_key: key })}`,
+    ),
   eventDefinitions: (project: string) =>
     request<OffsetPage<Definition>>(
       "GET",

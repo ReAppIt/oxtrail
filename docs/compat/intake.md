@@ -259,6 +259,14 @@ posthog-js `packages/browser-common/src/feature-flags.ts`, `packages/node/src/cl
 ```
 Set `hasFeatureFlags: true` as soon as the project has an active flag.
 
+**`capturePerformance`** is PostHog's `{"network_timing", "web_vitals", "web_vitals_allowed_metrics"}` when either
+setting is on, else `false`. Oxtrail sends `{"network_timing": false, "web_vitals": true,
+"web_vitals_allowed_metrics": <the project's list, or null for all four>}` when the project's
+`autocapture_web_vitals_opt_in` is on, else `false`. PostHog's `capture_performance_opt_in` defaults to on, which
+asks posthog-js for network timings in recordings; Oxtrail's player shows no network requests yet, so it never asks.
+posthog-js then loads the web vitals script from `/static/<version>/web-vitals-with-attribution.js` (§6), or uses the
+copy a page bundles with `import "posthog-js/dist/web-vitals-with-attribution"`.
+
 **What each SDK does with it.**
 - Browser: `supportedCompression` picks gzip, else base64, else none; a missing field or failed request leaves events
   uncompressed `application/json` (CORS preflight). `analytics.endpoint` replaces `/e/` for later captures (the first
@@ -345,13 +353,15 @@ has them; Oxtrail's own otherwise. An SDK sending as PostHog's SDKs do stays far
 | What | Limit | Past it | From |
 | --- | --- | --- | --- |
 | Legacy capture body | 20 MiB on the wire, 100 MiB decoded (gzip, base64 and lz-string alike) | 413 | PostHog: `BATCH_BODY_SIZE`, `EVENT_PAYLOAD_MAX_BYTES` (5 × it) |
-| One legacy event | 1 MiB of JSON as sent, checked before it's read; 1 MiB of properties once prepared | 413 for the request | PostHog: its Kafka message limit (`1000000`) |
+| One legacy event | 1 MiB of JSON as sent, checked before it's read; 1 MiB of properties once prepared, not counting what GeoIP (§9) adds | 413 for the request | PostHog: its Kafka message limit (`1000000`) |
 | Capture V1 body | 10 MiB on the wire, 50 MiB decoded | 413 `payload_too_large` | PostHog: `V1_MAX_COMPRESSED_BODY_BYTES`, `V1_MAX_DECOMPRESSED_BODY_BYTES` |
-| One Capture V1 event | 1 MiB of properties | stored with `{}` | Oxtrail |
+| One Capture V1 event | 1 MiB of properties, not counting what GeoIP (§9) adds | stored with `{}` | Oxtrail |
 | Decoding | 2 to 4 requests (the cores) decode and read their events at once, off the threads that answer requests; the others wait | waits | Oxtrail (PostHog: an optional `CONCURRENCY_LIMIT`) |
 | In flight | 256 MiB, shared by every intake request: bodies as they arrive (one of more than 25 MiB is left to its route's 413), then what they decode to and the events made from them | 503, which the SDKs retry (V1: its JSON error) | Oxtrail |
-| Waiting to be written | 100,000 events, and 256 MiB of events, logs and recordings (an event counts twice its properties) | 503 (V1 with `Retry-After: 1`) | Oxtrail |
-| One write transaction | 1,000 events or 16 MiB of them | the rest go in the next | Oxtrail |
+| Waiting to be written | 100,000 events, and 256 MiB of events, logs and recordings (an event counts twice its properties, a recording block its compressed bytes and its console lines) | 503 (V1 with `Retry-After: 1`) | Oxtrail |
+| One write transaction | 1,000 events, or 16 MiB of them and of the person and group properties they read and rewrite (each group once, however many events change it) | the rest go in the next | Oxtrail |
+| Person and group properties | 655,360 bytes of JSON each ([persons.md](persons.md) §4, [groups.md](groups.md) §2) | the change isn't applied, the event is stored; the groups API answers 400 | PostHog for persons (`DEFAULT_PERSON_PROPERTIES_DB_CONSTRAINT_LIMIT_BYTES`); Oxtrail for groups, at the same size |
+| Console lines of one recording block ([replay.md](replay.md) §4.1) | the first 1,000 distinct lines, each cut to 16 KiB | the rest aren't kept for filters; they still count, and stay in the block | Oxtrail (PostHog keeps every line) |
 | Resolving an `$exception`'s frames against source maps ([errors.md](errors.md) §6) | done with the event's preparation, above; one map parsed at a time on its own thread, at most 64 MiB decompressed; 128 MiB of parsed maps kept; an event waits 2 s at most for its sets | its frames stay unresolved, and the event is stored | Oxtrail (cymbal: 512 MiB a map) |
 
 The spool on disk holds what waits to be written, so it is bounded by the same 256 MiB (as JSON lines, at most
@@ -365,3 +375,41 @@ edits) wait their turn for the database instead of failing while it writes.
   `https://cdn.jsdelivr.net/npm/posthog-js@<version>/dist/<file>.js`, the same file from npm (its hashes match the
   SDK's `integrity.json`). Without a version (the snippet's `array.js`) the target is the posthog-js release the tests
   pin. Anything else under `/static/` gets 404. `toolbar.js` isn't on npm, so the toolbar can't load.
+
+## 9. GeoIP (`OXTRAIL_GEOIP_DB`)
+
+PostHog adds location with a Hog transformation, `template-geoip` (`nodejs/src/cdp/templates/_transformations/geoip/
+geoip.template.ts`), run in its analytics pipeline after `sanitizeEvent` and before person processing. Oxtrail does
+the same at intake, right before an event's person changes are read (`src/geoip.rs`), on `/e/`, `/batch/` and their
+aliases and on Capture V1; recordings (`/s/`) and logs get none, as in PostHog.
+
+- **The address**: the event's `$ip` property when it is a non-empty string, else the request's client address as
+  §7 finds it. A `$ip` that isn't an address, or one with no record, adds nothing.
+- **Skipped**: `$geoip_disable` truthy as Hog reads it (JavaScript truthiness: `true`, any non-zero number, any
+  non-empty string, even `"false"`); posthog-node sends `$geoip_disable: true` unless built with `disableGeoip:
+  false`. Also skipped: loopback, private (`10/8`, `172.16/12`, `192.168/16`), link-local, unique-local, shared
+  (`100.64/10`) and unspecified addresses, and `::ffff:`-mapped ones of those.
+- **What is added**, from a MaxMind `City` record (a `Country` database's records read the same way, without a
+  city): `city_name` ← `city.names.en`, `country_name` ← `country.names.en`, `country_code` ← `country.iso_code`,
+  `continent_name`, `continent_code`, `postal_code`, `latitude`, `longitude`, `accuracy_radius`, `time_zone`, and
+  `subdivision_<n>_code` / `_name` for every subdivision (`n` from 1).
+  1. The event gets `$geoip_<key>` for each key found.
+  2. `$set` gets `$geoip_<key>` and `$set_once` gets `$initial_geoip_<key>` for every key found **and** `null` for
+     each of PostHog's 15 keys not found (`city_name`, `city_confidence`, `subdivision_2_name`,
+     `subdivision_2_code`, `subdivision_1_name`, `subdivision_1_code`, `country_name`, `country_code`,
+     `continent_name`, `continent_code`, `postal_code`, `latitude`, `longitude`, `accuracy_radius`, `time_zone`). So
+     a record without a city clears the person's `$geoip_city_name`. `city_confidence` is never found, as in PostHog.
+     Keys the SDK put in `$set` stay; the location's overwrite the same names.
+- **The database**: Oxtrail reads the file with `maxminddb` 0.33 into memory at startup, checks its modification time
+  every hour and reads it again when it changed. A missing or unreadable file logs a warning and leaves lookups off
+  (or the loaded copy in use); the server still starts. `GET /api/geoip/` answers `{"database": {"database_type",
+  "build_epoch", "description"}}` (the English description), or `{"database": null}`.
+
+Where Oxtrail differs:
+- PostHog downloads MaxMind's GeoLite City from its own CDN; Oxtrail bundles and downloads none. Without
+  `OXTRAIL_GEOIP_DB`, nothing is looked up.
+- PostHog's template looks up `89.160.20.129` (a Swedish test address) for `127.0.0.1` and `192.168.*`; Oxtrail
+  looks nothing up for private and loopback addresses.
+- PostHog writes the client address into the event's `$ip` property (unless `anonymize_ips`); Oxtrail keeps it in
+  the event's `ip` column only, as before.
+- Events stored before the database was set, or while it was missing, keep no location.

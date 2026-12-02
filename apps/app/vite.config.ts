@@ -10,6 +10,10 @@ export default defineConfig({
     // `vp run dev` serves the UI alone; the API comes from `cargo run` on its default port.
     proxy: { "/api": "http://127.0.0.1:8000" },
   },
+  build: {
+    // The bundled packages' notices, served at /licenses.md.
+    license: { fileName: "licenses.md" },
+  },
   resolve: {
     tsconfigPaths: true,
   },

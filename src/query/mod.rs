@@ -1,5 +1,5 @@
-//! `POST /api/projects/:id/query/`: PostHog's typed queries (docs/compat/query.md): trends, funnels, retention
-//! and web analytics.
+//! `POST /api/projects/:id/query/`: PostHog's typed queries (docs/compat/query.md): trends, funnels, retention,
+//! web analytics and web vitals.
 
 pub mod dates;
 pub mod filters;
@@ -7,6 +7,7 @@ pub mod funnels;
 pub mod retention;
 pub mod trends;
 pub mod web;
+pub mod web_vitals;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -134,6 +135,18 @@ pub async fn run(db: &toasty::Db, project: uuid::Uuid, query: &Value) -> Result<
         Some("RetentionQuery") => retention::run(db, project, &parse(source)?, &now).await?,
         Some("WebOverviewQuery") => web::overview(db, project, &parse(source)?, &now).await?,
         Some("WebStatsTableQuery") => web::stats(db, project, &parse(source)?, &now).await?,
+        Some("WebVitalsPathBreakdownQuery") => {
+            web_vitals::path_breakdown(db, project, source, &now).await?
+        }
+        // PostHog runs its `source` and answers with that TrendsQuery's response.
+        Some("WebVitalsQuery") => {
+            let trends = source
+                .get("source")
+                .filter(|inner| inner.get("kind") == Some(&json!("TrendsQuery")))
+                .ok_or_else(|| QueryError::new("A WebVitalsQuery needs a TrendsQuery `source`."))?;
+            let answer = trends::run(db, project, &parse(trends)?, &now).await?;
+            return Ok(envelope(project, trends, answer, &now));
+        }
         Some("RecordingsQuery") => {
             let query = parse(source)?;
             let Some(project) = crate::models::Project::filter_by_id(project)

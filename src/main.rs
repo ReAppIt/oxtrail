@@ -113,6 +113,14 @@ async fn serve(config: Config, db: toasty::Db) -> anyhow::Result<()> {
     state.allow_registration = config.allow_registration;
     state.https = config.https;
     state.proxies = config.proxies;
+    let geoip_refresh = match config.geoip_db {
+        Some(path) => {
+            state.geoip =
+                tokio::task::spawn_blocking(move || oxtrail::geoip::Geoip::open(path)).await?;
+            state.geoip.spawn_refresh()
+        }
+        None => None,
+    };
     let app = http::router(state);
     axum::serve(
         listener,
@@ -122,6 +130,10 @@ async fn serve(config: Config, db: toasty::Db) -> anyhow::Result<()> {
     .await?;
     retention.abort();
     let _ = retention.await;
+    if let Some(refresh) = geoip_refresh {
+        refresh.abort();
+        let _ = refresh.await;
+    }
     fill.abort();
     let _ = fill.await;
     // No writer handle is left now, so the writer drains its queue, jobs included, and stops.

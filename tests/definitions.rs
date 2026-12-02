@@ -603,14 +603,35 @@ async fn read_taxonomy_answers_the_mcp_servers_data_schema_reads() {
     );
     assert!(emails.ends_with("- a@example.com (1)"), "{emails}");
 
+    // A group type is an entity too.
+    setup
+        .send(vec![setup.event(
+            "$groupidentify",
+            json!({ "$group_type": "company", "$group_key": "acme", "$group_set": { "plan": "pro" } }),
+            T0 + 2 * HOUR,
+        )])
+        .await;
+    let company = text(
+        setup
+            .taxonomy(json!({ "kind": "entity_properties", "entity": "company" }))
+            .await,
+    );
+    assert!(company.contains("- plan: String"), "{company}");
+    let plans = text(
+        setup
+            .taxonomy(json!({ "kind": "entity_property_values", "entity": "company", "property_name": "plan" }))
+            .await,
+    );
+    assert!(plans.ends_with("- pro (1)"), "{plans}");
+
     for (query, detail) in [
         (
             json!({ "kind": "action_properties", "action_id": 1 }),
             "Oxtrail has no actions yet",
         ),
         (
-            json!({ "kind": "entity_properties", "entity": "company" }),
-            "There is no entity \"company\"",
+            json!({ "kind": "entity_properties", "entity": "team" }),
+            "There is no entity \"team\": use person, session or a group type (this project's group types are \"company\")",
         ),
         (
             json!({ "kind": "event_properties" }),

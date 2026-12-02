@@ -8,6 +8,8 @@ pub mod config;
 pub mod db;
 pub mod definitions;
 pub mod errors;
+pub mod geoip;
+pub mod groups;
 pub mod http;
 pub mod intake;
 pub mod logs;

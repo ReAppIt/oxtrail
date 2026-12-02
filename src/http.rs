@@ -39,6 +39,8 @@ pub struct AppState {
     pub in_flight: Budget,
     /// Uploaded symbol sets, and the maps resolution parsed from them.
     pub symbols: Symbols,
+    /// `OXTRAIL_GEOIP_DB`, when set.
+    pub geoip: crate::geoip::Geoip,
 }
 
 impl AppState {
@@ -58,6 +60,7 @@ impl AppState {
             limits: Arc::default(),
             passwords: Gate::default(),
             in_flight: Budget::default(),
+            geoip: crate::geoip::Geoip::default(),
         }
     }
 }

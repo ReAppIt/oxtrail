@@ -1,5 +1,7 @@
 //! Property filters and property reads as SQL over `events e` and `people p` (docs/compat/query.md §1.2).
 
+use std::collections::BTreeSet;
+
 use serde_json::Value;
 
 use super::QueryError;
@@ -11,6 +13,8 @@ pub struct Sql {
     pub person: bool,
     /// Why event properties can't be read, when the statement has no `events e`.
     pub no_events: Option<&'static str>,
+    /// Group type indexes whose groups a filter or breakdown reads, joined as `g<index>`.
+    pub groups: BTreeSet<i64>,
 }
 
 impl Sql {
@@ -19,7 +23,23 @@ impl Sql {
             binds: Binds::new(project),
             person: false,
             no_events: None,
+            groups: BTreeSet::new(),
         }
+    }
+
+    /// `LEFT JOIN`s of the groups the statement reads, for the events of `events` (such as `e`).
+    pub fn group_joins(&self, events: &str) -> String {
+        self.groups
+            .iter()
+            .map(|index| {
+                format!(
+                    " LEFT JOIN \"groups\" g{index} ON g{index}.project_id = {events}.project_id \
+                     AND g{index}.group_type_index = {index} \
+                     AND g{index}.group_key = {}",
+                    group_key(events, *index)
+                )
+            })
+            .collect()
     }
 
     /// A property of the event (`"event"`) or of its person (`"person"`).
@@ -36,6 +56,9 @@ impl Sql {
             // Logs (`log_records l`): attributes, resource attributes, and the row's own fields.
             "log_attribute" => "l.attributes",
             "log_resource_attribute" => crate::logs::api::RESOURCE_ATTRIBUTES,
+            "group" => {
+                return Err(QueryError::new("A group property needs a group_type_index"));
+            }
             "log" => {
                 let column = match key {
                     "message" => "l.body",
@@ -51,7 +74,24 @@ impl Sql {
                     }
                 };
                 return Ok(Property {
-                    json: column,
+                    json: column.to_owned(),
+                    path: String::new(),
+                    column: true,
+                });
+            }
+            // A recording's console lines (`recording_console_logs c`): PostHog's `log_entry` filters.
+            "log_entry" => {
+                let column = match key {
+                    "level" => "c.level",
+                    "message" => "c.message",
+                    other => {
+                        return Err(QueryError::new(format!(
+                            "Console logs can't be filtered by {other:?}."
+                        )));
+                    }
+                };
+                return Ok(Property {
+                    json: column.to_owned(),
                     path: String::new(),
                     column: true,
                 });
@@ -71,6 +111,7 @@ impl Sql {
                     "console_warn_count" => "r.console_warn_count",
                     "console_error_count" => "r.console_error_count",
                     "snapshot_source" => "r.snapshot_source",
+                    "snapshot_library" => "r.snapshot_library",
                     "start_url" => "r.first_url",
                     other => {
                         return Err(QueryError::new(format!(
@@ -79,7 +120,7 @@ impl Sql {
                     }
                 };
                 return Ok(Property {
-                    json: column,
+                    json: column.to_owned(),
                     path: String::new(),
                     column: true,
                 });
@@ -97,7 +138,39 @@ impl Sql {
         }
         let path = self.binds.text(&format!("$.\"{key}\""));
         Ok(Property {
-            json,
+            json: json.to_owned(),
+            path,
+            column: false,
+        })
+    }
+
+    /// A current property of the group at `index` the event names, read through its `g<index>` join;
+    /// `$group_key` is the key itself.
+    pub fn group_property(&mut self, index: i64, key: &str) -> Result<Property, QueryError> {
+        if !(0..crate::groups::MAX_GROUP_TYPES).contains(&index) {
+            return Err(QueryError::new(format!(
+                "group_type_index {index} isn't one of 0 to 4."
+            )));
+        }
+        if let Some(why) = self.no_events {
+            return Err(QueryError::new(why));
+        }
+        if key == "$group_key" {
+            return Ok(Property {
+                json: group_key("e", index),
+                path: String::new(),
+                column: true,
+            });
+        }
+        if key.contains('"') {
+            return Err(QueryError::new(format!(
+                "The property name {key:?} can't contain a double quote."
+            )));
+        }
+        self.groups.insert(index);
+        let path = self.binds.text(&format!("$.\"{key}\""));
+        Ok(Property {
+            json: format!("g{index}.properties"),
             path,
             column: false,
         })
@@ -153,7 +226,15 @@ impl Sql {
             Some(Value::Array(items)) => items.iter().collect(),
             Some(value) => vec![value],
         };
-        let property = self.property(kind, key)?;
+        let property = if kind == "group" {
+            let index = filter
+                .get("group_type_index")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| QueryError::new("A group property needs a group_type_index"))?;
+            self.group_property(index, key)?
+        } else {
+            self.property(kind, key)?
+        };
         let text = property.text();
         let json_type = property.json_type();
         let texts: Vec<String> = values
@@ -186,6 +267,21 @@ impl Sql {
                     binds.text(value)
                 )
             }),
+            "not_starts_with" | "not_ends_with" => {
+                let pattern = |value: &str| {
+                    if operator == "not_starts_with" {
+                        format!("{}%", escape_like(value))
+                    } else {
+                        format!("%{}", escape_like(value))
+                    }
+                };
+                self.each(&texts, " AND ", |binds, value| {
+                    format!(
+                        "({text} IS NULL OR {text} NOT LIKE {} ESCAPE '\\')",
+                        binds.text(&pattern(value))
+                    )
+                })
+            }
             "starts_with" => self.each(&texts, " OR ", |binds, value| {
                 format!(
                     "{text} LIKE {} ESCAPE '\\'",
@@ -261,7 +357,7 @@ fn scalar_text(value: &Value) -> Option<String> {
 
 /// A JSON property read: the column and the bound path.
 pub struct Property {
-    json: &'static str,
+    json: String,
     path: String,
     /// A plain text column (`json`), not a JSON path into one.
     column: bool,
@@ -283,7 +379,7 @@ impl Property {
         if self.column {
             return format!("NULLIF({}, '')", self.json);
         }
-        let (json, path) = (self.json, &self.path);
+        let (json, path) = (self.json.as_str(), &self.path);
         format!(
             "(CASE json_type({json}, {path}) WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' \
              ELSE CAST(json_extract({json}, {path}) AS TEXT) END)"
@@ -298,7 +394,7 @@ impl Property {
                 "(CASE WHEN {text} <> '' AND {text} NOT GLOB '*[^0-9.eE+-]*' THEN CAST({text} AS REAL) END)"
             );
         }
-        let (json, path) = (self.json, &self.path);
+        let (json, path) = (self.json.as_str(), &self.path);
         format!(
             "(CASE json_type({json}, {path}) \
              WHEN 'integer' THEN CAST(json_extract({json}, {path}) AS REAL) \
@@ -322,6 +418,11 @@ impl Property {
 /// (`hex(NULL)` is `''`, not NULL, so the person is tested first.)
 pub const ACTOR: &str =
     "(CASE WHEN d.person_id IS NULL THEN 'd:' || e.distinct_id ELSE hex(d.person_id) END)";
+
+/// The key of the group at `index` an event of `events` names (`$group_<index>`), as text.
+pub fn group_key(events: &str, index: i64) -> String {
+    format!("CAST(json_extract({events}.properties, '$.\"$group_{index}\"') AS TEXT)")
+}
 
 /// PostHog's breakdown value for "no value".
 pub const NULL_VALUE: &str = "$$_posthog_breakdown_null_$$";

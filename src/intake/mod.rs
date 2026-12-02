@@ -29,6 +29,22 @@ use crate::http::AppState;
 pub const MAX_EVENT_BYTES: usize = 1024 * 1024;
 const MAX_DISTINCT_ID_CHARS: usize = 200;
 
+/// The bytes `value` takes as compact JSON, counted without writing it out.
+pub fn json_len(value: &impl serde::Serialize) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).map_or(0, |()| count.0)
+}
+
 /// Every route the SDKs call, with CORS for browsers.
 pub fn routes() -> Router<AppState> {
     let mut router = Router::new();

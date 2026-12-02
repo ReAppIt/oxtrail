@@ -20,6 +20,7 @@ use super::{cpu, raw};
 use crate::client::ClientAddress;
 use crate::clock::now_ms;
 use crate::errors::symbols::Symbols;
+use crate::geoip::Database;
 use crate::http::AppState;
 use crate::persons;
 
@@ -211,6 +212,7 @@ pub async fn handle(
     let ip = address.text();
     let writer = state.events.clone();
     let symbols = state.symbols.clone();
+    let geoip = state.geoip.current();
     let (results, queued) = cpu::run(move || {
         let (results, new_events) = process(
             batch,
@@ -218,7 +220,10 @@ pub async fn handle(
             request_timestamp_ms,
             received_at_ms,
             ip,
-            Some(&symbols),
+            Lookups {
+                symbols: Some(&symbols),
+                geoip: geoip.as_deref(),
+            },
         );
         drop(held);
         (results, writer.try_send_all(new_events))
@@ -323,6 +328,13 @@ fn parse_batch(text: &str) -> Result<Vec<V1Event>, String> {
     Ok(events)
 }
 
+/// What events are looked up in as they are read: uploaded symbol sets and the GeoIP database.
+#[derive(Clone, Copy, Default)]
+struct Lookups<'a> {
+    symbols: Option<&'a Symbols>,
+    geoip: Option<&'a Database>,
+}
+
 /// Gives every uuid a result and returns the events to store (none for an unknown project).
 fn process(
     batch: Vec<V1Event>,
@@ -330,7 +342,7 @@ fn process(
     request_timestamp_ms: i64,
     received_at_ms: i64,
     ip: Option<String>,
-    symbols: Option<&Symbols>,
+    lookups: Lookups,
 ) -> (Map<String, Value>, Vec<NewEvent>) {
     let mut results = Map::new();
     let mut duplicates: HashMap<uuid::Uuid, u64> = HashMap::new();
@@ -355,7 +367,7 @@ fn process(
                         request_timestamp_ms,
                         received_at_ms,
                         ip.clone(),
-                        symbols,
+                        lookups,
                     ));
                 }
                 if person_processing_disabled {
@@ -444,7 +456,7 @@ fn to_new_event(
     request_timestamp_ms: i64,
     received_at_ms: i64,
     ip: Option<String>,
-    symbols: Option<&Symbols>,
+    lookups: Lookups,
 ) -> NewEvent {
     let Checked {
         timestamp_ms,
@@ -493,14 +505,18 @@ fn to_new_event(
     if person_processing_disabled {
         properties.insert("$process_person_profile".into(), Value::Bool(false));
     }
+    let enriched = lookups
+        .geoip
+        .map_or(0, |geoip| geoip.enrich(&mut properties, ip.as_deref()));
     let person = persons::prepare(&event.event, &mut properties);
     let exception = crate::errors::prepare_with(
         &event.event,
         &mut properties,
-        symbols.map(|symbols| (symbols, project_id)),
+        lookups.symbols.map(|symbols| (symbols, project_id)),
     );
     let mut properties = Value::Object(properties).to_string();
-    if oversized || properties.len() > MAX_EVENT_BYTES {
+    // Sized as sent, without what GeoIP added.
+    if oversized || properties.len().saturating_sub(enriched) > MAX_EVENT_BYTES {
         tracing::warn!(uuid = %event.uuid, "event properties over 1 MiB were replaced by {{}}");
         properties = "{}".to_owned();
     }
@@ -570,7 +586,7 @@ mod tests {
             NOW + 5_000,
             NOW,
             None,
-            None,
+            Lookups::default(),
         );
         assert_eq!(
             results[&ok.to_string()],
@@ -600,7 +616,7 @@ mod tests {
             NOW,
             NOW,
             None,
-            None,
+            Lookups::default(),
         );
         assert_eq!(results.len(), 1);
         assert!(stored.is_empty());

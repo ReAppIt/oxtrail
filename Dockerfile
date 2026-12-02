@@ -38,6 +38,7 @@ RUN cargo build --locked --release && cp target/release/oxtrail /oxtrail
 FROM alpine:3.23.8
 RUN mkdir -p /var/lib/oxtrail && chown 65532:65532 /var/lib/oxtrail
 COPY --from=server /oxtrail /oxtrail
+COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/doc/oxtrail/
 ENV OXTRAIL_LISTEN=0.0.0.0:8000 \
     OXTRAIL_DATA_DIR=/var/lib/oxtrail
 USER 65532:65532

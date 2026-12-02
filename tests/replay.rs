@@ -317,7 +317,7 @@ async fn recordings_in_and_out() {
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["results"][0]["id"], "s-mobile");
     assert_eq!(answer["next_cursor"], Value::Null);
-    // An event property filter, which the MCP server's list tool offers, is refused clearly.
+    // An event property filter reads the sessions' events, and these recordings' sessions have none.
     for filter in [
         json!({ "type": "event", "key": "$browser", "value": ["Chrome"], "operator": "exact" }),
         json!({ "key": "$browser", "value": ["Chrome"], "operator": "exact" }),
@@ -328,11 +328,8 @@ async fn recordings_in_and_out() {
                 Some(json!({ "query": { "kind": "RecordingsQuery", "properties": [filter] } })),
             )
             .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
-        assert_eq!(
-            answer["detail"],
-            "Oxtrail doesn't filter recordings by event properties yet: use recording or person properties."
-        );
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["results"], json!([]));
     }
 
     // One recording, marked viewed.

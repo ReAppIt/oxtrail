@@ -177,8 +177,22 @@ async function seed(oxtrail: string): Promise<Seed> {
       });
     }
     if (index < 2) event("add_to_cart", user, DAY - 60_000, { product: "mug", price: 12 });
-    if (index < 1) event("purchase", user, DAY - 120_000, { product: "mug", price: 12 });
+    if (index < 1) {
+      event("purchase", user, DAY - 120_000, {
+        product: "mug",
+        price: 12,
+        $groups: { company: "acme" },
+      });
+    }
   }
+  event("$groupidentify", "alice", 6 * DAY - 1000, {
+    $group_type: "company",
+    $group_key: "acme",
+    $group_set: { name: "Acme", plan: "pro" },
+  });
+  event("checkout_started", "alice", 8_500, { $session_id: "alice-replay", step: "payment" });
+  event("$web_vitals", "alice", DAY - 30_000, { $pathname: "/", $web_vitals_LCP_value: 1200 });
+  event("$web_vitals", "bob", DAY - 30_000, { $pathname: "/cart", $web_vitals_LCP_value: 3200 });
   event("$exception", "bob", 2 * 3_600_000, {
     $exception_list: [
       {

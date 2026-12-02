@@ -14,6 +14,10 @@ use crate::models::Backfill;
 pub const EVENT_PROPERTY: i64 = 1;
 /// …or a person's.
 pub const PERSON_PROPERTY: i64 = 2;
+/// …or a group's, with its group type's index.
+pub const GROUP_PROPERTY: i64 = 3;
+/// A group property's kind in [`Sightings`] and its id is this plus its group type's index.
+const GROUP_KINDS: i64 = 10;
 
 const NAMESPACE: uuid::Uuid = uuid::uuid!("6f1b2c3d-1e9a-4f0b-9a57-0d7c1a4b8e21");
 
@@ -106,7 +110,7 @@ impl Sightings {
             .entry((project, event.to_owned()))
             .or_insert((at_ms, at_ms));
         *seen = (seen.0.min(at_ms), seen.1.max(at_ms));
-        // `$groupidentify` defines group properties, and Oxtrail has no groups yet.
+        // `$groupidentify` defines group properties instead, in the writer's group step.
         if event == "$groupidentify" {
             return;
         }
@@ -134,8 +138,37 @@ impl Sightings {
         }
     }
 
+    /// Adds what `$groupidentify` set on a group of the type at `index`; nothing for an index past 0 to 4, or a set
+    /// of more than [`MAX_UPDATES`] properties.
+    pub fn group(
+        &mut self,
+        project: uuid::Uuid,
+        index: i64,
+        set: &serde_json::Map<String, serde_json::Value>,
+    ) {
+        if !(0..crate::groups::MAX_GROUP_TYPES).contains(&index) {
+            return;
+        }
+        if set.len() > MAX_UPDATES {
+            tracing::warn!(
+                updates = set.len(),
+                "a group set with too many properties gets no definitions"
+            );
+            return;
+        }
+        for (key, value) in set {
+            if key.len() <= MAX_NAME {
+                self.typed(project, GROUP_KINDS + index, key, group_type(value));
+            }
+        }
+    }
+
     fn property(&mut self, project: uuid::Uuid, kind: i64, key: &str, raw: &RawValue) {
         let found = detect_type(key, raw);
+        self.typed(project, kind, key, found);
+    }
+
+    fn typed(&mut self, project: uuid::Uuid, kind: i64, key: &str, found: Option<&'static str>) {
         let known = self
             .properties
             .entry((project, kind, key.to_owned()))
@@ -258,11 +291,13 @@ pub async fn store(
         let rows: Vec<String> = chunk
             .iter()
             .enumerate()
-            .map(|(row, (_, found))| {
+            .map(|(row, ((_, kind, _), found))| {
                 let at = row * 4;
                 let property_type = found.map_or("NULL".to_owned(), |name| format!("'{name}'"));
+                let index = (*kind >= GROUP_KINDS).then(|| kind - GROUP_KINDS);
+                let index = index.map_or("NULL".to_owned(), |index| index.to_string());
                 format!(
-                    "(?{}, ?{}, ?{}, ?{}, {property_type}, '[]', 0, 0)",
+                    "(?{}, ?{}, ?{}, ?{}, {property_type}, '[]', 0, 0, {index})",
                     at + 1,
                     at + 2,
                     at + 3,
@@ -272,7 +307,7 @@ pub async fn store(
             .collect();
         let mut statement = toasty::sql::statement(format!(
             "INSERT INTO property_definitions \
-             (id, project_id, kind, name, property_type, tags, verified, hidden) \
+             (id, project_id, kind, name, property_type, tags, verified, hidden, group_type_index) \
              VALUES {} ON CONFLICT (id) DO UPDATE SET property_type = excluded.property_type \
              WHERE property_type IS NULL AND excluded.property_type IS NOT NULL",
             rows.join(", ")
@@ -281,7 +316,11 @@ pub async fn store(
             statement = statement
                 .bind(property_id(*project, *kind, name).as_bytes().to_vec())
                 .bind(project.as_bytes().to_vec())
-                .bind(*kind)
+                .bind(if *kind >= GROUP_KINDS {
+                    GROUP_PROPERTY
+                } else {
+                    *kind
+                })
                 .bind(name.clone());
         }
         statement.exec(executor).await?;
@@ -305,6 +344,20 @@ pub async fn store(
         statement.exec(executor).await?;
     }
     Ok(())
+}
+
+/// PostHog's type for a group property: booleans (and `"true"`, `"false"`), numbers, else text.
+fn group_type(value: &serde_json::Value) -> Option<&'static str> {
+    Some(match value {
+        serde_json::Value::Bool(_) => "Boolean",
+        serde_json::Value::String(text)
+            if matches!(text.to_lowercase().as_str(), "true" | "false") =>
+        {
+            "Boolean"
+        }
+        serde_json::Value::Number(_) => "Numeric",
+        _ => "String",
+    })
 }
 
 /// PostHog's type for a property from its name and one value; `None` for null, arrays and objects.
@@ -535,6 +588,30 @@ mod tests {
         let pair = |name: &str| (project, "purchase".to_owned(), name.to_owned());
         assert!(sightings.pairs.contains(&pair("price")));
         assert!(!sightings.pairs.contains(&pair("$feature/beta")));
+    }
+
+    #[test]
+    fn a_group_set_defines_only_for_types_0_to_4_and_within_the_cap() {
+        let project = uuid::Uuid::nil();
+        let set = |count: usize| -> serde_json::Map<String, serde_json::Value> {
+            (0..count)
+                .map(|at| (format!("k{at}"), serde_json::json!(1)))
+                .collect()
+        };
+        let mut sightings = Sightings::default();
+        for index in [-9, -8, -1, 5, i64::MAX] {
+            sightings.group(project, index, &set(1));
+        }
+        assert!(sightings.is_empty());
+        sightings.group(project, 4, &set(MAX_UPDATES + 1));
+        assert!(sightings.is_empty());
+        sightings.group(project, 4, &set(MAX_UPDATES));
+        assert_eq!(sightings.properties.len(), MAX_UPDATES);
+        assert!(
+            sightings
+                .properties
+                .contains_key(&(project, GROUP_KINDS + 4, "k0".to_owned()))
+        );
     }
 
     #[test]

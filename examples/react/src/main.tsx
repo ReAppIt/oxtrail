@@ -4,6 +4,8 @@ import * as Sentry from "@sentry/react";
 import posthog from "posthog-js";
 // Session replay's recorder, bundled, so recording needs no script from a CDN.
 import "posthog-js/dist/lazy-recorder";
+// Web vitals' measuring, bundled too, for when the project's settings turn web vitals on.
+import "posthog-js/dist/web-vitals-with-attribution";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 

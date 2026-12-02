@@ -4,7 +4,7 @@
 pub(crate) mod definitions;
 mod insights;
 pub(crate) mod rows;
-mod taxonomy;
+pub(crate) mod taxonomy;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, Uri};
@@ -27,6 +27,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .merge(insights::routes())
         .merge(definitions::routes())
+        .merge(crate::groups::api::routes())
         .route("/api/organizations/", get(list_organizations))
         .route("/api/organizations/{organization}/", get(get_organization))
         .route(
@@ -37,6 +38,7 @@ pub fn routes() -> Router<AppState> {
             "/api/organizations/{organization}/projects/{project}/",
             get(get_project_of_organization).patch(update_project_of_organization),
         )
+        .route("/api/geoip/", get(geoip))
         .route("/api/projects/", get(list_projects).post(create_project))
         .route(
             "/api/projects/{project}/",
@@ -87,12 +89,40 @@ pub(crate) fn project_json(project: &Project) -> Value {
         // Every `$exception` becomes an issue; the SDKs' remote config still leaves autocapture off.
         "autocapture_exceptions_opt_in": true,
         "autocapture_opt_out": false,
-        "autocapture_web_vitals_opt_in": false,
+        "autocapture_web_vitals_opt_in": project.autocapture_web_vitals_opt_in.unwrap_or(false),
+        "autocapture_web_vitals_allowed_metrics": web_vitals_metrics(project),
         "capture_performance_opt_in": false,
         "heatmaps_opt_in": false,
         "surveys_opt_in": false,
         "created_at": iso(project.created_at_ms),
     })
+}
+
+/// The web vitals posthog-js may capture, as a JSON array; `null` for all of them.
+pub(crate) fn web_vitals_metrics(project: &Project) -> Value {
+    project
+        .autocapture_web_vitals_allowed_metrics
+        .as_deref()
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or(Value::Null)
+}
+
+/// The metrics `autocapture_web_vitals_allowed_metrics` may name.
+const WEB_VITALS: [&str; 4] = ["LCP", "CLS", "FCP", "INP"];
+
+/// The stored text of `autocapture_web_vitals_allowed_metrics` (`None`: all), or why it's refused.
+fn web_vitals_setting(value: &Value) -> Result<Option<String>, String> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Array(items)
+            if items
+                .iter()
+                .all(|item| item.as_str().is_some_and(|name| WEB_VITALS.contains(&name))) =>
+        {
+            Ok(Some(value.to_string()))
+        }
+        _ => Err("autocapture_web_vitals_allowed_metrics must be null or a list of LCP, CLS, FCP and INP.".into()),
+    }
 }
 
 /// Empty answers to what PostHog's MCP server looks up around a tool call: integrations,
@@ -228,6 +258,11 @@ async fn update_project_of_organization(
     update_project(user, state, Path(project), changes).await
 }
 
+/// The `OXTRAIL_GEOIP_DB` database in use: `{"database": null}` when there is none.
+async fn geoip(_: CurrentUser, State(state): State<AppState>) -> Response {
+    Json(json!({ "database": state.geoip.describe() })).into_response()
+}
+
 async fn list_projects(_: CurrentUser, State(state): State<AppState>) -> Response {
     let mut db = state.db.clone();
     match projects::list(&mut db).await {
@@ -282,6 +317,10 @@ struct ProjectChanges {
     session_recording_opt_in: Option<bool>,
     capture_console_log_opt_in: Option<bool>,
     session_recording_retention_period: Option<String>,
+    autocapture_web_vitals_opt_in: Option<bool>,
+    /// `null` means all four.
+    #[serde(default, deserialize_with = "present")]
+    autocapture_web_vitals_allowed_metrics: Option<Value>,
     /// `null` clears it; of the object, only `retention_days` is kept.
     #[serde(default, deserialize_with = "present")]
     logs_settings: Option<Value>,
@@ -364,6 +403,18 @@ async fn update_project(
         Some(Err(error)) => return problem(StatusCode::BAD_REQUEST, "invalid_input", &error),
         None => project.logs_retention_days,
     };
+    let web_vitals = changes
+        .autocapture_web_vitals_opt_in
+        .or(project.autocapture_web_vitals_opt_in);
+    let web_vitals_metrics = match changes
+        .autocapture_web_vitals_allowed_metrics
+        .as_ref()
+        .map(web_vitals_setting)
+    {
+        Some(Ok(metrics)) => metrics,
+        Some(Err(error)) => return problem(StatusCode::BAD_REQUEST, "invalid_input", &error),
+        None => project.autocapture_web_vitals_allowed_metrics.clone(),
+    };
     let mut db = state.db.clone();
     let updated = toasty::update!(project {
         name: name,
@@ -371,6 +422,8 @@ async fn update_project(
         capture_console_log_opt_in: console,
         session_recording_retention_period: recording_period,
         logs_retention_days: logs_days,
+        autocapture_web_vitals_opt_in: web_vitals,
+        autocapture_web_vitals_allowed_metrics: web_vitals_metrics,
     })
     .exec(&mut db)
     .await;
@@ -460,6 +513,8 @@ struct EventFilters {
     before: Option<String>,
     cursor: Option<String>,
     limit: Option<usize>,
+    /// PostHog's property filters as JSON, such as `[{"key": "$group_0", "value": "acme", "type": "event"}]`.
+    properties: Option<String>,
 }
 
 /// Newest first. A person filter covers every distinct ID merged into that person.
@@ -492,15 +547,38 @@ async fn list_events(
             }
         }
     }
-    let mut sql = String::from(
+    let mut filter = crate::query::filters::Sql::new(project.id);
+    let condition = match filters
+        .properties
+        .as_deref()
+        .map(serde_json::from_str::<Value>)
+    {
+        None => None,
+        Some(Ok(properties)) => match filter.condition(&properties) {
+            Ok(condition) => condition,
+            Err(error) => return crate::query::Failure::Invalid(error).into_response(),
+        },
+        Some(Err(_)) => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "invalid_properties",
+                "`properties` must be a JSON list of property filters.",
+            );
+        }
+    };
+    let mut sql = format!(
         "SELECT e.uuid, e.event, e.distinct_id, e.timestamp_ms, e.properties, \
          p.id, p.properties, p.is_identified \
          FROM events e \
          LEFT JOIN person_distinct_ids d ON d.project_id = e.project_id AND d.distinct_id = e.distinct_id \
-         LEFT JOIN people p ON p.id = d.person_id \
+         LEFT JOIN people p ON p.id = d.person_id{} \
          WHERE e.project_id = ?1",
+        filter.group_joins("e")
     );
-    let mut binds = rows::Binds::new(project.id);
+    if let Some(condition) = condition {
+        sql += &format!(" AND ({condition})");
+    }
+    let mut binds = filter.binds;
     if let Some(event) = &filters.event {
         sql += &format!(" AND e.event = {}", binds.text(event));
     }
@@ -541,6 +619,7 @@ async fn list_events(
             ("distinct_id", &filters.distinct_id),
             ("after", &filters.after),
             ("before", &filters.before),
+            ("properties", &filters.properties),
         ] {
             if let Some(value) = value {
                 query.append_pair(key, value);

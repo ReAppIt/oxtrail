@@ -30,31 +30,38 @@ pub struct EventRef<'a> {
     pub uuid: uuid::Uuid,
 }
 
-/// Merges, creates or updates the event's person.
+/// Merges, creates or updates the event's person; returns the bytes of person properties it read and wrote.
 pub async fn apply(
     db: &mut dyn Executor,
     event: &EventRef<'_>,
     ops: &PersonOps,
-) -> toasty::Result<()> {
+) -> toasty::Result<usize> {
+    let mut bytes = 0;
     if let Some(merge) = &ops.merge {
         let other = merge.other_distinct_id.as_str();
         if other != event.distinct_id
             && !is_unmergeable(event.distinct_id)
             && !is_unmergeable(other)
         {
-            let (survivor, created) = merge_ids(db, event, other, merge.dangerously, ops).await?;
+            let (survivor, created) =
+                merge_ids(db, event, other, merge.dangerously, ops, &mut bytes).await?;
             if !created {
-                update(db, survivor, ops, true).await?;
+                bytes += update(db, survivor, ops, true).await?;
             }
-            return Ok(());
+            return Ok(bytes);
         }
     }
     match find(db, event.project_id, event.distinct_id).await? {
-        Some(person) => update(db, person, ops, false).await,
-        None => create(db, event, ops, false, &[event.distinct_id])
-            .await
-            .map(drop),
+        Some(person) => {
+            bytes += person.properties.len();
+            bytes += update(db, person, ops, false).await?;
+        }
+        None => {
+            let person = create(db, event, ops, false, &[event.distinct_id]).await?;
+            bytes += person.properties.len();
+        }
     }
+    Ok(bytes)
 }
 
 /// The person `distinct_id` belongs to, if any.
@@ -75,35 +82,53 @@ pub async fn find(
 }
 
 /// `$identify`/`$create_alias`: the event's distinct ID absorbs `other`. Returns the survivor and
-/// whether it was just created with the event's properties.
+/// whether it was just created with the event's properties; adds the property bytes read and written to `bytes`.
 async fn merge_ids(
     db: &mut dyn Executor,
     event: &EventRef<'_>,
     other: &str,
     dangerously: bool,
     ops: &PersonOps,
+    bytes: &mut usize,
 ) -> toasty::Result<(Person, bool)> {
     let into = event.distinct_id;
     let other_person = find(db, event.project_id, other).await?;
     let into_person = find(db, event.project_id, into).await?;
-    match (other_person, into_person) {
+    *bytes += [&other_person, &into_person]
+        .iter()
+        .filter_map(|person| person.as_ref())
+        .map(|person| person.properties.len())
+        .sum::<usize>();
+    let (survivor, written) = match (other_person, into_person) {
         // Never attach a second user to someone already identified.
         (Some(source), None) if source.is_identified && !dangerously => {
-            Ok((create(db, event, ops, true, &[into]).await?, true))
+            return created(create(db, event, ops, true, &[into]).await?, bytes);
         }
         (Some(person), None) => {
             link(db, event.project_id, into, person.id).await?;
-            Ok((person, false))
+            (person, false)
         }
         (None, Some(person)) => {
             link(db, event.project_id, other, person.id).await?;
-            Ok((person, false))
+            (person, false)
         }
-        (Some(source), Some(target)) if source.id == target.id => Ok((target, false)),
-        (Some(source), Some(target)) if source.is_identified && !dangerously => Ok((target, false)),
-        (Some(source), Some(target)) => Ok((merge_people(db, target, source).await?, false)),
-        (None, None) => Ok((create(db, event, ops, true, &[into, other]).await?, true)),
+        (Some(source), Some(target)) if source.id == target.id => (target, false),
+        (Some(source), Some(target)) if source.is_identified && !dangerously => (target, false),
+        (Some(source), Some(target)) => (merge_people(db, target, source).await?, true),
+        (None, None) => {
+            return created(create(db, event, ops, true, &[into, other]).await?, bytes);
+        }
+    };
+    if written {
+        *bytes += survivor.properties.len();
     }
+    Ok((survivor, false))
+}
+
+/// A person `merge_ids` just created, its properties counted in `bytes`.
+fn created(person: Person, bytes: &mut usize) -> toasty::Result<(Person, bool)> {
+    *bytes += person.properties.len();
+    Ok((person, true))
 }
 
 /// `source` joins `target`: its distinct IDs move over, `target`'s properties win, and it's deleted.
@@ -185,13 +210,14 @@ async fn link(
 }
 
 /// Applies the event's `$set`, `$set_once` and `$unset`. A change only to frequently-changing
-/// properties (URL, screen size, browser) isn't written unless the event is a person event.
+/// properties (URL, screen size, browser) isn't written unless the event is a person event. Returns the
+/// bytes of properties written.
 async fn update(
     db: &mut dyn Executor,
     mut person: Person,
     ops: &PersonOps,
     identify: bool,
-) -> toasty::Result<()> {
+) -> toasty::Result<usize> {
     let mut properties = parse(&person.properties);
     let mut worth_writing = false;
     if !ops.denied {
@@ -228,23 +254,25 @@ async fn update(
     }
     let newly_identified = identify && !person.is_identified;
     if !worth_writing && !newly_identified {
-        return Ok(());
+        return Ok(0);
     }
     let is_identified = person.is_identified || identify;
     let mut properties = Value::Object(properties).to_string();
     if properties.len() > MAX_PROPERTIES_BYTES {
         tracing::warn!(person = %person.id, "person properties update over the size limit; not applied");
         if !newly_identified {
-            return Ok(());
+            return Ok(0);
         }
         properties = person.properties.clone();
     }
+    let written = properties.len();
     toasty::update!(person {
         properties: properties,
         is_identified: is_identified,
     })
     .exec(db)
-    .await
+    .await?;
+    Ok(written)
 }
 
 /// PostHog compares with `!==`, so an object or array value always counts as changed.

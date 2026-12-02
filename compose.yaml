@@ -10,6 +10,8 @@ services:
       - OXTRAIL_ALLOW_REGISTRATION=${OXTRAIL_ALLOW_REGISTRATION:-false}
       - OXTRAIL_HTTPS=${OXTRAIL_HTTPS:-auto}
       - OXTRAIL_TRUSTED_PROXIES=${OXTRAIL_TRUSTED_PROXIES:-auto}
+      # A MaxMind-format .mmdb file in the container, such as one put in the data volume; unset: no geolocation.
+      - OXTRAIL_GEOIP_DB=${OXTRAIL_GEOIP_DB:-}
       - RUST_LOG=${RUST_LOG:-info}
     volumes:
       - oxtrail-data:/var/lib/oxtrail

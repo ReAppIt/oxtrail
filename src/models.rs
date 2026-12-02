@@ -32,6 +32,12 @@ pub struct Project {
 
     /// Days logs are kept: 14, or a multiple of 30 up to 2580; 14 when unset, as in PostHog.
     pub logs_retention_days: Option<i64>,
+
+    /// posthog-js captures web vitals; off when unset, as in PostHog.
+    pub autocapture_web_vitals_opt_in: Option<bool>,
+
+    /// The web vitals it captures, a JSON array of `LCP`, `CLS`, `FCP`, `INP`; all when unset.
+    pub autocapture_web_vitals_allowed_metrics: Option<String>,
 }
 
 /// One event as an SDK sent it.
@@ -531,6 +537,33 @@ pub struct RecordingBlock {
     pub data: Vec<u8>,
 }
 
+/// One line of a recording's browser console, as PostHog's `log_entries` keeps them for replay filters.
+#[derive(Debug, toasty::Model)]
+#[allow(
+    clippy::duplicated_attributes,
+    reason = "two indexes, not one attribute twice"
+)]
+#[index(project_id, session_id)]
+#[index(project_id, timestamp_ms)]
+pub struct RecordingConsoleLog {
+    #[key]
+    #[auto]
+    pub id: i64,
+
+    pub project_id: uuid::Uuid,
+
+    pub session_id: String,
+
+    /// Unix time in milliseconds.
+    pub timestamp_ms: i64,
+
+    /// `info`, `warn` or `error`.
+    pub level: String,
+
+    /// The line's text items joined by spaces, each cut to 2,999 characters; at most 16 KiB.
+    pub message: String,
+}
+
 /// A user has watched a recording.
 #[derive(Debug, toasty::Model)]
 #[key(project_id, session_id, user_id)]
@@ -585,7 +618,7 @@ pub struct PropertyDefinition {
 
     pub project_id: uuid::Uuid,
 
-    /// PostHog's numbers: 1 an event property, 2 a person property.
+    /// PostHog's numbers: 1 an event property, 2 a person property, 3 a group property.
     pub kind: i64,
 
     pub name: String,
@@ -607,6 +640,9 @@ pub struct PropertyDefinition {
     /// The last change people made; Unix time in milliseconds.
     pub updated_at_ms: Option<i64>,
     pub updated_by: Option<uuid::Uuid>,
+
+    /// The group type a group property belongs to; unset for the other kinds.
+    pub group_type_index: Option<i64>,
 }
 
 /// A property seen on an event of a name, as PostHog's `posthog_eventproperty`.
@@ -631,4 +667,41 @@ pub struct Backfill {
     pub after: Option<uuid::Uuid>,
 
     pub done: bool,
+}
+
+/// A project's group type and the index its events' `$group_<index>` use, as PostHog's group type mapping.
+#[derive(Debug, toasty::Model)]
+#[key(project_id, group_type_index)]
+pub struct GroupType {
+    pub project_id: uuid::Uuid,
+
+    /// 0 to 4, the smallest free one when the type was first named.
+    pub group_type_index: i64,
+
+    /// As the SDKs name it, such as `company`; at most 400 characters.
+    pub group_type: String,
+
+    pub name_singular: Option<String>,
+    pub name_plural: Option<String>,
+
+    /// The timestamp of the first event naming it; Unix time in milliseconds.
+    pub created_at_ms: i64,
+}
+
+/// A group of a project, with the properties `$groupidentify` and the API set.
+#[derive(Debug, toasty::Model)]
+#[key(project_id, group_type_index, group_key)]
+#[index(project_id, group_type_index, created_at_ms)]
+pub struct Group {
+    pub project_id: uuid::Uuid,
+
+    pub group_type_index: i64,
+
+    pub group_key: String,
+
+    /// A JSON object.
+    pub properties: String,
+
+    /// The earliest event timestamp that set it; Unix time in milliseconds.
+    pub created_at_ms: i64,
 }

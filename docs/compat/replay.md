@@ -31,7 +31,8 @@ player in `apps/app/src/lib/replay.ts` and `apps/app/src/components/replay-playe
   the wire (PostHog's `RECORDING_BODY_SIZE`), 100 MiB decoded (413 beyond; PostHog's decoded cap is its Kafka
   producer's message size).
 - The first event's token and the project it names are checked before the snapshots are read, then each
-  snapshot is read on its own and written into the block as it comes.
+  snapshot is read on its own and written into the block as it comes. The block keeps at most 1,000 console lines
+  for filters, each at most 16 KiB (§4.1).
 - A JSON array of `$snapshot` events, or one event. The first event gives the token (top-level `token`, `$token`
   or `api_key`, else `properties.token`), `distinct_id` (top-level, else `properties.distinct_id`), `$session_id`,
   `$window_id` (default: the session id), `$snapshot_source` (default `web`) and `$lib` (default: the User-Agent's
@@ -83,12 +84,10 @@ Each block adds to its recording, as PostHog's `session_replay_events` sums bloc
   with the previous `next_cursor` (base64 of `{"order_value", "secondary_value"}`), `order` (`start_time`,
   `duration`, `recording_duration`, `active_seconds`, `inactive_seconds`, `console_error_count`, `click_count`,
   `keypress_count`, `mouse_activity_count`, `activity_score`, `recording_ttl`) and `order_direction` (`DESC`),
-  `session_ids`, `person_uuid`, `distinct_ids`, `properties` (person properties, and `type: "recording"` keys
-  `duration`, `active_seconds`, `inactive_seconds`, the counts, `snapshot_source`, `start_url`) joined by
-  `operand`, and `having_predicates`. Accepted and ignored: `filter_test_accounts`, `hide_viewed_recordings`,
-  `event_match_scope`, `comment_text`, `session_recording_id`, `user_modified_filters`, `experiment_exposure`,
-  `modifiers`, `tags`. `events`, `actions` and `console_log_filters` with items are a 400: not filtered yet, and so
-  is an event property in `properties` (`type: "event"`, or no `type`), which PostHog's MCP list tool offers.
+  `session_ids`, `person_uuid`, `distinct_ids`, `properties`, `events`, `console_log_filters`, `actions`,
+  `operand`, `event_match_scope` and `having_predicates`, combined as §4.1 says. Accepted and ignored:
+  `filter_test_accounts`, `hide_viewed_recordings`, `comment_text`, `session_recording_id`,
+  `user_modified_filters`, `experiment_exposure`, `modifiers`, `tags`.
 - A recording: `id`, `distinct_id`, `viewed` (by you), `viewers` (others' emails), `recording_duration`,
   `active_seconds`, `inactive_seconds`, `start_time`, `end_time`, the counts, `start_url` (≤ 512 characters),
   `person` (`{id, uuid, name, distinct_ids (≤ 10), properties, created_at, last_seen_at: null}`, or for a distinct
@@ -114,6 +113,42 @@ Each block adds to its recording, as PostHog's `session_replay_events` sums bloc
 - `POST /api/(projects|environments)/:id/query/` with `{"query": {"kind": "RecordingsQuery", ...}}` runs the same
   list for PostHog's MCP server, with `next_cursor` (or `null`), `query`, `is_cached`, `last_refresh`, `timezone`.
 
+### 4.1 Filters
+
+Taken from PostHog's recordings list (`posthog/session_recordings/queries/session_recording_list_from_query.py`,
+`sub_queries/events_subquery.py`, `queries/utils.py`) and the replay ingestion's console log recorder
+(`nodejs/src/ingestion/pipelines/sessionreplay/sessions/session-console-log-recorder.ts`), MIT.
+
+- **Events** (`events: [{"id", "name", "type": "events", "properties"?, "negation"?}]`): each entity is its own
+  condition, "the session has an event named `name` (else `id`; `id: null` means any event) whose own
+  `properties` (event and person filters) hold on that same event". A `negation: true` entity leaves out sessions
+  with any such event, whatever the operand.
+- **Event properties** in `properties` (`type: "event"`, or no `type`): each is "the session has an event where it
+  holds". Under `AND`, a negative one (`is_not`, `is_not_set`, `not_icontains`, `not_regex`, `not_starts_with`,
+  `not_ends_with`) instead leaves out sessions with any event matching its positive twin; under `OR` it is an
+  ordinary "an event where it holds". `$lib` reads the recording's `snapshot_library`.
+- **Which events count**: events with a `$session_id`, from a day before `date_from` (`-3d` unless set) to a day after
+  `date_to` (else now), never past now, and of `session_ids` when given. `event_match_scope: "recording"` also keeps
+  them within a minute of the recording's start and end.
+- **Console logs** (`console_log_filters: [{"type": "log_entry", "key": "level"|"message", "operator", "value"}]`):
+  the session has one console line on which they hold, joined by `operand`, within the same days as events. Lines
+  are stored as recordings arrive, while `capture_console_log_opt_in` is on, as PostHog's replay ingestion keeps
+  them: level `warn`/`countReset` → `warn`, `error`/`assert` → `error`, anything else `info`; the message the text
+  items of the payload, each cut to 2,999 characters, joined by spaces; one line per level and message in each
+  request's block. Oxtrail's own caps, where PostHog has none: a message is cut to 16 KiB, and a block keeps its
+  first 1,000 distinct lines; the rest still count in the console counts and stay in the block for playback, but
+  no filter finds them ([intake.md](intake.md) §8). They are deleted with their recording, and when it expires. **Recordings stored before Oxtrail kept console lines
+  (before migration `0013`) have none and are never found by a console log filter.**
+- **Actions**: Oxtrail has none, so any action, in `actions` or an `events` entity of `type: "actions"`, answers
+  PostHog's 400 for an unknown one, `Action ID <id> does not exist!`. `actions: []` changes nothing.
+- **Combining**, as PostHog does: the events, event property, person property and console log conditions are one
+  group, joined by `operand`; the `type: "recording"` properties (and `$lib`) another, joined by `operand`; the two
+  groups, `having_predicates`, the people (`person_uuid` or `distinct_ids`), the dates and the sessions left out by
+  negations are all ANDed. So "match any" never lets a recording property alone stand for an event filter.
+- Deviation: PostHog caps each list of matching sessions at 1,000,000; Oxtrail scans the events of the window
+  (through the `(project_id, timestamp_ms)` index) without a cap. `GET …/matching_events/`, the player's
+  highlighting, isn't served yet.
+
 ## 5. Playback in the dashboard
 
 - posthog-js's own rrweb (`posthog-js/dist/rrweb`, MIT), as PostHog's player uses it, loaded only on the player page.
@@ -122,7 +157,8 @@ Each block adds to its recording, as PostHog's `session_replay_events` sums bloc
 - Mobile recordings are screenshots (every current mobile SDK sends `type: "screenshot"` wireframes): each frame,
   or each mutation of frames, becomes a page holding the images where the SDK drew them, and touches point at it.
   This is Oxtrail's own transform, not PostHog's wireframe transformer.
-- Not yet: replay filters by events or console logs, playlists, comments, network requests in the player. Mobile
+- The list filters by a performed event and by console level and text, with "match all" or "any" (§4.1).
+- Not yet: playlists, comments, network requests in the player. Mobile
   recordings are checked on devices in the Devices workflow: posthog-android, posthog_flutter and
   posthog-react-native on an Android emulator, posthog-ios on a simulator.
 
