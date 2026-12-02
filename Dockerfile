@@ -35,10 +35,30 @@ COPY toasty/ toasty/
 COPY --from=app /app/apps/app/dist/ apps/app/dist/
 RUN cargo build --locked --release && cp target/release/oxtrail /oxtrail
 
+# The license texts of the crates the binary links for this platform, regenerated only when the dependencies change.
+FROM chef AS notices
+ARG CARGO_ABOUT_VERSION=0.9.3
+RUN case "$(uname -m)" in \
+      x86_64) sha256=3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4 ;; \
+      aarch64) sha256=eb4d9ff6ebd2518152a8308729431a04b3836e71d2bd5ead7aea69f91a71162e ;; \
+    esac \
+    && name=cargo-about-$CARGO_ABOUT_VERSION-$(uname -m)-unknown-linux-musl \
+    && wget -q https://github.com/EmbarkStudios/cargo-about/releases/download/$CARGO_ABOUT_VERSION/$name.tar.gz \
+    && echo "$sha256  $name.tar.gz" | sha256sum -c - \
+    && tar -xzf $name.tar.gz && mv $name/cargo-about /usr/local/bin/ && rm -r $name $name.tar.gz
+COPY Cargo.toml Cargo.lock about.toml about.md.tmpl ./
+# cargo needs a target to read the manifest; --fail stops at a crate without a license, the grep at one without its text.
+RUN mkdir src && touch src/main.rs \
+    && cargo about generate --locked --fail --threshold 0.9 --target "$(rustc -vV | sed -n 's/^host: //p')" \
+      --output-file RUST_LICENSES.md about.md.tmpl \
+    && ! grep '^error:' RUST_LICENSES.md \
+    && rm -rf "$CARGO_HOME/registry" "$CARGO_HOME/git"
+
 FROM alpine:3.23.8
 RUN mkdir -p /var/lib/oxtrail && chown 65532:65532 /var/lib/oxtrail
 COPY --from=server /oxtrail /oxtrail
 COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/doc/oxtrail/
+COPY --from=notices /src/RUST_LICENSES.md /usr/share/doc/oxtrail/
 ENV OXTRAIL_LISTEN=0.0.0.0:8000 \
     OXTRAIL_DATA_DIR=/var/lib/oxtrail
 USER 65532:65532

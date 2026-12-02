@@ -1,0 +1,52 @@
+# deny.toml's [licenses] allow list (CI compares the two), ordered: the first one a crate offers is the text shipped.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT-0",
+    "Unicode-3.0",
+    "Zlib",
+]
+ignore-dev-dependencies = true
+private = { ignore = true }
+
+# Crates whose license text cargo-about cannot find on its own, each pinned to its text's source by SHA-256.
+# The crate's own license file, in a form cargo-about does not recognize.
+cfg_block.clarify = { license = "Apache-2.0", files = [{ path = "LICENSE", checksum = "408bbc4d10bdf74d8c9b74b64ea4910603257e24133da18edc4d16198e3b4010" }] }
+chrono.clarify = { license = "MIT OR Apache-2.0", files = [{ path = "LICENSE.txt", checksum = "946c9835d8034d24404f8cfec5f4654cee5dad17e944afc3d06d742cf2882831" }] }
+libm.clarify = { license = "MIT", files = [{ path = "LICENSE.txt", checksum = "3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7" }] }
+ryu.clarify = { license = "Apache-2.0 OR BSL-1.0", files = [{ path = "LICENSE-APACHE", license = "Apache-2.0", checksum = "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a" }] }
+# Its license names its copyright holders "as shown by the AUTHORS file".
+sha1_smol.clarify = { license = "BSD-3-Clause", files = [{ path = "LICENSE", checksum = "282a21b0710441c364025461a447362daf18f5798a7b72ae2f801a2aa536da51" }, { path = "AUTHORS", checksum = "613ce6df827bdbab4f498700a141548396b6ff26488f263654159ada4b04f78e" }] }
+sync_wrapper.clarify = { license = "Apache-2.0", files = [{ path = "LICENSE", checksum = "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594" }] }
+
+# The license file at the root of the crate's repository, at the commit it was published from.
+aristo.clarify = { license = "MIT", git = [{ path = "LICENSE", checksum = "e581d9bf9d912c35c1c4c975edd5bb696ef232e0e193fdcd518257b9dff41e55" }] }
+aristo-macros.clarify = { license = "MIT", git = [{ path = "LICENSE", checksum = "e581d9bf9d912c35c1c4c975edd5bb696ef232e0e193fdcd518257b9dff41e55" }] }
+base64-simd.clarify = { license = "MIT", git = [{ path = "LICENSE", checksum = "71674605ec4c087fe9eb534e3e4f9e26eb2e4aabcd76a29fd156c6a844d44b3d" }] }
+vsimd.clarify = { license = "MIT", git = [{ path = "LICENSE", checksum = "71674605ec4c087fe9eb534e3e4f9e26eb2e4aabcd76a29fd156c6a844d44b3d" }] }
+include_dir.clarify = { license = "MIT", git = [{ path = "LICENSE", checksum = "9369f62987b3a116111f2edfdc4cc72633e44ddc94d5d0c68659cf537b76a31f" }] }
+include_dir_macros.clarify = { license = "MIT", git = [{ path = "LICENSE", checksum = "9369f62987b3a116111f2edfdc4cc72633e44ddc94d5d0c68659cf537b76a31f" }] }
+opentelemetry.clarify = { license = "Apache-2.0", git = [{ path = "LICENSE", checksum = "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4" }] }
+opentelemetry_sdk.clarify = { license = "Apache-2.0", git = [{ path = "LICENSE", checksum = "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4" }] }
+simsimd.clarify = { license = "Apache-2.0", git = [{ path = "LICENSE", checksum = "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4" }] }
+turso.clarify = { license = "MIT", git = [{ path = "LICENSE.md", checksum = "b646f9ee8bcaf87e8de75153b9df7a2861c7ac445c87e741768b3c2bccf47bc5" }] }
+# turso_core vendors crossbeam-skiplist (MIT OR Apache-2.0); turso's NOTICE.md points at this copy of its MIT text.
+turso_core.clarify = { license = "MIT", git = [{ path = "LICENSE.md", checksum = "b646f9ee8bcaf87e8de75153b9df7a2861c7ac445c87e741768b3c2bccf47bc5" }, { path = "licenses/core/crossbeam-skiplist-mit-license.md", checksum = "5734ed989dfca1f625b40281ee9f4530f91b2411ec01cb748223e7eb87e201ab" }] }
+turso_ext.clarify = { license = "MIT", git = [{ path = "LICENSE.md", checksum = "b646f9ee8bcaf87e8de75153b9df7a2861c7ac445c87e741768b3c2bccf47bc5" }] }
+turso_macros.clarify = { license = "MIT", git = [{ path = "LICENSE.md", checksum = "b646f9ee8bcaf87e8de75153b9df7a2861c7ac445c87e741768b3c2bccf47bc5" }] }
+turso_parser.clarify = { license = "MIT", git = [{ path = "LICENSE.md", checksum = "b646f9ee8bcaf87e8de75153b9df7a2861c7ac445c87e741768b3c2bccf47bc5" }] }
+turso_sdk_kit.clarify = { license = "MIT", git = [{ path = "LICENSE.md", checksum = "b646f9ee8bcaf87e8de75153b9df7a2861c7ac445c87e741768b3c2bccf47bc5" }] }
+turso_sdk_kit_macros.clarify = { license = "MIT", git = [{ path = "LICENSE.md", checksum = "b646f9ee8bcaf87e8de75153b9df7a2861c7ac445c87e741768b3c2bccf47bc5" }] }
+turso_sync_engine.clarify = { license = "MIT", git = [{ path = "LICENSE.md", checksum = "b646f9ee8bcaf87e8de75153b9df7a2861c7ac445c87e741768b3c2bccf47bc5" }] }
+turso_sync_sdk_kit.clarify = { license = "MIT", git = [{ path = "LICENSE.md", checksum = "b646f9ee8bcaf87e8de75153b9df7a2861c7ac445c87e741768b3c2bccf47bc5" }] }
+
+# Git dependencies: the license file at the root of the checked-out repository.
+toasty.clarify = { license = "MIT", git = [{ path = "LICENSE", checksum = "e1fe7d495b6f85a09172754ca4574ede76d55fdea87559386896f21265cbe794" }] }
+toasty-core.clarify = { license = "MIT", git = [{ path = "LICENSE", checksum = "e1fe7d495b6f85a09172754ca4574ede76d55fdea87559386896f21265cbe794" }] }
+toasty-driver-turso.clarify = { license = "MIT", git = [{ path = "LICENSE", checksum = "e1fe7d495b6f85a09172754ca4574ede76d55fdea87559386896f21265cbe794" }] }
+toasty-macros.clarify = { license = "MIT", git = [{ path = "LICENSE", checksum = "e1fe7d495b6f85a09172754ca4574ede76d55fdea87559386896f21265cbe794" }] }
+toasty-sql.clarify = { license = "MIT", git = [{ path = "LICENSE", checksum = "e1fe7d495b6f85a09172754ca4574ede76d55fdea87559386896f21265cbe794" }] }
