@@ -552,3 +552,65 @@ async fn the_dashboard_sees_which_database_is_in_use() {
     let body: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(body["database"]["database_type"], "Oxtrail-Test-City");
 }
+
+/// The review's case: an event just under 1 MiB, accepted before GeoIP added its 2 KB, still is.
+#[tokio::test]
+async fn an_event_is_sized_without_what_geoip_adds() {
+    let (_dir, path) = file(&database());
+    let mut db = oxtrail::db::open("turso::memory:").await.unwrap();
+    let project = oxtrail::projects::create(&mut db, "Web").await.unwrap();
+    let (events, writer) = EventWriter::start(db.clone(), 1_000);
+    let mut state = AppState::new(db.clone(), events);
+    state.geoip = Geoip::open(path);
+    state.proxies = Proxies::Count(1);
+    let app = router(state);
+    let token = &project.api_token;
+    let pad = "x".repeat(oxtrail::intake::MAX_EVENT_BYTES - 1_000);
+
+    let legacy = json!({"api_key": token, "event": "$pageview", "distinct_id": "legacy",
+        "properties": {"pad": pad}});
+    let request = Request::post("/e/")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-forwarded-for", "203.0.113.50")
+        .body(Body::from(legacy.to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v1 = json!({"created_at": "2026-12-01T10:00:00Z", "batch": [{
+        "uuid": uuid::Uuid::now_v7(), "event": "order_placed", "distinct_id": "v1",
+        "timestamp": "2026-12-01T10:00:00Z", "properties": {"$ip": "198.51.100.9", "pad": pad},
+    }]});
+    let request = Request::post("/i/v1/analytics/events")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header("posthog-sdk-info", "posthog-node/6.0.0")
+        .header(header::USER_AGENT, "posthog-node/6.0.0")
+        .header("posthog-attempt", "1")
+        .header("posthog-request-id", uuid::Uuid::now_v7().to_string())
+        .header("posthog-request-timestamp", "2026-12-01T10:00:00Z")
+        .body(Body::from(v1.to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    drop(app);
+    writer.await.unwrap();
+
+    let stored = Event::all().exec(&mut db).await.unwrap();
+    for distinct_id in ["legacy", "v1"] {
+        let event = stored
+            .iter()
+            .find(|event| event.distinct_id == distinct_id)
+            .expect(distinct_id);
+        assert!(
+            event.properties.len() > oxtrail::intake::MAX_EVENT_BYTES,
+            "{distinct_id}: {} bytes",
+            event.properties.len()
+        );
+        let properties: Value = serde_json::from_str(&event.properties).unwrap();
+        assert_eq!(properties["pad"].as_str().map(str::len), Some(pad.len()));
+        assert!(
+            properties.get("$geoip_country_code").is_some(),
+            "{distinct_id}"
+        );
+    }
+}

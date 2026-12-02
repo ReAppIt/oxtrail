@@ -846,3 +846,259 @@ async fn funnels_and_retention_aggregate_by_group() {
         "{rows:?}"
     );
 }
+
+/// `count` `$groupidentify` events for company `key`, each setting `set(at)`.
+fn identifies(key: &str, count: usize, set: impl Fn(usize) -> Value) -> Vec<(String, Value)> {
+    (0..count)
+        .map(|at| {
+            (
+                "$groupidentify".to_owned(),
+                json!({ "$group_type": "company", "$group_key": key, "$group_set": set(at) }),
+            )
+        })
+        .collect()
+}
+
+/// The review's bloat: each `$groupidentify` adding hundreds of 1 KB properties to one group.
+#[tokio::test]
+async fn group_properties_stop_growing_at_the_limit() {
+    let setup = Setup::new().await;
+    let bloat = |round: usize| -> Value {
+        (0..300)
+            .map(|at| (format!("k{round}_{at}"), json!("v".repeat(1_000))))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    };
+    let mut events = identifies("acme", 3, bloat);
+    // In one batch: the last of many small changes wins.
+    events.extend(identifies("acme", 200, |at| json!({ "toggle": at })));
+    let events: Vec<Fixture> = events
+        .iter()
+        .map(|(event, properties)| {
+            (
+                event.as_str(),
+                "u1",
+                properties.clone(),
+                "2026-11-24T10:00:00Z",
+            )
+        })
+        .collect();
+    setup.ingest(&events).await;
+    let (status, body) = setup
+        .get("groups/find/?group_type_index=0&group_key=acme")
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let properties = &body["group_properties"];
+    let size = properties.to_string().len();
+    assert!(size <= persons::store::MAX_PROPERTIES_BYTES, "{size} bytes");
+    // The first two fit; the third would pass the limit, so it isn't applied.
+    assert!(properties.get("k1_299").is_some());
+    assert!(properties.get("k2_0").is_none());
+    assert_eq!(properties["toggle"], 199);
+
+    let big = json!({ "blob": "x".repeat(700_000) });
+    let (status, body) = setup
+        .send(
+            Method::POST,
+            "groups/",
+            json!({ "group_type_index": 0, "group_key": "big", "group_properties": big }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["attr"], "group_properties");
+    let (status, body) = setup
+        .send(
+            Method::POST,
+            "groups/update_property/?group_type_index=0&group_key=acme",
+            json!({ "key": "blob", "value": "x".repeat(100_000) }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["attr"], "value");
+    let (status, body) = setup
+        .send(
+            Method::POST,
+            "groups/update_property/?group_type_index=0&group_key=acme",
+            json!({ "key": "plan", "value": "pro" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn the_api_takes_group_type_indexes_0_to_4_only() {
+    let setup = Setup::new().await;
+    for index in [json!(-8), json!(-9), json!(5), json!(i64::MAX)] {
+        let (status, body) = setup
+            .send(
+                Method::POST,
+                "groups/",
+                json!({ "group_type_index": index, "group_key": "k1", "group_properties": { "injected": 1 } }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{index}: {body}");
+        assert_eq!(body["attr"], "group_type_index");
+    }
+    for kind in ["person", "event"] {
+        let (_, body) = setup
+            .get(&format!("property_definitions/?type={kind}"))
+            .await;
+        assert_eq!(body["results"], json!([]), "{kind}");
+    }
+    let (status, _) = setup
+        .send(
+            Method::POST,
+            "groups/",
+            json!({ "group_type_index": 4, "group_key": "k1" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn a_groups_key_past_400_characters_is_ignored() {
+    let setup = Setup::new().await;
+    setup
+        .ingest(&[
+            (
+                "$pageview",
+                "u1",
+                json!({ "$groups": { "company": "k".repeat(401) } }),
+                "2026-11-24T08:00:00Z",
+            ),
+            (
+                "$pageview",
+                "u1",
+                json!({ "$groups": { "team": "k".repeat(400) } }),
+                "2026-11-24T09:00:00Z",
+            ),
+        ])
+        .await;
+    assert_eq!(setup.types().await, [(0, "team".to_owned())]);
+    let events = setup.events().await;
+    assert!(events[0].1.get("$group_0").is_none(), "{}", events[0].1);
+    assert_eq!(events[1].1["$group_0"], "k".repeat(400));
+}
+
+#[tokio::test]
+async fn property_values_reads_the_newest_groups_of_the_type() {
+    let setup = Setup::new().await;
+    let rows: Vec<(String, Value, i64)> =
+        std::iter::once(("oldest".to_owned(), json!({ "plan": "old" }), 0))
+            .chain((0..20_000).map(|at| (format!("g{at}"), json!({ "n": at % 3 }), 1 + at)))
+            .chain([
+                (
+                    "a".to_owned(),
+                    json!({ "seats": 12, "beta": true, "plan": "Pro" }),
+                    30_000,
+                ),
+                (
+                    "b".to_owned(),
+                    json!({ "seats": "12", "plan": "pro plus" }),
+                    30_001,
+                ),
+                ("c".to_owned(), json!({ "plan": null }), 30_002),
+            ])
+            .collect();
+    for chunk in rows.chunks(500) {
+        let values: Vec<String> = (0..chunk.len())
+            .map(|row| {
+                format!(
+                    "(?1, 0, ?{}, ?{}, ?{})",
+                    row * 3 + 2,
+                    row * 3 + 3,
+                    row * 3 + 4
+                )
+            })
+            .collect();
+        let mut statement = toasty::sql::statement(format!(
+            "INSERT INTO \"groups\" (project_id, group_type_index, group_key, properties, created_at_ms) VALUES {}",
+            values.join(", ")
+        ))
+        .bind(setup.project_id.as_bytes().to_vec());
+        for (key, properties, at) in chunk {
+            statement = statement
+                .bind(key.clone())
+                .bind(properties.to_string())
+                .bind(*at);
+        }
+        statement.exec(&mut setup.db.clone()).await.unwrap();
+    }
+    let setup = &setup;
+    let values = |query: &str| {
+        let path = format!("groups/property_values/?{query}");
+        async move {
+            let (status, body) = setup.get(&path).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["results"].clone()
+        }
+    };
+    // The oldest group is past the newest 20,000.
+    assert_eq!(
+        values("group_type_index=0&key=plan").await,
+        json!([{ "name": "Pro", "count": 1 }, { "name": "pro plus", "count": 1 }])
+    );
+    assert_eq!(
+        values("group_type_index=0&key=plan&value=PLUS").await,
+        json!([{ "name": "pro plus", "count": 1 }])
+    );
+    assert_eq!(
+        values("group_type_index=0&key=seats").await,
+        json!([{ "name": 12, "count": 2 }])
+    );
+    assert_eq!(
+        values("group_type_index=0&key=beta").await,
+        json!([{ "name": true, "count": 1 }])
+    );
+    assert_eq!(
+        values("group_type_index=0&key=n")
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    let (status, _) = setup
+        .get("groups/property_values/?group_type_index=0&key=a%22b")
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(values("group_type_index=7&key=plan").await, json!([]));
+}
+
+/// The review's race: a `$groupidentify` stored between the API reading the group and changing it.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_property_keeps_what_was_set_meanwhile() {
+    let setup = std::sync::Arc::new(Setup::new().await);
+    let (status, _) = setup
+        .send(
+            Method::POST,
+            "groups/",
+            json!({ "group_type_index": 0, "group_key": "acme", "group_properties": { "a": 1, "b": 2 } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let mut db = setup.db.clone();
+    let mut tx = db.transaction().await.unwrap();
+    toasty::sql::statement("UPDATE \"groups\" SET properties = ?1 WHERE group_key = 'acme'")
+        .bind(json!({ "a": 1, "b": 2, "c": 3 }).to_string())
+        .exec(&mut tx)
+        .await
+        .unwrap();
+    let delete = tokio::spawn({
+        let setup = setup.clone();
+        async move {
+            setup
+                .send(
+                    Method::POST,
+                    "groups/delete_property/?group_type_index=0&group_key=acme",
+                    json!({ "$unset": "a" }),
+                )
+                .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    tx.commit().await.unwrap();
+    let (status, body) = delete.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["group_properties"], json!({ "b": 2, "c": 3 }));
+}

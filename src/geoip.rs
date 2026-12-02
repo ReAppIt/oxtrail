@@ -9,6 +9,8 @@ use std::time::{Duration, SystemTime};
 use maxminddb::geoip2::City;
 use serde_json::{Map, Value, json};
 
+use crate::intake::json_len;
+
 /// The keys PostHog's GeoIP transformation always writes to `$set` and `$set_once`, `null` when not found.
 const KEYS: [&str; 15] = [
     "city_name",
@@ -132,11 +134,12 @@ impl Geoip {
 }
 
 impl Database {
-    /// Adds what PostHog's GeoIP transformation adds to an event's properties, `$set` and `$set_once`.
-    /// The address is a non-empty `$ip` property, else `client`; nothing for `$geoip_disable` or a private one.
-    pub fn enrich(&self, properties: &mut Map<String, Value>, client: Option<&str>) {
+    /// Adds what PostHog's GeoIP transformation adds to an event's properties, `$set` and `$set_once`, and returns
+    /// at least the bytes that adds to their JSON. The address is a non-empty `$ip` property, else `client`; nothing
+    /// for `$geoip_disable` or a private one.
+    pub fn enrich(&self, properties: &mut Map<String, Value>, client: Option<&str>) -> usize {
         if properties.get("$geoip_disable").is_some_and(truthy) {
-            return;
+            return 0;
         }
         let address = match properties.get("$ip") {
             Some(Value::String(ip)) if !ip.is_empty() => Some(ip.as_str()),
@@ -148,13 +151,13 @@ impl Database {
             .map(|ip| ip.to_canonical())
             .filter(|ip| public(*ip))
         else {
-            return;
+            return 0;
         };
         let Ok(found) = self.reader.lookup(ip) else {
-            return;
+            return 0;
         };
         let Ok(Some(city)) = found.decode::<City>() else {
-            return;
+            return 0;
         };
         let values = values(&city);
         let mut set: Map<String, Value> = KEYS
@@ -165,12 +168,17 @@ impl Database {
             .iter()
             .map(|key| (format!("$initial_geoip_{key}"), Value::Null))
             .collect();
+        let mut bytes = 0;
         for (key, value) in values {
-            properties.insert(format!("$geoip_{key}"), value.clone());
-            set.insert(format!("$geoip_{key}"), value.clone());
+            let property = format!("$geoip_{key}");
+            bytes += json_len(&property) + json_len(&value) + 2;
+            properties.insert(property.clone(), value.clone());
+            set.insert(property, value.clone());
             set_once.insert(format!("$initial_geoip_{key}"), value);
         }
         for (key, added) in [("$set", set), ("$set_once", set_once)] {
+            // As a new member, an upper bound of what merging into an existing one adds.
+            bytes += json_len(&key) + json_len(&added) + 2;
             match properties.get_mut(key) {
                 Some(Value::Object(existing)) => existing.extend(added),
                 _ => {
@@ -178,6 +186,7 @@ impl Database {
                 }
             }
         }
+        bytes
     }
 }
 

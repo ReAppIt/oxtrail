@@ -31,7 +31,8 @@ player in `apps/app/src/lib/replay.ts` and `apps/app/src/components/replay-playe
   the wire (PostHog's `RECORDING_BODY_SIZE`), 100 MiB decoded (413 beyond; PostHog's decoded cap is its Kafka
   producer's message size).
 - The first event's token and the project it names are checked before the snapshots are read, then each
-  snapshot is read on its own and written into the block as it comes.
+  snapshot is read on its own and written into the block as it comes. The block keeps at most 1,000 console lines
+  for filters, each at most 16 KiB (§4.1).
 - A JSON array of `$snapshot` events, or one event. The first event gives the token (top-level `token`, `$token`
   or `api_key`, else `properties.token`), `distinct_id` (top-level, else `properties.distinct_id`), `$session_id`,
   `$window_id` (default: the session id), `$snapshot_source` (default `web`) and `$lib` (default: the User-Agent's
@@ -134,7 +135,9 @@ Taken from PostHog's recordings list (`posthog/session_recordings/queries/sessio
   are stored as recordings arrive, while `capture_console_log_opt_in` is on, as PostHog's replay ingestion keeps
   them: level `warn`/`countReset` → `warn`, `error`/`assert` → `error`, anything else `info`; the message the text
   items of the payload, each cut to 2,999 characters, joined by spaces; one line per level and message in each
-  request's block. They are deleted with their recording. **Recordings stored before Oxtrail kept console lines
+  request's block. Oxtrail's own caps, where PostHog has none: a message is cut to 16 KiB, and a block keeps its
+  first 1,000 distinct lines; the rest still count in the console counts and stay in the block for playback, but
+  no filter finds them ([intake.md](intake.md) §8). They are deleted with their recording, and when it expires. **Recordings stored before Oxtrail kept console lines
   (before migration `0013`) have none and are never found by a console log filter.**
 - **Actions**: Oxtrail has none, so any action, in `actions` or an `events` entity of `type: "actions"`, answers
   PostHog's 400 for an unknown one, `Action ID <id> does not exist!`. `actions: []` changes nothing.

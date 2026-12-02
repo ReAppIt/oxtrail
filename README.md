@@ -75,8 +75,11 @@ docker compose start oxtrail
 - **Limits.** Intake takes what PostHog's capture takes: 20 MiB per request on
   the wire and 100 MiB decoded for `/e/` and `/batch/`, 10 and 50 MiB for
   Capture V1, 25 and 100 MiB for recordings, 2 MiB for logs (and at most 32 MiB
-  of rows built from them, where PostHog allows 256), 1 MiB per event, 640 KiB
-  of properties per person; past them it answers 413, as PostHog does. The token
+  of rows built from them, where PostHog allows 256), 1 MiB per event,
+  measured as sent, before GeoIP adds to it; past them it answers 413, as PostHog
+  does. A person's or a group's properties stop at 640 KiB (the change isn't
+  applied and the event is kept), and each recording block keeps its first
+  1,000 distinct console lines, each cut to 16 KiB, for console filters. The token
   and its project are checked before any event is read. 2 to 4 requests (the
   cores) decode at once; up to 256 MiB of events, logs and recordings wait to
   be written, and past that intake answers 503, which the SDKs retry. The

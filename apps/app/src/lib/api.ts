@@ -409,9 +409,11 @@ export const api = {
       "GET",
       `/api/projects/${project}/session_recordings/${id}/console_logs/?limit=500`,
     ),
-  /** `properties` is a JSON list of PostHog's property filters. */
-  events: (project: string, filters: { event?: string; person_id?: string; properties?: string }) =>
-    request<Page<EventRow>>("GET", `/api/projects/${project}/events/${query(filters)}`),
+  /** `properties` is a JSON list of PostHog's property filters; `after` an ISO time. */
+  events: (
+    project: string,
+    filters: { event?: string; person_id?: string; properties?: string; after?: string },
+  ) => request<Page<EventRow>>("GET", `/api/projects/${project}/events/${query(filters)}`),
   persons: (project: string, filters: { search?: string }) =>
     request<Page<Person>>("GET", `/api/projects/${project}/persons/${query(filters)}`),
   person: (project: string, id: string) =>

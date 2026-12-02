@@ -560,7 +560,7 @@ pub struct RecordingConsoleLog {
     /// `info`, `warn` or `error`.
     pub level: String,
 
-    /// The line's text items joined by spaces, each cut to 2,999 characters.
+    /// The line's text items joined by spaces, each cut to 2,999 characters; at most 16 KiB.
     pub message: String,
 }
 

@@ -37,7 +37,8 @@ fn quantile_of(percentile: &str) -> Result<f64, QueryError> {
     }
 }
 
-/// Only event and person filters apply, as in PostHog; cohorts aren't supported and the rest are dropped.
+/// Event and person filters apply, as in PostHog, and group filters, which PostHog drops; cohorts aren't supported
+/// and the rest are dropped.
 fn applicable(filters: &Value) -> Result<Value, QueryError> {
     let Value::Array(items) = filters else {
         return Ok(filters.clone());
@@ -45,7 +46,7 @@ fn applicable(filters: &Value) -> Result<Value, QueryError> {
     let mut kept = Vec::new();
     for item in items {
         match item.get("type").and_then(Value::as_str).unwrap_or("event") {
-            "event" | "person" => kept.push(item.clone()),
+            "event" | "person" | "group" => kept.push(item.clone()),
             "cohort" => return Err(QueryError::new("Cohort filters aren't supported yet.")),
             _ => {}
         }

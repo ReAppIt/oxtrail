@@ -353,13 +353,15 @@ has them; Oxtrail's own otherwise. An SDK sending as PostHog's SDKs do stays far
 | What | Limit | Past it | From |
 | --- | --- | --- | --- |
 | Legacy capture body | 20 MiB on the wire, 100 MiB decoded (gzip, base64 and lz-string alike) | 413 | PostHog: `BATCH_BODY_SIZE`, `EVENT_PAYLOAD_MAX_BYTES` (5 × it) |
-| One legacy event | 1 MiB of JSON as sent, checked before it's read; 1 MiB of properties once prepared | 413 for the request | PostHog: its Kafka message limit (`1000000`) |
+| One legacy event | 1 MiB of JSON as sent, checked before it's read; 1 MiB of properties once prepared, not counting what GeoIP (§9) adds | 413 for the request | PostHog: its Kafka message limit (`1000000`) |
 | Capture V1 body | 10 MiB on the wire, 50 MiB decoded | 413 `payload_too_large` | PostHog: `V1_MAX_COMPRESSED_BODY_BYTES`, `V1_MAX_DECOMPRESSED_BODY_BYTES` |
-| One Capture V1 event | 1 MiB of properties | stored with `{}` | Oxtrail |
+| One Capture V1 event | 1 MiB of properties, not counting what GeoIP (§9) adds | stored with `{}` | Oxtrail |
 | Decoding | 2 to 4 requests (the cores) decode and read their events at once, off the threads that answer requests; the others wait | waits | Oxtrail (PostHog: an optional `CONCURRENCY_LIMIT`) |
 | In flight | 256 MiB, shared by every intake request: bodies as they arrive (one of more than 25 MiB is left to its route's 413), then what they decode to and the events made from them | 503, which the SDKs retry (V1: its JSON error) | Oxtrail |
-| Waiting to be written | 100,000 events, and 256 MiB of events, logs and recordings (an event counts twice its properties) | 503 (V1 with `Retry-After: 1`) | Oxtrail |
-| One write transaction | 1,000 events or 16 MiB of them | the rest go in the next | Oxtrail |
+| Waiting to be written | 100,000 events, and 256 MiB of events, logs and recordings (an event counts twice its properties, a recording block its compressed bytes and its console lines) | 503 (V1 with `Retry-After: 1`) | Oxtrail |
+| One write transaction | 1,000 events, or 16 MiB of them and of the person and group properties they read and rewrite (each group once, however many events change it) | the rest go in the next | Oxtrail |
+| Person and group properties | 655,360 bytes of JSON each ([persons.md](persons.md) §4, [groups.md](groups.md) §2) | the change isn't applied, the event is stored; the groups API answers 400 | PostHog for persons (`DEFAULT_PERSON_PROPERTIES_DB_CONSTRAINT_LIMIT_BYTES`); Oxtrail for groups, at the same size |
+| Console lines of one recording block ([replay.md](replay.md) §4.1) | the first 1,000 distinct lines, each cut to 16 KiB | the rest aren't kept for filters; they still count, and stay in the block | Oxtrail (PostHog keeps every line) |
 | Resolving an `$exception`'s frames against source maps ([errors.md](errors.md) §6) | done with the event's preparation, above; one map parsed at a time on its own thread, at most 64 MiB decompressed; 128 MiB of parsed maps kept; an event waits 2 s at most for its sets | its frames stay unresolved, and the event is stored | Oxtrail (cymbal: 512 MiB a map) |
 
 The spool on disk holds what waits to be written, so it is bounded by the same 256 MiB (as JSON lines, at most

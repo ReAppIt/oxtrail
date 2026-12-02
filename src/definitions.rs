@@ -138,13 +138,24 @@ impl Sightings {
         }
     }
 
-    /// Adds what `$groupidentify` set on a group of the type at `index`.
+    /// Adds what `$groupidentify` set on a group of the type at `index`; nothing for an index past 0 to 4, or a set
+    /// of more than [`MAX_UPDATES`] properties.
     pub fn group(
         &mut self,
         project: uuid::Uuid,
         index: i64,
         set: &serde_json::Map<String, serde_json::Value>,
     ) {
+        if !(0..crate::groups::MAX_GROUP_TYPES).contains(&index) {
+            return;
+        }
+        if set.len() > MAX_UPDATES {
+            tracing::warn!(
+                updates = set.len(),
+                "a group set with too many properties gets no definitions"
+            );
+            return;
+        }
         for (key, value) in set {
             if key.len() <= MAX_NAME {
                 self.typed(project, GROUP_KINDS + index, key, group_type(value));
@@ -577,6 +588,30 @@ mod tests {
         let pair = |name: &str| (project, "purchase".to_owned(), name.to_owned());
         assert!(sightings.pairs.contains(&pair("price")));
         assert!(!sightings.pairs.contains(&pair("$feature/beta")));
+    }
+
+    #[test]
+    fn a_group_set_defines_only_for_types_0_to_4_and_within_the_cap() {
+        let project = uuid::Uuid::nil();
+        let set = |count: usize| -> serde_json::Map<String, serde_json::Value> {
+            (0..count)
+                .map(|at| (format!("k{at}"), serde_json::json!(1)))
+                .collect()
+        };
+        let mut sightings = Sightings::default();
+        for index in [-9, -8, -1, 5, i64::MAX] {
+            sightings.group(project, index, &set(1));
+        }
+        assert!(sightings.is_empty());
+        sightings.group(project, 4, &set(MAX_UPDATES + 1));
+        assert!(sightings.is_empty());
+        sightings.group(project, 4, &set(MAX_UPDATES));
+        assert_eq!(sightings.properties.len(), MAX_UPDATES);
+        assert!(
+            sightings
+                .properties
+                .contains_key(&(project, GROUP_KINDS + 4, "k0".to_owned()))
+        );
     }
 
     #[test]

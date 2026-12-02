@@ -61,7 +61,8 @@ impl Setup {
         events.extend([
             (
                 "u2",
-                json!({ "$pathname": "/b", "$web_vitals_INP_value": 600.5, "$browser": "Safari" }),
+                json!({ "$pathname": "/b", "$web_vitals_INP_value": 600.5, "$browser": "Safari",
+                    "$groups": { "company": "acme" } }),
                 2,
             ),
             (
@@ -297,6 +298,30 @@ async fn the_path_breakdown_bands_paths_by_their_percentile() {
         json!([{ "path": "/b", "value": 600.5, "count": 1 }])
     );
     assert_eq!(body["results"][0]["good"], json!([]));
+
+    // Group filters apply too.
+    let path = format!("/api/projects/{}/groups/", setup.project);
+    let (status, body) = setup
+        .call(
+            Method::POST,
+            &path,
+            json!({ "group_type_index": 0, "group_key": "acme", "group_properties": { "plan": "pro" } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let body = setup
+        .path_breakdown(json!({ "properties": [
+            { "type": "group", "group_type_index": 0, "key": "plan", "operator": "exact", "value": ["pro"] },
+        ] }))
+        .await;
+    assert_eq!(
+        body["results"][0],
+        json!({
+            "good": [],
+            "needs_improvements": [],
+            "poor": [{ "path": "/b", "value": 600.5, "count": 1 }],
+        })
+    );
 
     let body = setup.path_breakdown(json!({ "minSamples": 2 })).await;
     assert_eq!(

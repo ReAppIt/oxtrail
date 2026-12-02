@@ -9,6 +9,8 @@ use serde_json::{Map, Value};
 use toasty::stmt::{Type, Value as Sql};
 
 use crate::definitions::Sightings;
+use crate::intake::json_len;
+pub use crate::persons::store::MAX_PROPERTIES_BYTES;
 
 /// PostHog's `MAX_GROUP_TYPES_PER_TEAM`.
 pub const MAX_GROUP_TYPES: i64 = 5;
@@ -135,10 +137,12 @@ pub struct Stored<'a> {
 }
 
 /// Writes what an event with person processing does to groups: `$groups` types get their index and the event
-/// `$group_<index>`, and `$groupidentify` sets its group's properties. The event's new properties, if changed.
+/// `$group_<index>`, and `$groupidentify` sets its group's properties in `groups`. The event's new properties, if
+/// changed.
 pub async fn apply(
     executor: &mut dyn toasty::Executor,
     types: &mut Types,
+    groups: &mut Groups,
     sightings: &mut Sightings,
     stored: &Stored<'_>,
     now_ms: i64,
@@ -151,10 +155,12 @@ pub async fn apply(
         return Ok(None);
     };
     let mut changed = false;
-    if let Some(Value::Object(groups)) = properties.get("$groups").cloned() {
+    if let Some(Value::Object(sent)) = properties.get("$groups").cloned() {
         // serde_json's map is sorted, so several new types in one event take indexes alphabetically.
-        for (group_type, key) in &groups {
-            let Some(key) = text(key) else { continue };
+        for (group_type, key) in &sent {
+            let Some(key) = text(key).filter(|key| key.chars().count() <= MAX_TEXT) else {
+                continue;
+            };
             let group_type = group_type.replace('\0', "\u{FFFD}");
             let index = types
                 .index(
@@ -174,7 +180,7 @@ pub async fn apply(
         let group_type = properties.get("$group_type").and_then(text);
         let key = properties.get("$group_key").and_then(text);
         let set = match properties.get("$group_set") {
-            Some(Value::Object(set)) => Some(set.clone()),
+            Some(Value::Object(set)) => Some(set),
             _ => None,
         };
         if let (Some(group_type), Some(key)) = (group_type, key)
@@ -185,59 +191,198 @@ pub async fn apply(
                 .index(executor, stored.project_id, &group_type, create)
                 .await?
             {
-                let set = set.unwrap_or_default();
+                let empty = Map::new();
+                let set = set.unwrap_or(&empty);
                 let at_ms = stored.timestamp_ms.min(now_ms);
-                upsert(executor, stored.project_id, index, &key, &set, at_ms).await?;
-                sightings.group(stored.project_id, index, &set);
+                let id = (stored.project_id, index, key);
+                groups.set(executor, id, set, at_ms).await?;
+                sightings.group(stored.project_id, index, set);
             }
         }
     }
     Ok(changed.then(|| Value::Object(properties).to_string()))
 }
 
-/// Creates the group with `set`, or sets on it each property absent or different, as PostHog's `$groupidentify`.
-pub async fn upsert(
-    executor: &mut dyn toasty::Executor,
-    project: uuid::Uuid,
-    index: i64,
-    key: &str,
-    set: &Map<String, Value>,
-    at_ms: i64,
-) -> toasty::Result<()> {
-    match find(executor, project, index, key).await? {
-        None => {
-            toasty::sql::statement(
-                "INSERT INTO \"groups\" (project_id, group_type_index, group_key, properties, created_at_ms) \
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-            )
-            .bind(project.as_bytes().to_vec())
-            .bind(index)
-            .bind(key.to_owned())
-            .bind(Value::Object(set.clone()).to_string())
-            .bind(at_ms)
-            .exec(executor)
-            .await?;
-        }
-        Some(group) => {
-            let mut properties = group.properties.clone();
-            for (name, value) in set {
-                if properties.get(name) != Some(value) {
-                    properties.insert(name.clone(), value.clone());
+/// Whether these properties are past [`MAX_PROPERTIES_BYTES`] as JSON.
+pub fn too_large(properties: &Map<String, Value>) -> bool {
+    json_len(properties) > MAX_PROPERTIES_BYTES
+}
+
+/// A group's project, type index and key.
+type Id = (uuid::Uuid, i64, String);
+
+/// One group as a writer transaction holds it until [`Groups::flush`].
+struct Held {
+    properties: Map<String, Value>,
+    /// The bytes of its members as JSON, `"key":value` each, without the commas between them.
+    members: usize,
+    created_at_ms: i64,
+    stored: bool,
+    changed: bool,
+}
+
+impl Held {
+    fn bytes(&self) -> usize {
+        2 + self.members + self.properties.len().saturating_sub(1)
+    }
+}
+
+/// The groups one writer transaction changes: each read once, changed in memory, and written once by
+/// [`Groups::flush`].
+#[derive(Default)]
+pub struct Groups {
+    held: HashMap<Id, Held>,
+    /// Bytes of group properties read so far, and of those changed as they stand now.
+    bytes: usize,
+}
+
+impl Groups {
+    /// Bytes of group properties this transaction has read, and will write, so far.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Creates the group, or sets each property of `set` it lacks or holds with another value, as PostHog's
+    /// `$groupidentify`; a change that would take it past [`MAX_PROPERTIES_BYTES`] is skipped.
+    async fn set(
+        &mut self,
+        executor: &mut dyn toasty::Executor,
+        id: Id,
+        set: &Map<String, Value>,
+        at_ms: i64,
+    ) -> toasty::Result<()> {
+        let (project, index) = (id.0, id.1);
+        let group = match self.held.entry(id) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let found = find(executor, project, index, &entry.key().2).await?;
+                let held = match found {
+                    Some(group) => Held {
+                        members: members(&group.properties),
+                        properties: group.properties,
+                        created_at_ms: group.created_at_ms,
+                        stored: true,
+                        changed: false,
+                    },
+                    None => Held {
+                        properties: Map::new(),
+                        members: 0,
+                        created_at_ms: at_ms,
+                        stored: false,
+                        changed: true,
+                    },
+                };
+                self.bytes += held.bytes();
+                entry.insert(held)
+            }
+        };
+        let (before, was_changed) = (group.bytes(), group.changed);
+        let mut members = group.members;
+        let (mut differs, mut added) = (false, 0);
+        for (name, value) in set {
+            match group.properties.get(name) {
+                Some(current) if current == value => {}
+                Some(current) => {
+                    differs = true;
+                    members = members + json_len(value) - json_len(current);
+                }
+                None => {
+                    differs = true;
+                    members += json_len(name) + 1 + json_len(value);
+                    added += 1;
                 }
             }
-            if properties != group.properties || at_ms < group.created_at_ms {
+        }
+        let after = 2 + members + (group.properties.len() + added).saturating_sub(1);
+        if differs && after > MAX_PROPERTIES_BYTES {
+            tracing::warn!(
+                index,
+                "group properties update over the size limit; not applied"
+            );
+        } else if differs {
+            for (name, value) in set {
+                if group.properties.get(name) != Some(value) {
+                    group.properties.insert(name.clone(), value.clone());
+                }
+            }
+            group.members = members;
+            group.changed = true;
+        }
+        if at_ms < group.created_at_ms {
+            group.created_at_ms = at_ms;
+            group.changed = true;
+        }
+        // A group's first change costs a rewrite of all of it; later ones only what they add.
+        if group.changed {
+            self.bytes += if was_changed {
+                group.bytes().saturating_sub(before)
+            } else {
+                group.bytes()
+            };
+        }
+        Ok(())
+    }
+
+    /// Writes each changed group.
+    pub async fn flush(&mut self, executor: &mut dyn toasty::Executor) -> toasty::Result<()> {
+        for ((project, index, key), group) in &self.held {
+            if !group.changed {
+                continue;
+            }
+            if group.stored {
                 save(
                     executor,
-                    project,
-                    index,
+                    *project,
+                    *index,
                     key,
-                    &properties,
-                    at_ms.min(group.created_at_ms),
+                    &group.properties,
+                    group.created_at_ms,
+                )
+                .await?;
+            } else {
+                insert(
+                    executor,
+                    *project,
+                    *index,
+                    key,
+                    &group.properties,
+                    group.created_at_ms,
                 )
                 .await?;
             }
         }
+        Ok(())
     }
+}
+
+/// The bytes of each `"key":value` of `properties` as JSON, summed.
+fn members(properties: &Map<String, Value>) -> usize {
+    properties
+        .iter()
+        .map(|(name, value)| json_len(name) + 1 + json_len(value))
+        .sum()
+}
+
+/// Stores a new group.
+pub async fn insert(
+    executor: &mut dyn toasty::Executor,
+    project: uuid::Uuid,
+    index: i64,
+    key: &str,
+    properties: &Map<String, Value>,
+    created_at_ms: i64,
+) -> toasty::Result<()> {
+    toasty::sql::statement(
+        "INSERT INTO \"groups\" (project_id, group_type_index, group_key, properties, created_at_ms) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )
+    .bind(project.as_bytes().to_vec())
+    .bind(index)
+    .bind(key.to_owned())
+    .bind(serde_json::to_string(properties).unwrap_or_default())
+    .bind(created_at_ms)
+    .exec(executor)
+    .await?;
     Ok(())
 }
 
@@ -306,7 +451,7 @@ pub async fn save(
         "UPDATE \"groups\" SET properties = ?1, created_at_ms = ?2 \
          WHERE project_id = ?3 AND group_type_index = ?4 AND group_key = ?5",
     )
-    .bind(Value::Object(properties.clone()).to_string())
+    .bind(serde_json::to_string(properties).unwrap_or_default())
     .bind(created_at_ms)
     .bind(project.as_bytes().to_vec())
     .bind(index)

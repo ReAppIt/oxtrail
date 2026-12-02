@@ -75,7 +75,7 @@ function Groups() {
               params={{ projectId }}
               search={{ type: item.group_type_index }}
               aria-current={current ? "page" : undefined}
-              className={`${buttonVariants({ variant: current ? "secondary" : "ghost" })} capitalize`}
+              className={buttonVariants({ variant: current ? "secondary" : "ghost" })}
             >
               {plural(item)}
             </Link>

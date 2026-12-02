@@ -20,7 +20,7 @@ use crate::query::filters::Sql;
 /// Events listed per page, at most.
 const MAX_EVENTS: usize = 500;
 /// Sample values come from this many of the newest events or persons…
-const SAMPLE: i64 = 20_000;
+pub(crate) const SAMPLE: i64 = 20_000;
 /// …and this many of the most common are shown, each cut to this many characters.
 const VALUES: i64 = 25;
 const VALUE_CHARS: usize = 200;

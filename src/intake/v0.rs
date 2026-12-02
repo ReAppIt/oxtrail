@@ -369,13 +369,12 @@ fn parse_event(
         }
     }
     let ignore_sent_at = properties.get("$ignore_sent_at") == Some(&Value::Bool(true));
-    if let Some((geoip, client)) = geoip {
-        geoip.enrich(&mut properties, client);
-    }
+    let enriched = geoip.map_or(0, |(geoip, client)| geoip.enrich(&mut properties, client));
     let person = persons::prepare(&name, &mut properties);
     let exception = crate::errors::prepare_with(&name, &mut properties, symbols);
     let properties = Value::Object(properties).to_string();
-    if properties.len() > MAX_EVENT_BYTES {
+    // Sized as sent, without what GeoIP added.
+    if properties.len().saturating_sub(enriched) > MAX_EVENT_BYTES {
         return Err(Rejection::TooLarge("one event is larger than 1 MiB".into()));
     }
 

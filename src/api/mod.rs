@@ -4,7 +4,7 @@
 pub(crate) mod definitions;
 mod insights;
 pub(crate) mod rows;
-mod taxonomy;
+pub(crate) mod taxonomy;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, Uri};

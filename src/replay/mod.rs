@@ -4,6 +4,7 @@
 pub mod api;
 pub mod filters;
 
+use std::collections::HashSet;
 use std::io::Write;
 
 use axum::Json;
@@ -70,8 +71,19 @@ pub struct Summary {
     pub console_error: i64,
     pub size: i64,
     pub event_count: i64,
-    /// The block's console lines, once each per level and text, as PostHog keeps them for filters.
+    /// The block's console lines, once each per level and text, as PostHog keeps them for filters; the first
+    /// [`CONSOLE_LINES`].
     pub console_lines: Vec<ConsoleLine>,
+}
+
+impl Summary {
+    /// Roughly the memory and the rows its console lines take.
+    pub fn console_bytes(&self) -> usize {
+        self.console_lines
+            .iter()
+            .map(|line| 64 + line.message.len())
+            .sum()
+    }
 }
 
 /// One console line of a recording, for `console_log_filters`.
@@ -92,20 +104,35 @@ pub fn console_level(level: Option<&str>) -> &'static str {
     }
 }
 
-/// Characters kept of each text item of a console line.
+/// Characters kept of each text item of a console line…
 const CONSOLE_ITEM_CHARS: usize = 2_999;
+/// …bytes kept of the line…
+pub const CONSOLE_MESSAGE_BYTES: usize = 16 * 1024;
+/// …and distinct lines kept of a block.
+pub const CONSOLE_LINES: usize = 1_000;
 
-/// A console line's text as PostHog's replay ingestion keeps it: its text items, cut, joined by spaces.
+/// A console line's text as PostHog's replay ingestion keeps it: its text items, cut, joined by spaces; then cut
+/// to [`CONSOLE_MESSAGE_BYTES`].
 fn console_message(payload: &Value) -> String {
-    match payload {
-        Value::Array(items) => items
-            .iter()
-            .filter_map(Value::as_str)
-            .map(|item| item.chars().take(CONSOLE_ITEM_CHARS).collect::<String>())
-            .collect::<Vec<_>>()
-            .join(" "),
-        _ => String::new(),
+    let Value::Array(items) = payload else {
+        return String::new();
+    };
+    let mut message = String::new();
+    for item in items.iter().filter_map(Value::as_str) {
+        if message.len() > CONSOLE_MESSAGE_BYTES {
+            break;
+        }
+        if !message.is_empty() {
+            message.push(' ');
+        }
+        message.extend(item.chars().take(CONSOLE_ITEM_CHARS));
     }
+    let mut end = message.len().min(CONSOLE_MESSAGE_BYTES);
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    message.truncate(end);
+    message
 }
 
 struct Rejection(StatusCode, String);
@@ -486,6 +513,8 @@ pub struct Block<W> {
     window_id: Value,
     console: bool,
     summary: Summary,
+    /// The level and text of each console line kept.
+    lines: HashSet<(&'static str, String)>,
     first: f64,
     last: f64,
     segmentation: Vec<(f64, bool)>,
@@ -499,6 +528,7 @@ impl<W: Write> Block<W> {
             window_id: Value::String(window_id.to_owned()),
             console,
             summary: Summary::default(),
+            lines: HashSet::new(),
             first: f64::MAX,
             last: f64::MIN,
             segmentation: Vec::new(),
@@ -535,17 +565,15 @@ impl<W: Write> Block<W> {
                 "error" => summary.console_error += 1,
                 _ => summary.console_log += 1,
             }
-            let message = console_message(&data["payload"]["payload"]);
-            if !summary
-                .console_lines
-                .iter()
-                .any(|line| line.level == level && line.message == message)
-            {
-                summary.console_lines.push(ConsoleLine {
-                    timestamp_ms: timestamp as i64,
-                    level,
-                    message,
-                });
+            if summary.console_lines.len() < CONSOLE_LINES {
+                let message = console_message(&data["payload"]["payload"]);
+                if self.lines.insert((level, message.clone())) {
+                    summary.console_lines.push(ConsoleLine {
+                        timestamp_ms: timestamp as i64,
+                        level,
+                        message,
+                    });
+                }
             }
         }
         let active = kind == Some(3) && matches!(source, Some(1..=7 | 12));
@@ -627,20 +655,34 @@ fn active_ms(mut events: Vec<(f64, bool)>) -> i64 {
     total.floor() as i64
 }
 
+/// Console lines per `INSERT`.
+const CONSOLE_ROWS_PER_STATEMENT: usize = 100;
+
 /// Writes `snapshot` as a block and adds its summary to its recording; only the writer calls it.
 pub(crate) async fn store(db: &mut toasty::Db, snapshot: &Snapshot) -> toasty::Result<()> {
     let summary = &snapshot.summary;
     let mut tx = db.transaction().await?;
-    for line in &summary.console_lines {
-        toasty::create!(RecordingConsoleLog {
-            project_id: snapshot.project_id,
-            session_id: snapshot.session_id.clone(),
-            timestamp_ms: line.timestamp_ms,
-            level: line.level.to_owned(),
-            message: line.message.clone(),
-        })
-        .exec(&mut tx)
-        .await?;
+    for chunk in summary.console_lines.chunks(CONSOLE_ROWS_PER_STATEMENT) {
+        let rows: Vec<String> = (0..chunk.len())
+            .map(|row| {
+                let at = row * 3;
+                format!("(?1, ?2, ?{}, ?{}, ?{})", at + 3, at + 4, at + 5)
+            })
+            .collect();
+        let mut statement = toasty::sql::statement(format!(
+            "INSERT INTO recording_console_logs (project_id, session_id, timestamp_ms, level, message) \
+             VALUES {}",
+            rows.join(", ")
+        ))
+        .bind(snapshot.project_id.as_bytes().to_vec())
+        .bind(snapshot.session_id.clone());
+        for line in chunk {
+            statement = statement
+                .bind(line.timestamp_ms)
+                .bind(line.level.to_owned())
+                .bind(line.message.clone());
+        }
+        statement.exec(&mut tx).await?;
     }
     toasty::create!(RecordingBlock {
         project_id: snapshot.project_id,
@@ -880,6 +922,45 @@ mod tests {
         );
         assert_eq!(console_message(&json!([long])).len(), 2_999);
         assert_eq!(console_message(&json!("not a list")), "");
+    }
+
+    fn console(timestamp: i64, text: String) -> Value {
+        event(
+            timestamp,
+            6,
+            json!({ "plugin": "rrweb/console@1", "payload": { "level": "log", "payload": [text] } }),
+        )
+    }
+
+    /// The review's blocks: tens of thousands of distinct lines, and lines of 90 KB.
+    #[test]
+    fn a_block_keeps_its_first_thousand_distinct_lines_of_16_kib() {
+        let started = std::time::Instant::now();
+        let events: Vec<Value> = (0..30_000)
+            .map(|at| console(at, format!("m{at}")))
+            .collect();
+        let (summary, _) = summarize(&events, "w", true);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(summary.console_log, 30_000);
+        assert_eq!(summary.console_lines.len(), CONSOLE_LINES);
+        assert_eq!(summary.console_lines[999].message, "m999");
+
+        let repeated: Vec<Value> = (0..2_000).map(|at| console(at, "same".into())).collect();
+        assert_eq!(summarize(&repeated, "w", true).0.console_lines.len(), 1);
+
+        let item = "é".repeat(2_999);
+        let message = console_message(&json!(vec![item; 30]));
+        assert!(message.len() <= CONSOLE_MESSAGE_BYTES, "{}", message.len());
+        assert!(
+            message.len() > CONSOLE_MESSAGE_BYTES - 4,
+            "{}",
+            message.len()
+        );
+        assert!(message.starts_with("éé"));
     }
 
     fn parse(body: Value, user_agent: Option<&str>) -> Result<Request, Rejection> {

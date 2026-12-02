@@ -505,9 +505,9 @@ fn to_new_event(
     if person_processing_disabled {
         properties.insert("$process_person_profile".into(), Value::Bool(false));
     }
-    if let Some(geoip) = lookups.geoip {
-        geoip.enrich(&mut properties, ip.as_deref());
-    }
+    let enriched = lookups
+        .geoip
+        .map_or(0, |geoip| geoip.enrich(&mut properties, ip.as_deref()));
     let person = persons::prepare(&event.event, &mut properties);
     let exception = crate::errors::prepare_with(
         &event.event,
@@ -515,7 +515,8 @@ fn to_new_event(
         lookups.symbols.map(|symbols| (symbols, project_id)),
     );
     let mut properties = Value::Object(properties).to_string();
-    if oversized || properties.len() > MAX_EVENT_BYTES {
+    // Sized as sent, without what GeoIP added.
+    if oversized || properties.len().saturating_sub(enriched) > MAX_EVENT_BYTES {
         tracing::warn!(uuid = %event.uuid, "event properties over 1 MiB were replaced by {{}}");
         properties = "{}".to_owned();
     }

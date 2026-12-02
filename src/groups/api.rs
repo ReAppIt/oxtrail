@@ -1,7 +1,7 @@
 //! Adapted from PostHog's `products/groups` API (MIT), see THIRD_PARTY_NOTICES.md. The group types and groups
 //! PostHog's MCP server and the dashboard read and change (docs/compat/groups.md §3).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -26,8 +26,10 @@ use crate::models::{GroupType, Project};
 
 /// Groups per page, as PostHog's list.
 const PAGE: usize = 100;
-/// Values `property_values` answers at most.
+/// Values `property_values` answers at most…
 const VALUES: usize = 20;
+/// …from this many of the type's newest groups.
+const SAMPLE: i64 = crate::api::taxonomy::SAMPLE;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -386,6 +388,18 @@ async fn create(
     let Some(index) = body.get("group_type_index").and_then(Value::as_i64) else {
         return invalid("This field is required.", Some("group_type_index"));
     };
+    if index < 0 {
+        return invalid(
+            "Ensure this value is greater than or equal to 0.",
+            Some("group_type_index"),
+        );
+    }
+    if index >= super::MAX_GROUP_TYPES {
+        return invalid(
+            "Ensure this value is less than or equal to 4.",
+            Some("group_type_index"),
+        );
+    }
     let key = match body.get("group_key") {
         Some(Value::String(key)) if key.is_empty() => {
             return invalid("This field may not be blank.", Some("group_key"));
@@ -404,6 +418,9 @@ async fn create(
         Some(Value::Object(properties)) => properties.clone(),
         Some(_) => return invalid("Expected a JSON object.", Some("group_properties")),
     };
+    if super::too_large(&properties) {
+        return too_large("group_properties");
+    }
     let mut db = state.db.clone();
     let result = async {
         let mut tx = db.transaction().await?;
@@ -415,7 +432,7 @@ async fn create(
             return Ok(None);
         }
         let now = now_ms();
-        super::upsert(&mut tx, project.id, index, &key, &properties, now).await?;
+        super::insert(&mut tx, project.id, index, &key, &properties, now).await?;
         define(&mut tx, project.id, index, &properties).await?;
         tx.commit().await?;
         Ok::<_, toasty::Error>(Some(Group {
@@ -448,6 +465,17 @@ async fn define(
     crate::definitions::store(executor, &sightings).await
 }
 
+/// The 400 for properties past [`super::MAX_PROPERTIES_BYTES`].
+fn too_large(field: &str) -> Response {
+    invalid(
+        &format!(
+            "Group properties can't be larger than {} bytes of JSON.",
+            super::MAX_PROPERTIES_BYTES
+        ),
+        Some(field),
+    )
+}
+
 /// Changes one stored group's properties with `change`, which answers the 400 to send instead.
 async fn change(
     state: &AppState,
@@ -455,32 +483,33 @@ async fn change(
     query: &HashMap<String, String>,
     change: impl FnOnce(&mut Map<String, Value>) -> Result<Option<(String, Value)>, Box<Response>>,
 ) -> Response {
-    let (project, mut group) = match named(state, project, query).await {
+    let (project, group) = match named(state, project, query).await {
         Ok(found) => found,
         Err(response) => return response,
-    };
-    let defined = match change(&mut group.properties) {
-        Ok(defined) => defined,
-        Err(response) => return *response,
     };
     let mut db = state.db.clone();
     let result = async {
         let mut tx = db.transaction().await?;
-        // Read again inside the turn, so a write since doesn't get lost.
+        // Changed as read inside the transaction, so a write since doesn't get lost.
         let Some(mut stored) = super::find(&mut tx, project.id, group.index, &group.key).await?
         else {
             tx.rollback().await?;
-            return Ok(None);
+            return Ok(Err(not_found("Not found.")));
         };
-        match &defined {
-            Some((name, value)) => {
-                stored.properties.insert(name.clone(), value.clone());
-                let one: Map<String, Value> = [(name.clone(), value.clone())].into_iter().collect();
-                define(&mut tx, project.id, group.index, &one).await?;
+        let defined = match change(&mut stored.properties) {
+            Ok(defined) => defined,
+            Err(response) => {
+                tx.rollback().await?;
+                return Ok(Err(*response));
             }
-            None => {
-                stored.properties = group.properties.clone();
+        };
+        if let Some((name, value)) = &defined {
+            if super::too_large(&stored.properties) {
+                tx.rollback().await?;
+                return Ok(Err(too_large("value")));
             }
+            let one: Map<String, Value> = [(name.clone(), value.clone())].into_iter().collect();
+            define(&mut tx, project.id, group.index, &one).await?;
         }
         super::save(
             &mut tx,
@@ -492,12 +521,12 @@ async fn change(
         )
         .await?;
         tx.commit().await?;
-        Ok::<_, toasty::Error>(Some(stored))
+        Ok::<_, toasty::Error>(Ok(stored))
     }
     .await;
     match result {
-        Ok(Some(group)) => Json(group.json()).into_response(),
-        Ok(None) => not_found("Not found."),
+        Ok(Ok(group)) => Json(group.json()).into_response(),
+        Ok(Err(response)) => response,
         Err(error) => unavailable(error),
     }
 }
@@ -577,55 +606,69 @@ async fn property_values(
     let Some(key) = query.get("key").filter(|key| !key.is_empty()) else {
         return invalid("This field is required.", Some("key"));
     };
-    let wanted = query.get("value").map(|value| value.to_lowercase());
-    let rows = toasty::sql::query(
-        "SELECT CAST(properties AS TEXT) FROM \"groups\" WHERE project_id = ?1 AND group_type_index = ?2",
-    )
-    .column_types([Type::String])
-    .bind(project.id.as_bytes().to_vec())
-    .bind(index)
-    .exec(&mut state.db.clone())
-    .await;
-    let rows = match rows {
+    if key.contains('"') {
+        return invalid(
+            &format!("The property name {key:?} can't contain a double quote."),
+            Some("key"),
+        );
+    }
+    let empty = Json(json!({ "results": [], "refreshing": false })).into_response();
+    if !(0..super::MAX_GROUP_TYPES).contains(&index) {
+        return empty;
+    }
+    let value = "(CASE json_type(properties, ?3) WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' \
+                 ELSE CAST(json_extract(properties, ?3) AS TEXT) END)";
+    let wanted = query
+        .get("value")
+        .filter(|wanted| !wanted.is_empty())
+        .map(|wanted| format!("%{}%", escape_like(&wanted.to_lowercase())));
+    let statement = format!(
+        "SELECT CAST(v AS TEXT), CAST(min(t) AS TEXT), CAST(count(*) AS INTEGER) FROM \
+         (SELECT {value} AS v, json_type(properties, ?3) AS t FROM \
+         (SELECT properties FROM \"groups\" WHERE project_id = ?1 AND group_type_index = ?2 \
+         ORDER BY created_at_ms DESC LIMIT {SAMPLE})) \
+         WHERE v IS NOT NULL{} GROUP BY v ORDER BY 3 DESC, 1 LIMIT {VALUES}",
+        if wanted.is_some() {
+            " AND lower(v) LIKE ?4 ESCAPE '\\'"
+        } else {
+            ""
+        }
+    );
+    let mut rows = toasty::sql::query(statement)
+        .column_types([Type::String, Type::String, Type::I64])
+        .bind(project.id.as_bytes().to_vec())
+        .bind(index)
+        .bind(format!("$.\"{key}\""));
+    if let Some(wanted) = wanted {
+        rows = rows.bind(wanted);
+    }
+    let rows = match rows.exec(&mut state.db.clone()).await {
         Ok(rows) => rows,
         Err(error) => return unavailable(error),
     };
-    let mut counts: BTreeMap<String, (Value, u64)> = BTreeMap::new();
-    for row in rows {
-        let Sql::Record(record) = row else { continue };
-        let [Sql::String(properties)] = record.fields.as_slice() else {
-            continue;
-        };
-        let Ok(properties) = serde_json::from_str::<Map<String, Value>>(properties) else {
-            continue;
-        };
-        let Some(value) = properties
-            .get(key.as_str())
-            .filter(|value| !value.is_null())
-        else {
-            continue;
-        };
-        let text = match value {
-            Value::String(text) => text.clone(),
-            other => other.to_string(),
-        };
-        if wanted
-            .as_ref()
-            .is_some_and(|wanted| !text.to_lowercase().contains(wanted.as_str()))
-        {
-            continue;
-        }
-        counts.entry(text).or_insert_with(|| (value.clone(), 0)).1 += 1;
-    }
-    let mut values: Vec<(String, Value, u64)> = counts
+    let results: Vec<Value> = rows
         .into_iter()
-        .map(|(text, (value, count))| (text, value, count))
-        .collect();
-    values.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-    let results: Vec<Value> = values
-        .into_iter()
-        .take(VALUES)
-        .map(|(_, value, count)| json!({ "name": value, "count": count }))
+        .filter_map(|row| match row {
+            Sql::Record(record) => match record.fields.as_slice() {
+                [Sql::String(text), Sql::String(kind), Sql::I64(count)] => {
+                    Some(json!({ "name": stored_value(text, kind), "count": count }))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
         .collect();
     Json(json!({ "results": results, "refreshing": false })).into_response()
+}
+
+/// A property's value from its text and its `json_type`.
+fn stored_value(text: &str, kind: &str) -> Value {
+    match kind {
+        "true" => Value::Bool(true),
+        "false" => Value::Bool(false),
+        "integer" | "real" | "object" | "array" => {
+            serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_owned()))
+        }
+        _ => Value::String(text.to_owned()),
+    }
 }

@@ -489,3 +489,34 @@ async fn recordings_found_by_their_console_logs() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert!(setup.console_rows("s1").await.is_empty());
 }
+
+/// The review's blocks: more distinct lines than a block keeps, and a line of 90 KB.
+#[tokio::test]
+async fn a_blocks_console_lines_are_capped() {
+    let setup = Setup::new().await;
+    let line = |text: String| json!({ "plugin": "rrweb/console@1", "payload": { "level": "log", "payload": [text] } });
+    let mut console = vec![json!({ "plugin": "rrweb/console@1",
+        "payload": { "level": "error", "payload": vec!["x".repeat(2_999); 30] } })];
+    console.extend((0..1_200).map(|at| line(format!("line {at}"))));
+    setup
+        .record("s5", "web", setup.now - 5 * MINUTE, &console)
+        .await;
+    let rows = setup.console_rows("s5").await;
+    assert_eq!(rows.len(), 1_000);
+    assert_eq!(rows[0].0, "error");
+    assert_eq!(rows[0].1.len(), 16 * 1024);
+    assert_eq!(rows[999].1, "line 998");
+    let message = |text: &str| json!({ "type": "log_entry", "key": "message", "operator": "exact", "value": text });
+    assert_eq!(
+        setup
+            .found(json!({ "console_log_filters": [message("line 998")] }))
+            .await,
+        sessions(&["s5"])
+    );
+    assert_eq!(
+        setup
+            .found(json!({ "console_log_filters": [message("line 999")] }))
+            .await,
+        sessions(&[])
+    );
+}

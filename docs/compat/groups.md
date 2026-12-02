@@ -21,7 +21,8 @@ API (`products/groups/backend/presentation/views.py`, `products/groups/backend/l
 ## 2. What events do
 
 - An event with person processing whose `$groups` is an object gets `$group_<index>` for each type with an index:
-  the key as text (a number in decimal, NUL replaced with U+FFFD). An empty, null, or other key sets nothing.
+  the key as text (a number in decimal, NUL replaced with U+FFFD). An empty, null, or other key, or one longer than
+  400 characters, sets nothing and gives its type no index.
 - An event without person processing (`$process_person_profile: false`) keeps `$groups` and gets no
   `$group_<index>`; its types get no index.
 - `$groupidentify` reads `$group_type`, `$group_key` (at most 400 characters) and `$group_set`:
@@ -32,10 +33,14 @@ API (`products/groups/backend/presentation/views.py`, `products/groups/backend/l
     a type without one gets none;
   - a `$group_set` that is neither null nor an object drops the event (PostHog's `invalid_group_set`);
   - without a type or key the event is stored and changes no group.
+- A group's properties are at most **655,360 bytes** of JSON, the persons' limit ([persons.md](persons.md) §4): a
+  `$group_set` that would take them past it isn't applied, and its event is stored.
 - `$group_set`'s keys define group property definitions of the type: `Boolean` for `true`/`false` or their text,
-  `Numeric` for numbers, `String` otherwise. Its event still defines only its name.
+  `Numeric` for numbers, `String` otherwise; a `$group_set` of more than 10,000 keys defines none, as an event with
+  too many properties gets none ([definitions.md](definitions.md)). Its event still defines only its name.
 - The writer applies all this in the transaction that stores the batch, each event's group step in a savepoint, so a
-  failed group update never costs the event.
+  failed group update never costs the event. Like PostHog's batch-writing group store, it reads each group a
+  transaction changes once, applies its events' sets in order, and writes it once when the transaction ends.
 
 ## 3. The API
 
@@ -52,16 +57,19 @@ Under `/api/projects/:id/`; errors as in [definitions.md](definitions.md) §4.
   `cursor`, base64url of `{"c": created_at in µs, "k": key}`. `group_key` keeps keys containing it, `search` groups
   whose properties' JSON contains it or whose key is it, both in any case.
 - `POST groups/` (201) `{group_type_index, group_key, group_properties?}`; 400 `A group with this key already
-  exists`. Its properties define group property definitions.
+  exists`, and 400 on a `group_type_index` outside 0 to 4 (`Ensure this value is greater than or equal to 0.`,
+  `… less than or equal to 4.`) or `group_properties` past 655,360 bytes of JSON (`Group properties can't be larger
+  than 655360 bytes of JSON.`). Its properties define group property definitions.
 - `GET groups/find/?group_type_index=&group_key=`: the group with `notebook: null`; 404 `Not found.`.
 - `POST groups/update_property/?group_type_index=&group_key=` `{key, value}`: sets one property and defines it;
-  400 on `key` (`This field is required and must be a non-empty string.`) or a null `value` (`This field is
-  required.`).
+  400 on `key` (`This field is required and must be a non-empty string.`), a null `value` (`This field is
+  required.`), or a `value` that takes the properties past 655,360 bytes (attr `value`).
 - `POST groups/delete_property/?group_type_index=&group_key=` `{"$unset": name}`: removes it; 400 `Property
-  '<name>' does not exist on this group.`.
+  '<name>' does not exist on this group.`. Both changes apply to the group as stored when they run, so a
+  `$groupidentify` written meanwhile is kept.
 - `GET groups/property_values/?group_type_index=&key=[&value=]`: `{"results": [{name, count}], "refreshing":
-  false}`, the 20 most common values of `key` among the type's groups (most first, then by text); `value` keeps
-  those containing it, in any case.
+  false}`, the 20 most common values of `key` among the type's newest 20,000 groups (most first, then by text);
+  `value` keeps those containing it, in any case. A `key` with `"` is a 400.
 - A group is `{group_type_index, group_key, group_properties, created_at}`.
 - `GET property_definitions/?type=group&group_type_index=` lists the type's properties; `type=group` without an index
   and an index with another type are 400s, as in PostHog.
@@ -82,9 +90,10 @@ Under `/api/projects/:id/`; errors as in [definitions.md](definitions.md) §4.
 
 ## 5. Dashboard
 
-A Groups tab lists each type's groups with a search, and a group's page shows its properties and its events. A
-trend's measure offers "Unique <type>" for each type, named by its `name_plural` or, as PostHog does, the type with
-"(s)".
+A Groups tab lists each type's groups with a search, and a group's page shows its properties and its events of the
+last 24 hours, as PostHog's group page does by default; a Time control widens that to 7, 30 or 90 days. A type is
+named by its `name_plural` or, as PostHog does, the type with "(s)" ("company(s)"), on the tab, the group page
+and a trend's "Unique <type>" measure.
 
 ## Differences from PostHog
 
@@ -95,6 +104,11 @@ trend's measure offers "Unique <type>" for each type, named by its `name_plural`
   its own changes; PostHog's ingestion detects them as it does event properties, `DateTime` included.
 - A number used as a key is written as `serde_json` writes it, which differs from JavaScript for floats such as
   `1e21`.
+- Group properties stop at 655,360 bytes and `$groups` keys at 400 characters; PostHog has neither limit at ingestion.
+- The web vitals path breakdown applies group filters; PostHog's keeps only event, person and cohort filters.
+- `POST groups/` refuses a `group_type_index` outside 0 to 4; PostHog's takes any integer.
+- `property_values` counts the type's newest 20,000 groups and each value as it reads now; PostHog's counts every
+  group by its latest value.
 - `next` is a path on Oxtrail rather than a full URL, and `previous` is always null.
 - There are no group notebooks, detail dashboards or default columns (`notebook`, `detail_dashboard` and
   `default_columns` are null), and none of `groups/related/`, `groups/activity/`, `groups_types/set_default_columns/`

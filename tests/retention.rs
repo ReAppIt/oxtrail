@@ -114,7 +114,9 @@ impl Setup {
             "token": project.token, "distinct_id": "visitor", "$session_id": session, "$window_id": "w",
             "$snapshot_data": [
                 { "type": 4, "timestamp": at, "data": { "href": "https://shop.example/", "width": 1280, "height": 720 } },
-                { "type": 3, "timestamp": at + 500, "data": { "source": 2, "type": 2, "id": 1 } }
+                { "type": 3, "timestamp": at + 500, "data": { "source": 2, "type": 2, "id": 1 } },
+                { "type": 6, "timestamp": at + 600, "data": { "plugin": "rrweb/console@1",
+                    "payload": { "level": "error", "payload": ["Payment failed"] } } }
             ]
         } }]);
         self.post("/s/", &body).await;
@@ -439,6 +441,7 @@ async fn the_job_deletes_what_passed_retention_in_batches() {
         }
     );
     assert_eq!(setup.count("recording_blocks", &shop).await, 1);
+    assert_eq!(setup.count("recording_console_logs", &shop).await, 1);
 
     // A month later: Shop's logs (14 days) and recordings (30 days) are gone, Blog's (90 days, 5 years) stay.
     let later = now + 31 * DAY_MS;
@@ -457,10 +460,12 @@ async fn the_job_deletes_what_passed_retention_in_batches() {
         "recordings",
         "recording_blocks",
         "recording_views",
+        "recording_console_logs",
     ] {
         assert_eq!(setup.count(table, &shop).await, 0, "{table}");
     }
     assert_eq!(setup.count("log_records", &blog).await, 3);
+    assert_eq!(setup.count("recording_console_logs", &blog).await, 1);
     assert_eq!(setup.count("recordings", &blog).await, 2);
     assert_eq!(setup.count("recording_blocks", &blog).await, 2);
 
