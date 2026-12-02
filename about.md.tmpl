@@ -1,0 +1,34 @@
+{{! cargo-about's Handlebars template for RUST_LICENSES.md (Dockerfile, notices stage); vp fmt skips this extension. }}
+# Rust crate licenses
+
+Oxtrail's binary links the Rust crates below. Each license text follows as the crates it covers ship it, copyright
+notices included. Where a crate offers a choice of licenses, the text that follows is the one Oxtrail uses it under.
+
+## Crates
+
+{{#each crates}}
+- {{package.name}} {{package.version}}: {{license}}
+{{/each}}
+
+## License texts
+{{#each licenses}}
+
+### {{{name}}}
+
+{{#if source_path}}
+Used by {{#each used_by}}{{crate.name}} {{crate.version}}{{#unless @last}}, {{/unless}}{{/each}}.
+{{else}}
+{{#each used_by}}
+{{! These ship no license text in their package or their repository, so the license's standard text stands in. }}
+{{#if (or (eq crate.name "genawaiter") (or (eq crate.name "genawaiter-macro") (eq crate.name "pack1")))}}
+Used by {{crate.name}} {{crate.version}} ({{#if crate.authors}}{{#each crate.authors}}{{{this}}}{{#unless @last}}, {{/unless}}{{/each}}{{else}}{{crate.repository}}{{/if}}), which ships no license text, so the license's standard text stands in.
+{{else}}
+error: no license file found for {{crate.name}} {{crate.version}}; clarify it in about.toml
+{{/if}}
+{{/each}}
+{{/if}}
+
+```text
+{{{text}}}
+```
+{{/each}}

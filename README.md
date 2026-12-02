@@ -429,3 +429,11 @@ four allowed for one package each: MPL-2.0 for lightningcss (Tailwind's CSS
 compiler, used only at build time), CC-BY-4.0 for caniuse-lite's browser data,
 Python-2.0 for argparse and OFL-1.1 for the Geist typeface. `vp env exec pnpm
 licenses list --recursive` lists them locally.
+
+The image also carries `/usr/share/doc/oxtrail/RUST_LICENSES.md`, listing every Rust crate in
+its binary with its license text. The image build writes it with cargo-about (`about.toml`,
+`about.md.tmpl`) and fails when a crate's license is not one `deny.toml` allows or its text
+cannot be found. `about.toml` names the source of each text cargo-about cannot find on its own,
+and CI checks that it accepts exactly the licenses `deny.toml` allows. After `cargo install
+--locked cargo-about --version 0.9.3`, `cargo about generate --target x86_64-unknown-linux-musl
+--output-file RUST_LICENSES.md about.md.tmpl` writes it locally.
