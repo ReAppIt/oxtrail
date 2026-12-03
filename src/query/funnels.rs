@@ -1,5 +1,5 @@
 //! `FunnelsQuery`: how many actors got through the steps, as PostHog's funnel runner counts them
-//! (docs/compat/query.md §7).
+//! (docs/compat/query.md §8).
 
 use std::collections::BTreeMap;
 
@@ -10,7 +10,8 @@ use toasty::stmt::Type;
 
 use super::dates::{DateRangeInput, Interval, Range};
 use super::filters::{ACTOR, Sql, group_key};
-use super::trends::{BreakdownFilter, earliest};
+use super::trends::{BreakdownFilter, earliest, stored_filter};
+use super::web::view_column;
 use super::{Answer, Failure, QueryError};
 
 const MAX_STEPS: usize = 32;
@@ -105,132 +106,165 @@ struct Exclusion {
     to: usize,
 }
 
+/// A valid funnel: its steps, exclusions and options.
+struct Funnel {
+    steps: Vec<StepInput>,
+    exclusion_inputs: Vec<StepInput>,
+    exclusions: Vec<Exclusion>,
+    order: Order,
+    viz: String,
+    window_ms: i64,
+    group: Option<i64>,
+    by_session: bool,
+    last_touch: bool,
+    breakdown: Vec<(String, String, Option<i64>)>,
+    limit: usize,
+}
+
+impl Funnel {
+    fn parse(query: &FunnelsQuery) -> Result<Self, QueryError> {
+        let filter = query.funnels_filter.as_ref();
+        let steps: Vec<StepInput> = query
+            .series
+            .iter()
+            .map(|step| {
+                serde_json::from_value(step.clone())
+                    .map_err(|error| QueryError::new(format!("A funnel step isn't valid: {error}")))
+            })
+            .collect::<Result<_, _>>()?;
+        if steps.len() < 2 {
+            return Err(QueryError::new(
+                "Funnels require at least two steps before calculating.",
+            ));
+        }
+        if steps.len() > MAX_STEPS {
+            return Err(QueryError::new(format!(
+                "Funnels have at most {MAX_STEPS} steps."
+            )));
+        }
+        for step in &steps {
+            if let Some(kind) = step.kind.as_deref().filter(|kind| *kind != "EventsNode") {
+                return Err(QueryError::new(format!(
+                    "{kind} funnel steps aren't supported yet: use EventsNode."
+                )));
+            }
+        }
+        let group = match query.aggregation_group_type_index {
+            Some(index) if !(0..crate::groups::MAX_GROUP_TYPES).contains(&index) => {
+                return Err(QueryError::new(format!(
+                    "aggregation_group_type_index {index} isn't one of 0 to 4."
+                )));
+            }
+            index => index,
+        };
+        let order = match filter.and_then(|filter| filter.order.as_deref()) {
+            None | Some("ordered") => Order::Ordered,
+            Some("strict") => Order::Strict,
+            Some("unordered") => Order::Unordered,
+            Some(other) => {
+                return Err(QueryError::new(format!(
+                    "The {other:?} funnel order isn't supported."
+                )));
+            }
+        };
+        let viz = filter
+            .and_then(|filter| filter.viz.as_deref())
+            .unwrap_or("steps");
+        if !matches!(viz, "steps" | "flow" | "time_to_convert") {
+            return Err(QueryError::new(format!(
+                "The {viz} funnel view isn't supported yet."
+            )));
+        }
+        let window_ms = window_ms(filter)?;
+        let exclusion_inputs: Vec<StepInput> = filter
+            .and_then(|filter| filter.exclusions.as_ref())
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| {
+                        serde_json::from_value(item.clone()).map_err(|error| {
+                            QueryError::new(format!("A funnel exclusion isn't valid: {error}"))
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let last = steps.len() - 1;
+        let mut exclusions = Vec::new();
+        for exclusion in &exclusion_inputs {
+            let from = exclusion.from_step.unwrap_or(0);
+            let to = exclusion.to_step.unwrap_or(last);
+            if from >= to || to > last {
+                return Err(QueryError::new(
+                    "Exclusion event range is invalid. End of range should be greater than start.",
+                ));
+            }
+            if order == Order::Unordered && (from != 0 || to != last) {
+                return Err(QueryError::new(
+                    "Partial exclusions are not allowed in unordered funnels.",
+                ));
+            }
+            if steps[from..=to]
+                .iter()
+                .any(|step| step.event.is_some() && step.event == exclusion.event)
+            {
+                return Err(QueryError::new(
+                    "Exclusion steps cannot contain an event that's part of funnel steps.",
+                ));
+            }
+            exclusions.push(Exclusion { from, to });
+        }
+        let by_session = match filter.and_then(|filter| filter.aggregate_by.as_deref()) {
+            None | Some("person_id") => false,
+            Some("properties.$session_id") => true,
+            Some(other) => {
+                return Err(QueryError::new(format!(
+                    "Funnels can count persons or sessions, not {other:?}."
+                )));
+            }
+        };
+        let attribution = filter
+            .and_then(|filter| filter.attribution.as_deref())
+            .unwrap_or("first_touch");
+        if !matches!(attribution, "first_touch" | "last_touch") {
+            return Err(QueryError::new(format!(
+                "The {attribution} breakdown attribution isn't supported yet."
+            )));
+        }
+        let breakdown = breakdown_properties(query.breakdown_filter.as_ref())?;
+        let limit = query
+            .breakdown_filter
+            .as_ref()
+            .and_then(|filter| filter.breakdown_limit)
+            .unwrap_or(DEFAULT_BREAKDOWN_LIMIT)
+            .max(1);
+        Ok(Self {
+            steps,
+            exclusion_inputs,
+            exclusions,
+            order,
+            viz: viz.to_owned(),
+            window_ms,
+            group,
+            by_session,
+            last_touch: attribution == "last_touch",
+            breakdown,
+            limit,
+        })
+    }
+}
+
 pub async fn run(
     db: &toasty::Db,
+    web: &crate::web::Fill,
     project: uuid::Uuid,
     query: &FunnelsQuery,
     now: &ZonedDateTime,
 ) -> Result<Answer, Failure> {
+    let funnel = Funnel::parse(query)?;
     let filter = query.funnels_filter.as_ref();
-    let steps: Vec<StepInput> = query
-        .series
-        .iter()
-        .map(|step| {
-            serde_json::from_value(step.clone())
-                .map_err(|error| QueryError::new(format!("A funnel step isn't valid: {error}")))
-        })
-        .collect::<Result<_, _>>()?;
-    if steps.len() < 2 {
-        return Err(
-            QueryError::new("Funnels require at least two steps before calculating.").into(),
-        );
-    }
-    if steps.len() > MAX_STEPS {
-        return Err(QueryError::new(format!("Funnels have at most {MAX_STEPS} steps.")).into());
-    }
-    for step in &steps {
-        if let Some(kind) = step.kind.as_deref().filter(|kind| *kind != "EventsNode") {
-            return Err(QueryError::new(format!(
-                "{kind} funnel steps aren't supported yet: use EventsNode."
-            ))
-            .into());
-        }
-    }
-    let group = match query.aggregation_group_type_index {
-        Some(index) if !(0..crate::groups::MAX_GROUP_TYPES).contains(&index) => {
-            return Err(QueryError::new(format!(
-                "aggregation_group_type_index {index} isn't one of 0 to 4."
-            ))
-            .into());
-        }
-        index => index,
-    };
-    let order = match filter.and_then(|filter| filter.order.as_deref()) {
-        None | Some("ordered") => Order::Ordered,
-        Some("strict") => Order::Strict,
-        Some("unordered") => Order::Unordered,
-        Some(other) => {
-            return Err(
-                QueryError::new(format!("The {other:?} funnel order isn't supported.")).into(),
-            );
-        }
-    };
-    let viz = filter
-        .and_then(|filter| filter.viz.as_deref())
-        .unwrap_or("steps");
-    if !matches!(viz, "steps" | "flow" | "time_to_convert") {
-        return Err(QueryError::new(format!("The {viz} funnel view isn't supported yet.")).into());
-    }
-    let window_ms = window_ms(filter)?;
-    let exclusion_inputs: Vec<StepInput> = filter
-        .and_then(|filter| filter.exclusions.as_ref())
-        .map(|items| {
-            items
-                .iter()
-                .map(|item| {
-                    serde_json::from_value(item.clone()).map_err(|error| {
-                        QueryError::new(format!("A funnel exclusion isn't valid: {error}"))
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .transpose()?
-        .unwrap_or_default();
-    let last = steps.len() - 1;
-    let mut exclusions = Vec::new();
-    for exclusion in &exclusion_inputs {
-        let from = exclusion.from_step.unwrap_or(0);
-        let to = exclusion.to_step.unwrap_or(last);
-        if from >= to || to > last {
-            return Err(QueryError::new(
-                "Exclusion event range is invalid. End of range should be greater than start.",
-            )
-            .into());
-        }
-        if order == Order::Unordered && (from != 0 || to != last) {
-            return Err(QueryError::new(
-                "Partial exclusions are not allowed in unordered funnels.",
-            )
-            .into());
-        }
-        if steps[from..=to]
-            .iter()
-            .any(|step| step.event.is_some() && step.event == exclusion.event)
-        {
-            return Err(QueryError::new(
-                "Exclusion steps cannot contain an event that's part of funnel steps.",
-            )
-            .into());
-        }
-        exclusions.push(Exclusion { from, to });
-    }
-    let by_session = match filter.and_then(|filter| filter.aggregate_by.as_deref()) {
-        None | Some("person_id") => false,
-        Some("properties.$session_id") => true,
-        Some(other) => {
-            return Err(QueryError::new(format!(
-                "Funnels can count persons or sessions, not {other:?}."
-            ))
-            .into());
-        }
-    };
-    let attribution = filter
-        .and_then(|filter| filter.attribution.as_deref())
-        .unwrap_or("first_touch");
-    if !matches!(attribution, "first_touch" | "last_touch") {
-        return Err(QueryError::new(format!(
-            "The {attribution} breakdown attribution isn't supported yet."
-        ))
-        .into());
-    }
-    let breakdown = breakdown_properties(query.breakdown_filter.as_ref())?;
-    let limit = query
-        .breakdown_filter
-        .as_ref()
-        .and_then(|filter| filter.breakdown_limit)
-        .unwrap_or(DEFAULT_BREAKDOWN_LIMIT)
-        .max(1);
-
+    let steps = &funnel.steps;
     let interval = Interval::parse(query.interval.as_deref())?;
     let input = query.date_range.clone().unwrap_or_default();
     let earliest = if input.date_from.as_deref() == Some("all") {
@@ -242,116 +276,27 @@ pub async fn run(
     let range = Range::new(&input, interval, now, earliest);
 
     // The event stream: per actor, in time order.
-    let mut sql = Sql::new(project);
-    let (lower, upper) = range.millis();
-    let in_range = format!(
-        "e.timestamp_ms >= {} AND e.timestamp_ms <= {}",
-        sql.binds.int(lower),
-        sql.binds.int(upper)
-    );
-    let mut conditions = Vec::new();
-    if let Some(filters) = &query.properties
-        && let Some(condition) = sql.condition(filters)?
+    let stream = Stream {
+        query,
+        funnel: &funnel,
+        millis: range.millis(),
+    };
+    let mut built = stream.events_statement(project)?;
+    if web.rebuilding().is_none()
+        && let Some(mixed) = stream.mixed_statement(project)
     {
-        conditions.push(format!("({condition})"));
+        built = mixed;
     }
-    let mut matches = Vec::new();
-    for entity in steps.iter().chain(&exclusion_inputs) {
-        let mut parts = Vec::new();
-        if let Some(event) = &entity.event {
-            parts.push(format!("e.event = {}", sql.binds.text(event)));
-        }
-        if let Some(filters) = &entity.properties
-            && let Some(condition) = sql.condition(filters)?
-        {
-            parts.push(format!("({condition})"));
-        }
-        matches.push(if parts.is_empty() {
-            "1".to_owned()
-        } else {
-            parts.join(" AND ")
-        });
-    }
-    if order != Order::Strict {
-        conditions.push(format!(
-            "({})",
-            matches
-                .iter()
-                .map(|part| format!("({part})"))
-                .collect::<Vec<_>>()
-                .join(" OR ")
-        ));
-    }
-    // A group type's groups take precedence over sessions, as in PostHog.
-    let actor = match group {
-        Some(index) => group_key("e", index),
-        None if by_session => {
-            "CAST(json_extract(e.properties, '$.\"$session_id\"') AS TEXT)".to_owned()
-        }
-        None => ACTOR.to_owned(),
-    };
-    if by_session || group.is_some() {
-        conditions.push(format!("{actor} IS NOT NULL AND {actor} <> ''"));
-    }
-    let breakdown_columns = breakdown
-        .iter()
-        .map(|(kind, key, index)| {
-            let property = match index {
-                Some(index) => sql.group_property(*index, key),
-                None => sql.property(kind, key),
-            };
-            property.map(|property| format!("COALESCE({}, '')", property.text()))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut columns = vec![actor, "CAST(e.timestamp_ms AS INTEGER)".to_owned()];
-    columns.extend(
-        matches
-            .iter()
-            .map(|part| format!("CAST(CASE WHEN {part} THEN 1 ELSE 0 END AS INTEGER)")),
-    );
-    columns.extend(breakdown_columns);
-    let person_join = if sql.person {
-        " LEFT JOIN people p ON p.id = d.person_id"
-    } else {
-        ""
-    };
-    let joins = format!(
-        "LEFT JOIN person_distinct_ids d ON d.project_id = e.project_id AND d.distinct_id = e.distinct_id\
-         {person_join}{}",
-        sql.group_joins("e")
-    );
-    let named: Option<Vec<&str>> = steps
-        .iter()
-        .chain(&exclusion_inputs)
-        .map(|entity| entity.event.as_deref())
-        .collect();
-    let events = match named.filter(|_| order != Order::Strict) {
-        Some(names) => {
-            let outside = format!("{} {joins} {}", columns.join(", "), conditions.join(" "));
-            let read = event_columns(&outside, true);
-            union(&mut sql, &names, &read, &in_range)
-        }
-        None => {
-            conditions.splice(0..0, ["e.project_id = ?1".to_owned(), in_range]);
-            "events e".to_owned()
-        }
-    };
-    let filtered = if conditions.is_empty() {
-        String::new()
-    } else {
-        format!(" WHERE {}", conditions.join(" AND "))
-    };
-    let statement = format!(
-        "SELECT {} FROM {events} {joins}{filtered} ORDER BY 1, 2, e.uuid",
-        columns.join(", "),
-    );
+    let (sql, statement) = built;
+    let flags = steps.len() + funnel.exclusion_inputs.len();
     let mut types = vec![Type::String, Type::I64];
-    types.extend(std::iter::repeat_n(Type::I64, matches.len()));
-    types.extend(std::iter::repeat_n(Type::String, breakdown.len()));
+    types.extend(std::iter::repeat_n(Type::I64, flags));
+    types.extend(std::iter::repeat_n(Type::String, funnel.breakdown.len()));
     let rows = sql.binds.query(db, &statement, &types).await?;
 
     // Walk each actor's stream.
     let step_count = steps.len();
+    let last = step_count - 1;
     let mut groups: BTreeMap<Vec<String>, Vec<Path>> = BTreeMap::new();
     let mut at = 0;
     while at < rows.len() {
@@ -359,36 +304,34 @@ pub async fn run(
         let mut stream = Vec::new();
         while at < rows.len() && rows[at].text(0) == actor {
             let row = &rows[at];
-            let flags: Vec<bool> = (0..matches.len())
-                .map(|index| row.int(2 + index) != 0)
-                .collect();
+            let matched: Vec<bool> = (0..flags).map(|index| row.int(2 + index) != 0).collect();
             stream.push(StreamEvent {
                 at: row.int(1),
-                steps: flags[..step_count].to_vec(),
-                exclusions: flags[step_count..].to_vec(),
-                breakdown: (0..breakdown.len())
-                    .map(|index| row.text(2 + matches.len() + index))
+                steps: matched[..step_count].to_vec(),
+                exclusions: matched[step_count..].to_vec(),
+                breakdown: (0..funnel.breakdown.len())
+                    .map(|index| row.text(2 + flags + index))
                     .collect(),
             });
             at += 1;
         }
-        let path = match order {
-            Order::Unordered => unordered(&stream, step_count, window_ms),
+        let path = match funnel.order {
+            Order::Unordered => unordered(&stream, step_count, funnel.window_ms),
             _ => ordered(
                 &stream,
                 step_count,
-                &exclusions,
-                window_ms,
-                order == Order::Strict,
+                &funnel.exclusions,
+                funnel.window_ms,
+                funnel.order == Order::Strict,
             ),
         };
         let Some(path) = path else {
             continue;
         };
-        let value = if breakdown.is_empty() {
+        let value = if funnel.breakdown.is_empty() {
             Vec::new()
         } else {
-            attribute(&stream, attribution == "last_touch", breakdown.len())
+            attribute(&stream, funnel.last_touch, funnel.breakdown.len())
         };
         groups.entry(value).or_default().push(path);
     }
@@ -406,7 +349,8 @@ pub async fn run(
     );
     extra.insert("error".into(), Value::Null);
 
-    let results = if viz == "time_to_convert" {
+    let order = funnel.order;
+    let results = if funnel.viz == "time_to_convert" {
         let from = filter
             .and_then(|filter| filter.from_step)
             .unwrap_or(0)
@@ -424,8 +368,8 @@ pub async fn run(
         time_to_convert(&times, filter.and_then(|filter| filter.bin_count))
     } else if groups.is_empty() {
         json!([])
-    } else if breakdown.is_empty() {
-        Value::Array(step_objects(&steps, order, &groups[&Vec::new()], None))
+    } else if funnel.breakdown.is_empty() {
+        Value::Array(step_objects(steps, order, &groups[&Vec::new()], None))
     } else {
         let mut ranked: Vec<(Vec<String>, Vec<Path>)> = groups.into_iter().collect();
         let key = |paths: &[Path]| -> Vec<std::cmp::Reverse<usize>> {
@@ -437,9 +381,9 @@ pub async fn run(
                 .collect()
         };
         ranked.sort_by(|(a_value, a), (b_value, b)| key(a).cmp(&key(b)).then(a_value.cmp(b_value)));
-        if ranked.len() > limit {
+        if ranked.len() > funnel.limit {
             let folded: Vec<Path> = ranked
-                .split_off(limit)
+                .split_off(funnel.limit)
                 .into_iter()
                 .flat_map(|(_, paths)| paths)
                 .collect();
@@ -451,7 +395,7 @@ pub async fn run(
         Value::Array(
             ranked
                 .iter()
-                .map(|(value, paths)| Value::Array(step_objects(&steps, order, paths, Some(value))))
+                .map(|(value, paths)| Value::Array(step_objects(steps, order, paths, Some(value))))
                 .collect(),
         )
     };
@@ -462,6 +406,269 @@ pub async fn run(
         compare: None,
         extra,
     })
+}
+
+/// The funnel's event stream over `millis`: per actor and time, each event's step and exclusion flags and
+/// breakdown values.
+struct Stream<'a> {
+    query: &'a FunnelsQuery,
+    funnel: &'a Funnel,
+    millis: (i64, i64),
+}
+
+/// A stream statement's columns on `e`, the joins they need, and the conditions its events meet.
+struct Parts {
+    columns: Vec<String>,
+    joins: String,
+    conditions: Vec<String>,
+}
+
+impl Stream<'_> {
+    /// The steps, then the exclusions.
+    fn entities(&self) -> impl Iterator<Item = &StepInput> {
+        self.funnel
+            .steps
+            .iter()
+            .chain(&self.funnel.exclusion_inputs)
+    }
+
+    /// A group type's groups take precedence over sessions, as in PostHog.
+    fn actor(&self) -> String {
+        match self.funnel.group {
+            Some(index) => group_key("e", index),
+            None if self.funnel.by_session => {
+                "CAST(json_extract(e.properties, '$.\"$session_id\"') AS TEXT)".to_owned()
+            }
+            None => ACTOR.to_owned(),
+        }
+    }
+
+    /// The stream's columns, joins and conditions; on the branch of event `branch`, only its steps are tested.
+    fn parts(&self, sql: &mut Sql, branch: Option<&str>) -> Result<Parts, QueryError> {
+        let funnel = self.funnel;
+        let mut conditions = Vec::new();
+        if let Some(filters) = &self.query.properties
+            && let Some(condition) = sql.condition(filters)?
+        {
+            conditions.push(format!("({condition})"));
+        }
+        let mut matches = Vec::new();
+        for entity in self.entities() {
+            if branch.is_some() && entity.event.as_deref() != branch {
+                matches.push(None);
+                continue;
+            }
+            let mut parts = Vec::new();
+            if let Some(event) = entity.event.as_ref().filter(|_| branch.is_none()) {
+                parts.push(format!("e.event = {}", sql.binds.text(event)));
+            }
+            if let Some(filters) = &entity.properties
+                && let Some(condition) = sql.condition(filters)?
+            {
+                parts.push(format!("({condition})"));
+            }
+            matches.push(Some(if parts.is_empty() {
+                "1".to_owned()
+            } else {
+                parts.join(" AND ")
+            }));
+        }
+        if funnel.order != Order::Strict {
+            let any: Vec<String> = matches
+                .iter()
+                .flatten()
+                .map(|part| format!("({part})"))
+                .collect();
+            conditions.push(format!("({})", any.join(" OR ")));
+        }
+        let actor = self.actor();
+        if funnel.by_session || funnel.group.is_some() {
+            conditions.push(format!("{actor} IS NOT NULL AND {actor} <> ''"));
+        }
+        let breakdown = funnel
+            .breakdown
+            .iter()
+            .map(|(kind, key, index)| {
+                let text = match index {
+                    Some(index) => sql.group_property(*index, key)?.text(),
+                    None => sql.whole_text(kind, key)?,
+                };
+                Ok(format!("COALESCE({text}, '')"))
+            })
+            .collect::<Result<Vec<_>, QueryError>>()?;
+        let mut columns = vec![actor, "CAST(e.timestamp_ms AS INTEGER)".to_owned()];
+        columns.extend(matches.iter().map(|part| match part {
+            Some(part) => format!("CAST(CASE WHEN {part} THEN 1 ELSE 0 END AS INTEGER)"),
+            None => "CAST(0 AS INTEGER)".to_owned(),
+        }));
+        columns.extend(breakdown);
+        let person_join = if sql.person {
+            " LEFT JOIN people p ON p.id = d.person_id"
+        } else {
+            ""
+        };
+        let joins = format!(
+            "LEFT JOIN person_distinct_ids d ON d.project_id = e.project_id AND d.distinct_id = e.distinct_id\
+             {person_join}{}",
+            sql.group_joins("e")
+        );
+        Ok(Parts {
+            columns,
+            joins,
+            conditions,
+        })
+    }
+
+    /// The stream from `events`: a [`union`] of the step events, or every event of the range for strict funnels and
+    /// steps without an event.
+    fn events_statement(&self, project: uuid::Uuid) -> Result<(Sql, String), QueryError> {
+        let mut sql = Sql::new(project);
+        let (lower, upper) = self.millis;
+        let in_range = format!(
+            "e.timestamp_ms >= {} AND e.timestamp_ms <= {}",
+            sql.binds.int(lower),
+            sql.binds.int(upper)
+        );
+        let Parts {
+            columns,
+            joins,
+            mut conditions,
+        } = self.parts(&mut sql, None)?;
+        let named: Option<Vec<&str>> = self
+            .entities()
+            .map(|entity| entity.event.as_deref())
+            .collect();
+        let events = match named.filter(|_| self.funnel.order != Order::Strict) {
+            Some(names) => {
+                let outside = format!("{} {joins} {}", columns.join(", "), conditions.join(" "));
+                let read = event_columns(&outside, true);
+                union(&mut sql, &names, &read, &in_range)
+            }
+            None => {
+                conditions.splice(0..0, ["e.project_id = ?1".to_owned(), in_range]);
+                "events e".to_owned()
+            }
+        };
+        let filtered = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", conditions.join(" AND "))
+        };
+        let statement = format!(
+            "SELECT {} FROM {events} {joins}{filtered} ORDER BY 1, 2, e.uuid",
+            columns.join(", "),
+        );
+        Ok((sql, statement))
+    }
+
+    /// The stream as one branch per step event; a `$pageview` or `$screen` branch reads `web_views` where it would
+    /// read JSON that its columns hold exactly. `None` when no branch reads `web_views`.
+    fn mixed_statement(&self, project: uuid::Uuid) -> Option<(Sql, String)> {
+        let funnel = self.funnel;
+        if funnel.order == Order::Strict || funnel.group.is_some() || funnel.by_session {
+            return None;
+        }
+        let mut names: Vec<&str> = Vec::new();
+        for entity in self.entities() {
+            let name = entity.event.as_deref()?;
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        let reads_json = |name: &str, screen: Option<bool>| {
+            let mut probe = Sql::new(project);
+            let branch = self.branch(&mut probe, name, screen, ("0", "0")).ok()?;
+            Some(probe.events || branch.contains("e.properties"))
+        };
+        let tables: Vec<(&str, Option<bool>)> = names
+            .into_iter()
+            .map(|name| {
+                let screen = match name {
+                    "$pageview" => Some(false),
+                    "$screen" => Some(true),
+                    _ => None,
+                };
+                let views = screen.filter(|screen| {
+                    reads_json(name, None) == Some(true)
+                        && reads_json(name, Some(*screen)) == Some(false)
+                });
+                (name, views)
+            })
+            .collect();
+        if tables.iter().all(|(_, screen)| screen.is_none()) {
+            return None;
+        }
+        let mut sql = Sql::new(project);
+        let (lower, upper) = self.millis;
+        let (from, to) = (sql.binds.int(lower), sql.binds.int(upper));
+        let branches = tables
+            .iter()
+            .map(|(name, screen)| self.branch(&mut sql, name, *screen, (&from, &to)))
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        let width = 2 + self.entities().count() + funnel.breakdown.len();
+        let columns: Vec<String> = (0..width).map(|at| format!("c{at}")).collect();
+        let statement = format!(
+            "SELECT {} FROM ({}) ORDER BY 1, 2, u",
+            columns.join(", "),
+            branches.join(" UNION ALL ")
+        );
+        Some((sql, statement))
+    }
+
+    /// The events named `name` from `from` to `to` (placeholders), from `web_views` (its `$screen` rows when `screen` is
+    /// `Some(true)`) or from `events`, with the stream's columns as `c0…` and the event's uuid as `u`.
+    fn branch(
+        &self,
+        sql: &mut Sql,
+        name: &str,
+        screen: Option<bool>,
+        (from, to): (&str, &str),
+    ) -> Result<String, QueryError> {
+        sql.person = false;
+        sql.groups.clear();
+        sql.events = false;
+        let in_range = format!("e.timestamp_ms >= {from} AND e.timestamp_ms <= {to}");
+        let (table, which) = match screen {
+            Some(screen) => {
+                let screen = i64::from(screen);
+                sql.columns = Some(|key| view_column("e", key));
+                sql.stored_filter = Some(stored_filter);
+                sql.values_from = Some((
+                    |key| view_column("x", key),
+                    format!(
+                        "web_views x WHERE x.project_id = ?1 AND x.screen = {screen} \
+                         AND x.timestamp_ms >= {from} AND x.timestamp_ms <= {to}"
+                    ),
+                ));
+                ("web_views", format!("e.screen = {screen}"))
+            }
+            None => {
+                sql.columns = None;
+                sql.stored_filter = None;
+                sql.values_from = None;
+                ("events", format!("e.event = {}", sql.binds.text(name)))
+            }
+        };
+        let Parts {
+            columns,
+            joins,
+            conditions,
+        } = self.parts(sql, Some(name))?;
+        let columns: Vec<String> = columns
+            .iter()
+            .enumerate()
+            .map(|(at, column)| format!("{column} AS c{at}"))
+            .collect();
+        let conditions: String = conditions
+            .iter()
+            .map(|condition| format!(" AND {condition}"))
+            .collect();
+        Ok(format!(
+            "SELECT {}, e.uuid AS u FROM {table} e {joins} WHERE e.project_id = ?1 AND {which} AND {in_range}{conditions}",
+            columns.join(", ")
+        ))
+    }
 }
 
 /// The `events` columns a statement over a [`union`] reads: those `outside` (the SQL around it) names, and
@@ -860,6 +1067,508 @@ mod tests {
             if let Err(error) = sql.binds.query(&db, &statement, &types).await {
                 panic!("{column}: {error}");
             }
+        }
+    }
+
+    use crate::query::trends::tests::{
+        Dice, HOUR, SCREEN_SEEK, T0, VIEW_KEYS, behind, filter, mean_values, operations, store,
+    };
+    use crate::web::Fill;
+
+    /// `query`'s results and extra fields, or its error, as JSON.
+    async fn answer(db: &toasty::Db, fill: &Fill, project: uuid::Uuid, query: &Value) -> Value {
+        let now = ZonedDateTime::now().with_time_zone(jiff::tz::TimeZone::UTC);
+        let parsed: FunnelsQuery = serde_json::from_value(query.clone()).unwrap();
+        match run(db, fill, project, &parsed, &now).await {
+            Ok(answer) => json!({ "results": answer.results, "extra": answer.extra }),
+            Err(Failure::Invalid(error)) => json!({ "invalid": error.0 }),
+            Err(Failure::Database(error)) => json!({ "database": error.to_string() }),
+            Err(Failure::Rebuilding(percent)) => json!({ "rebuilding": percent }),
+        }
+    }
+
+    /// `query`'s stream statement when no fill runs, if it reads `web_views`.
+    fn mixed(project: uuid::Uuid, query: &Value) -> Option<(Sql, String)> {
+        let query: FunnelsQuery = serde_json::from_value(query.clone()).unwrap();
+        let funnel = Funnel::parse(&query).ok()?;
+        let stream = Stream {
+            query: &query,
+            funnel: &funnel,
+            millis: (0, 1),
+        };
+        stream.events_statement(project).ok()?;
+        stream.mixed_statement(project)
+    }
+
+    fn funnel(steps: Value) -> Value {
+        json!({ "kind": "FunnelsQuery", "series": steps,
+                "dateRange": { "date_from": "2025-12-01", "date_to": "2026-02-15" } })
+    }
+
+    fn step(event: Option<&str>, properties: Value) -> Value {
+        json!({ "kind": "EventsNode", "event": event, "properties": properties })
+    }
+
+    /// Whether `results` get someone through a step, or have a conversion time.
+    fn reached(results: &Value) -> bool {
+        match results {
+            Value::Array(items) => items.iter().any(reached),
+            Value::Object(object) => {
+                object
+                    .get("count")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|count| count > 0)
+                    || object
+                        .get("average_conversion_time")
+                        .is_some_and(|time| !time.is_null())
+            }
+            _ => false,
+        }
+    }
+
+    /// A funnel whose `$pageview` or `$screen` branch reads `web_views` answers as it does from `events`: over
+    /// generated events with mean property values, merged persons and ties, for every column key as a breakdown and
+    /// under every operator, and mixed funnels with every order, exclusions, windows, attributions and views.
+    #[tokio::test]
+    async fn funnels_answer_the_same_from_views_as_from_events() {
+        let db = crate::db::open("turso::memory:").await.unwrap();
+        let project = uuid::Uuid::now_v7();
+        let mut dice = Dice(23);
+        let mut values = mean_values();
+        // Around the 2 KiB a column keeps: uncut, and cut inside a character.
+        values.extend([
+            Some(json!("x".repeat(2_046))),
+            Some(json!(format!("z{}", "é".repeat(1_024)))),
+            Some(json!("w".repeat(2_050))),
+        ]);
+        let ids = [
+            "u0", "u1", "u2", "u3", "a0", "a1", "a2", "solo", "ghost", "g",
+        ];
+        let mut sent: Vec<(String, String, Value, i64)> = [
+            (
+                "u0",
+                json!({ "$anon_distinct_id": "a0", "$set": { "plan": "pro" } }),
+            ),
+            ("u0", json!({ "$anon_distinct_id": "a1" })),
+            (
+                "u1",
+                json!({ "$anon_distinct_id": "a2", "$set": { "plan": "free" } }),
+            ),
+        ]
+        .into_iter()
+        .map(|(id, properties)| {
+            (
+                "$identify".to_owned(),
+                id.to_owned(),
+                properties,
+                T0 - 90 * 24 * HOUR,
+            )
+        })
+        .collect();
+        let mut last: BTreeMap<&str, i64> = BTreeMap::new();
+        for _ in 0..400 {
+            let event = match dice.below(20) {
+                0..=8 => "$pageview",
+                9..=11 => "$screen",
+                12..=14 => "signup",
+                15..=17 => "purchase",
+                _ => "$autocapture",
+            };
+            let id = *dice.pick(&ids);
+            // Some events at the same millisecond as the actor's last one, ordered by uuid.
+            let at = match last.get(id) {
+                Some(at) if dice.below(5) == 0 => *at,
+                _ => {
+                    T0 + (dice.below(40 * 24) as i64 - 20 * 24) * HOUR
+                        + dice.below(60) as i64 * 60_000
+                }
+            };
+            last.insert(id, at);
+            let mut properties = Map::new();
+            for key in VIEW_KEYS {
+                if let Some(value) = dice.pick(&values) {
+                    properties.insert(key.to_owned(), value.clone());
+                }
+            }
+            properties.insert(
+                "$session_id".to_owned(),
+                json!(format!("s{}", dice.below(30))),
+            );
+            if dice.below(2) == 0 {
+                properties.insert(
+                    "$current_url".to_owned(),
+                    json!("https://shop.example/u?q=1"),
+                );
+            }
+            if dice.below(3) == 0 {
+                properties.insert("$lib".to_owned(), json!(dice.pick(&["web", "ios"])));
+                properties.insert("$group_0".to_owned(), json!(dice.pick(&["c1", "c2"])));
+            }
+            if id == "ghost" {
+                properties.insert("$process_person_profile".to_owned(), json!(false));
+            }
+            sent.push((
+                event.to_owned(),
+                id.to_owned(),
+                Value::Object(properties),
+                at,
+            ));
+        }
+        store(&db, project, sent).await;
+
+        let mut cases = Vec::new();
+        // Every key as a breakdown; every operation on `$pathname` and `$browser`, every sixth on the other keys.
+        for (n, key) in VIEW_KEYS.iter().enumerate() {
+            let first = if n % 3 == 0 { "$screen" } else { "$pageview" };
+            let mut case = funnel(json!([
+                step(Some(first), Value::Null),
+                step(Some("signup"), Value::Null),
+                step(Some("purchase"), Value::Null),
+            ]));
+            case["breakdownFilter"] = json!({ "breakdown": key, "breakdown_type": "event" });
+            if n % 2 == 1 {
+                case["funnelsFilter"] = json!({ "breakdownAttributionType": "last_touch" });
+            }
+            cases.push(case);
+            let every = n == 0 || *key == "$browser";
+            for (m, (operator, value)) in operations().iter().enumerate() {
+                if !every && m % 6 != n % 6 {
+                    continue;
+                }
+                let first = if (n + m) % 4 == 0 {
+                    "$screen"
+                } else {
+                    "$pageview"
+                };
+                let condition = json!([filter(key, operator, value)]);
+                let mut case = if m % 2 == 0 {
+                    funnel(json!([
+                        step(Some(first), condition),
+                        step(Some("purchase"), Value::Null)
+                    ]))
+                } else {
+                    let mut case = funnel(json!([
+                        step(Some(first), Value::Null),
+                        step(Some("signup"), Value::Null),
+                    ]));
+                    case["properties"] = condition;
+                    case
+                };
+                if m % 3 == 0 {
+                    case["breakdownFilter"] = json!({ "breakdown": key });
+                }
+                cases.push(case);
+            }
+        }
+        let filters = |dice: &mut Dice| {
+            let (operator, value) = dice.pick(&operations()).clone();
+            filter(dice.pick(&VIEW_KEYS), operator, &value)
+        };
+        let person =
+            json!({ "key": "plan", "value": ["pro"], "operator": "exact", "type": "person" });
+        let events = [
+            Some("$pageview"),
+            Some("$screen"),
+            Some("signup"),
+            Some("purchase"),
+        ];
+        for _ in 0..50 {
+            let mut steps = Vec::new();
+            for _ in 0..2 + dice.below(3) {
+                let event = if dice.below(15) == 0 {
+                    None
+                } else {
+                    *dice.pick(&events)
+                };
+                let properties = match dice.below(6) {
+                    0 | 1 => json!([filters(&mut dice)]),
+                    2 => json!([person.clone()]),
+                    _ => Value::Null,
+                };
+                steps.push(step(event, properties));
+            }
+            let mut case = funnel(json!(steps));
+            case["properties"] = match dice.below(6) {
+                0 => json!([filters(&mut dice)]),
+                1 => json!({ "type": "OR", "values": [filters(&mut dice), person.clone()] }),
+                2 => {
+                    json!([{ "key": "$lib", "value": "web", "operator": "exact", "type": "event" }])
+                }
+                _ => Value::Null,
+            };
+            let column = *dice.pick(&VIEW_KEYS);
+            case["breakdownFilter"] = match dice.below(7) {
+                0 | 1 => json!({ "breakdown": column, "breakdown_limit": 1 + dice.below(4) }),
+                2 => json!({ "breakdown": "plan", "breakdown_type": "person" }),
+                3 => json!({ "breakdown": [column, "$lib"], "breakdown_type": "event" }),
+                4 => {
+                    json!({ "breakdown": "name", "breakdown_type": "group", "breakdown_group_type_index": 0 })
+                }
+                _ => Value::Null,
+            };
+            let order = *dice.pick(&["ordered", "ordered", "unordered", "strict"]);
+            let mut options = json!({
+                "funnelOrderType": order,
+                "breakdownAttributionType": dice.pick(&["first_touch", "last_touch"]),
+                "funnelVizType": dice.pick(&["steps", "steps", "time_to_convert", "flow"]),
+            });
+            if dice.below(2) == 0 {
+                let (count, unit) =
+                    *dice.pick(&[(1, "hour"), (2, "day"), (30, "minute"), (1, "week")]);
+                options["funnelWindowInterval"] = json!(count);
+                options["funnelWindowIntervalUnit"] = json!(unit);
+            }
+            if dice.below(3) == 0 {
+                let excluded = dice.pick(&["$autocapture", "$screen", "$pageview"]);
+                let properties = if dice.below(2) == 0 {
+                    json!([filters(&mut dice)])
+                } else {
+                    Value::Null
+                };
+                options["exclusions"] =
+                    json!([{ "kind": "EventsNode", "event": excluded, "properties": properties }]);
+            }
+            match dice.below(10) {
+                0 => options["funnelAggregateByHogQL"] = json!("properties.$session_id"),
+                1 => case["aggregation_group_type_index"] = json!(0),
+                _ => {}
+            }
+            case["funnelsFilter"] = options;
+            cases.push(case);
+        }
+
+        let (stale, current) = (behind(), Fill::default());
+        let (mut views, mut counted) = (0, 0);
+        for case in &cases {
+            let from_events = answer(&db, &stale, project, case).await;
+            let from_views = answer(&db, &current, project, case).await;
+            assert_eq!(from_views, from_events, "{case}");
+            if mixed(project, case).is_some() {
+                views += 1;
+                if reached(&from_views["results"]) {
+                    counted += 1;
+                }
+            }
+        }
+        // Most funnels read `web_views`, and most of those get someone through a step.
+        assert!(views * 2 > cases.len(), "{views} of {}", cases.len());
+        assert!(counted * 10 > views * 8, "{counted} of {views}");
+    }
+
+    /// Which funnels read `web_views`: those whose `$pageview` or `$screen` branch reads event properties, all of
+    /// them columns its filters answer exactly; strict funnels, steps without an event and session or group actors
+    /// read `events`, as do funnels whose branches read no JSON.
+    #[test]
+    fn funnels_read_views_only_where_their_columns_answer() {
+        let project = uuid::Uuid::now_v7();
+        let none = Value::Null;
+        let of = |steps: Value, properties: Value, breakdown: Value, options: Value| {
+            let mut query = funnel(steps);
+            query["properties"] = properties;
+            query["breakdownFilter"] = breakdown;
+            query["funnelsFilter"] = options;
+            query
+        };
+        let three = json!([
+            step(Some("$pageview"), none.clone()),
+            step(Some("signup"), none.clone()),
+            step(Some("purchase"), none.clone()),
+        ]);
+        let by = |key: &str| json!({ "breakdown": key });
+        let on = |key: &str, operator: &str, value: Value| json!([filter(key, operator, &value)]);
+        let routes = [
+            of(three.clone(), none.clone(), by("$browser"), none.clone()),
+            of(
+                json!([
+                    step(Some("$screen"), none.clone()),
+                    step(Some("purchase"), none.clone())
+                ]),
+                none.clone(),
+                by("$screen_name"),
+                none.clone(),
+            ),
+            of(
+                json!([
+                    step(
+                        Some("$pageview"),
+                        on("$pathname", "exact", json!("/pricing"))
+                    ),
+                    step(Some("signup"), none.clone()),
+                ]),
+                none.clone(),
+                none.clone(),
+                none.clone(),
+            ),
+            of(
+                three.clone(),
+                on("$device_type", "is_not", json!("Mobile")),
+                json!({ "breakdown": "plan", "breakdown_type": "person" }),
+                none.clone(),
+            ),
+            of(
+                three.clone(),
+                none.clone(),
+                json!({ "breakdown": ["$os", "$browser"], "breakdown_limit": 2 }),
+                json!({ "funnelOrderType": "unordered", "breakdownAttributionType": "last_touch",
+                        "funnelWindowInterval": 2, "funnelWindowIntervalUnit": "hour" }),
+            ),
+            of(
+                three.clone(),
+                none.clone(),
+                by("utm_source"),
+                json!({ "funnelVizType": "time_to_convert", "exclusions": [
+                    { "kind": "EventsNode", "event": "$autocapture" }] }),
+            ),
+            of(
+                json!([
+                    step(Some("signup"), none.clone()),
+                    step(Some("purchase"), none.clone())
+                ]),
+                none.clone(),
+                none.clone(),
+                json!({ "exclusions": [{ "kind": "EventsNode", "event": "$pageview",
+                                         "properties": on("$pathname", "starts_with", json!("/help")) }] }),
+            ),
+        ];
+        for query in &routes {
+            assert!(mixed(project, query).is_some(), "{query}");
+        }
+        let reads_events = [
+            // No branch reads JSON: the event index answers alone.
+            of(three.clone(), none.clone(), none.clone(), none.clone()),
+            of(
+                three.clone(),
+                none.clone(),
+                json!({ "breakdown": "plan", "breakdown_type": "person" }),
+                none.clone(),
+            ),
+            of(
+                json!([
+                    step(Some("$pageview"), none.clone()),
+                    step(Some("purchase"), on("$lib", "exact", json!("web"))),
+                ]),
+                none.clone(),
+                none.clone(),
+                none.clone(),
+            ),
+            of(
+                json!([
+                    step(Some("signup"), none.clone()),
+                    step(Some("purchase"), none.clone())
+                ]),
+                none.clone(),
+                by("$browser"),
+                none.clone(),
+            ),
+            of(
+                three.clone(),
+                none.clone(),
+                by("$browser"),
+                json!({ "funnelOrderType": "strict" }),
+            ),
+            of(
+                json!([
+                    step(Some("$pageview"), none.clone()),
+                    step(None, none.clone())
+                ]),
+                none.clone(),
+                by("$browser"),
+                none.clone(),
+            ),
+            of(three.clone(), none.clone(), by("$lib"), none.clone()),
+            of(
+                three.clone(),
+                none.clone(),
+                json!({ "breakdown": "name", "breakdown_type": "group", "breakdown_group_type_index": 0 }),
+                none.clone(),
+            ),
+            of(
+                three.clone(),
+                on("$browser", "gt", json!(1)),
+                none.clone(),
+                none.clone(),
+            ),
+            of(
+                three.clone(),
+                on("$pathname", "is_set", none.clone()),
+                none.clone(),
+                none.clone(),
+            ),
+            of(
+                three.clone(),
+                on("$pathname", "regex", json!("^/?$")),
+                none.clone(),
+                none.clone(),
+            ),
+            of(
+                three.clone(),
+                none.clone(),
+                by("$browser"),
+                json!({ "funnelAggregateByHogQL": "properties.$session_id" }),
+            ),
+        ];
+        for query in &reads_events {
+            assert!(mixed(project, query).is_none(), "{query}");
+        }
+        let mut groups = of(three, none.clone(), by("$browser"), none);
+        groups["aggregation_group_type_index"] = json!(0);
+        assert!(mixed(project, &groups).is_none());
+    }
+
+    /// A funnel's `web_views` branch seeks its `(project_id, screen, timestamp_ms)` index and reads no pageview's
+    /// JSON, but a value long enough to have been cut, by the event's key; the other branches seek the event index.
+    #[tokio::test]
+    async fn funnel_branches_on_views_seek_their_screen_index() {
+        let db = crate::db::open("turso::memory:").await.unwrap();
+        let project = uuid::Uuid::now_v7();
+        let person = json!([{ "key": "plan", "value": "pro", "type": "person" }]);
+        let cases = [
+            (json!({ "breakdown": "$browser" }), Value::Null, Value::Null),
+            (
+                json!({ "breakdown": ["$pathname", "$os"] }),
+                person.clone(),
+                json!({ "funnelOrderType": "unordered" }),
+            ),
+            (
+                json!({ "breakdown": "plan", "breakdown_type": "person" }),
+                json!([filter("$device_type", "exact", &json!("Mobile"))]),
+                json!({ "exclusions": [{ "kind": "EventsNode", "event": "$autocapture" }] }),
+            ),
+        ];
+        for (breakdown, properties, options) in cases {
+            let mut query = funnel(json!([
+                step(Some("$pageview"), Value::Null),
+                step(Some("signup"), person.clone()),
+                step(Some("purchase"), Value::Null),
+            ]));
+            query["breakdownFilter"] = breakdown;
+            query["properties"] = properties;
+            query["funnelsFilter"] = options;
+            let (sql, statement) = mixed(project, &query).unwrap();
+            let views: Vec<&str> = statement
+                .split(" UNION ALL ")
+                .filter(|branch| branch.contains("FROM web_views e"))
+                .collect();
+            assert_eq!(views.len(), 1, "{statement}");
+            // The only JSON read is the lookup of a value that may have been cut, two reads of `x` each.
+            let lookups = views[0].matches("FROM events x WHERE ").count();
+            assert!(!views[0].contains("e.properties"), "{statement}");
+            assert_eq!(views[0].matches("x.properties").count(), 2 * lookups);
+            // Turso runs a scalar subquery on every row, so its own WHERE skips the seek for a short value.
+            let guarded = format!(") > {} AND x.uuid = e.uuid)", crate::web::MAX_TEXT - 4);
+            assert_eq!(views[0].matches(&guarded).count(), lookups, "{statement}");
+            let steps = sql.binds.plan(&db, &statement).await;
+            let plan = steps.join("\n");
+            assert!(plan.contains(SCREEN_SEEK), "{statement}\n{plan}");
+            for step in steps.iter().filter(|step| step.contains("events")) {
+                assert!(
+                    step.contains("index_events_by_project_id_and_event_and_timestamp_ms")
+                        || step
+                            .starts_with("SEARCH x USING INDEX sqlite_autoindex_events_1 (uuid=?)"),
+                    "{step}\n{plan}"
+                );
+            }
+            assert!(!plan.contains("SCAN e "), "{plan}");
         }
     }
 }

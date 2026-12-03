@@ -360,7 +360,14 @@ async fn store_fresh(db: &mut toasty::Db, chunk: Vec<NewEvent>) -> anyhow::Resul
         }
     }
     if !fresh.is_empty() {
-        write_all(db, &fresh, &mut Known::default()).await?;
+        // Nothing reads yet: `web::check` finds events stored without their rows.
+        write_all(
+            db,
+            &fresh,
+            &mut Known::default(),
+            &crate::web::Fill::default(),
+        )
+        .await?;
     }
     Ok(fresh.len())
 }
@@ -536,7 +543,7 @@ impl Writer {
 
     async fn write_batch(&mut self) {
         let spool = self.spool.as_deref();
-        if write_events(&mut self.db, &self.batch, spool, &mut self.known).await {
+        if write_events(&mut self.db, &self.batch, spool, &mut self.known, &self.web).await {
             self.web_failed();
         }
         self.batch.clear();
@@ -604,6 +611,7 @@ async fn write_events(
     batch: &[Queued],
     spool: Option<&Mutex<Spool>>,
     known: &mut Known,
+    web: &crate::web::Fill,
 ) -> bool {
     if let Some(spool) = spool
         && let Err(error) = lock(spool).sync()
@@ -622,7 +630,7 @@ async fn write_events(
             .count()
             .max(1);
         let (transaction, after) = rest.split_at(size);
-        web_failed |= write_with_retries(db, transaction, known).await;
+        web_failed |= write_with_retries(db, transaction, known, web).await;
         rest = after;
     }
     if let Some(spool) = spool {
@@ -703,12 +711,17 @@ async fn write_step(
 const ATTEMPTS: u32 = 10;
 
 /// Writes `batch`; true when some of its events were stored without their web rows.
-async fn write_with_retries(db: &mut toasty::Db, batch: &[Queued], known: &mut Known) -> bool {
+async fn write_with_retries(
+    db: &mut toasty::Db,
+    batch: &[Queued],
+    known: &mut Known,
+    web: &crate::web::Fill,
+) -> bool {
     let (mut rest, mut web_failed) = (batch, false);
     let mut delay = Duration::from_millis(100);
     let mut attempt = 1;
     while !rest.is_empty() && attempt <= ATTEMPTS {
-        match write(db, rest, known).await {
+        match write(db, rest, known, web).await {
             Ok(written) => {
                 rest = &rest[written.events..];
                 web_failed |= written.web_failed;
@@ -722,7 +735,7 @@ async fn write_with_retries(db: &mut toasty::Db, batch: &[Queued], known: &mut K
         }
     }
     for queued in rest {
-        match write(db, std::slice::from_ref(queued), known).await {
+        match write(db, std::slice::from_ref(queued), known, web).await {
             Ok(written) => web_failed |= written.web_failed,
             Err(error) => {
                 tracing::error!(%error, uuid = %queued.event.uuid, "event lost: it can't be written");
@@ -733,10 +746,15 @@ async fn write_with_retries(db: &mut toasty::Db, batch: &[Queued], known: &mut K
 }
 
 /// Writes all of `batch`, in as many transactions as [`write`] needs.
-async fn write_all(db: &mut toasty::Db, batch: &[Queued], known: &mut Known) -> toasty::Result<()> {
+async fn write_all(
+    db: &mut toasty::Db,
+    batch: &[Queued],
+    known: &mut Known,
+    web: &crate::web::Fill,
+) -> toasty::Result<()> {
     let mut rest = batch;
     while !rest.is_empty() {
-        let written = write(db, rest, known).await?;
+        let written = write(db, rest, known, web).await?;
         rest = &rest[written.events..];
     }
     Ok(())
@@ -756,6 +774,7 @@ async fn write(
     db: &mut toasty::Db,
     batch: &[Queued],
     known: &mut Known,
+    web_fill: &crate::web::Fill,
 ) -> toasty::Result<Written> {
     let mut tx = db.transaction().await?;
     let before = crate::web::last_rowid(&mut tx).await?;
@@ -888,7 +907,7 @@ async fn write(
             savepoint.rollback().await?;
         }
     }
-    let mut web_failed = false;
+    let mut behind = None;
     if inserted {
         // A savepoint, so failed web rows never cost the events; a fill adds them.
         let mut savepoint = tx.transaction().await?;
@@ -896,8 +915,9 @@ async fn write(
             Ok(()) => savepoint.commit().await?,
             Err(error) => {
                 tracing::error!(%error, "storing web analytics rows failed");
+                // Queries stop reading the web tables before the events without their rows commit.
+                behind = Some(web_fill.falling_behind());
                 savepoint.rollback().await?;
-                web_failed = true;
             }
         }
     }
@@ -918,6 +938,10 @@ async fn write(
         }
     }
     tx.commit().await?;
+    let web_failed = behind.is_some();
+    if let Some(behind) = behind {
+        behind.committed();
+    }
     if stored {
         known.remember(&unknown);
     }
@@ -1139,7 +1163,15 @@ mod tests {
     async fn transactions(db: &mut toasty::Db, batch: &[Queued]) -> Vec<usize> {
         let (mut rest, mut sizes) = (batch, Vec::new());
         while !rest.is_empty() {
-            let written = write(db, rest, &mut Known::default()).await.unwrap().events;
+            let written = write(
+                db,
+                rest,
+                &mut Known::default(),
+                &crate::web::Fill::default(),
+            )
+            .await
+            .unwrap()
+            .events;
             sizes.push(written);
             rest = &rest[written..];
         }
@@ -1429,5 +1461,83 @@ mod tests {
             count(&db, "web_sessions WHERE pageviews = 3 AND exit_path = '/3'").await,
             1
         );
+    }
+
+    /// The transaction that stores events without their web rows marks the fill behind before it commits, so a
+    /// query that sees those events never reads the web tables without them.
+    #[tokio::test]
+    async fn a_failed_web_savepoint_says_behind_before_its_events_commit() {
+        let db = crate::db::open("turso::memory:").await.unwrap();
+        sql(
+            &db,
+            "CREATE TRIGGER no_views BEFORE INSERT ON web_views BEGIN SELECT RAISE(ABORT, 'no views'); END",
+        )
+        .await;
+        let fill = crate::web::Fill::default();
+        let batch: Vec<Queued> = [view(1, 1), view(1, 2)]
+            .into_iter()
+            .map(|event| Queued {
+                event,
+                segment: None,
+                _budget: None,
+            })
+            .collect();
+        let written = write(&mut db.clone(), &batch, &mut Known::default(), &fill)
+            .await
+            .unwrap();
+        // The writer's own `web_failed` has not run: the events are visible, and the fill already says so.
+        assert!(written.web_failed);
+        assert_eq!(count(&db, "events").await, 2);
+        assert_eq!(count(&db, "web_views").await, 0);
+        assert!(fill.rebuilding().is_some());
+    }
+
+    /// A batch of two transactions: the first commits its events without web rows while the second keeps failing
+    /// and retrying, and the fill says behind from that first commit on.
+    #[tokio::test]
+    async fn a_batch_says_behind_from_the_commit_of_its_first_transaction() {
+        let db = crate::db::open("turso::memory:").await.unwrap();
+        sql(
+            &db,
+            "CREATE TRIGGER no_views BEFORE INSERT ON web_views BEGIN SELECT RAISE(ABORT, 'no views'); END",
+        )
+        .await;
+        sql(
+            &db,
+            "CREATE TRIGGER slow BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'slow') \
+             WHERE NEW.distinct_id = 'slow'; END",
+        )
+        .await;
+        let pad = "x".repeat(MAX_BATCH_BYTES / 3);
+        let batch: Vec<Queued> = ["first", "slow"]
+            .into_iter()
+            .map(|id| {
+                let mut event = view(1, 1);
+                event.distinct_id = id.to_owned();
+                event.properties =
+                    serde_json::json!({ "$session_id": "s1", "pad": pad }).to_string();
+                Queued {
+                    event,
+                    segment: None,
+                    _budget: None,
+                }
+            })
+            .collect();
+        let fill = Arc::new(crate::web::Fill::default());
+        let (mut writing, filling) = (db.clone(), fill.clone());
+        let task = tokio::spawn(async move {
+            write_events(&mut writing, &batch, None, &mut Known::default(), &filling).await
+        });
+        rows(&db, "events", 1).await;
+        assert!(fill.rebuilding().is_some());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !task.is_finished(),
+            "the second transaction is still retrying"
+        );
+        sql(&db, "DROP TRIGGER slow").await;
+        assert!(task.await.unwrap());
+        assert_eq!(count(&db, "events").await, 2);
+        assert!(fill.rebuilding().is_some());
     }
 }

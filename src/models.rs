@@ -713,7 +713,12 @@ pub struct WebSession {
 
 /// A stored `$pageview` or `$screen`, with the properties web analytics breaks down and filters by.
 #[derive(Debug, toasty::Model)]
+#[allow(
+    clippy::duplicated_attributes,
+    reason = "two indexes, not one attribute twice"
+)]
 #[index(project_id, timestamp_ms)]
+#[index(project_id, screen, timestamp_ms)]
 pub struct WebView {
     /// The event's uuid.
     #[key]

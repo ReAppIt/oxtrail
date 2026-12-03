@@ -1,5 +1,5 @@
 //! Adapted from PostHog's `products/web_analytics/backend/hogql_queries/web_vitals_path_breakdown.py` (MIT), see
-//! THIRD_PARTY_NOTICES.md. `WebVitalsPathBreakdownQuery` over `$web_vitals` events (docs/compat/query.md §10).
+//! THIRD_PARTY_NOTICES.md. `WebVitalsPathBreakdownQuery` over `$web_vitals` events (docs/compat/query.md §11).
 
 use std::collections::BTreeMap;
 

@@ -59,12 +59,30 @@ impl Binds {
         self.push(Bind::Uuid(value))
     }
 
+    /// How many parameters are bound, to [`Binds::rewind`] to.
+    pub fn mark(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Unbinds the parameters bound since `mark`; the statement must not use their placeholders.
+    pub fn rewind(&mut self, mark: usize) {
+        self.0.truncate(mark);
+    }
+
+    /// Runs `sql`; debug builds panic unless it uses `?1` to `?n` for its n values, since Turso refuses a value
+    /// beyond the statement's highest placeholder.
     pub async fn query(
         self,
         db: &toasty::Db,
         sql: &str,
         columns: &[Type],
     ) -> toasty::Result<Vec<Row>> {
+        debug_assert_eq!(
+            placeholders(sql),
+            (1..=self.0.len()).collect(),
+            "{} values bound, the placeholders of: {sql}",
+            self.0.len()
+        );
         let mut query = toasty::sql::query(sql);
         for bind in self.0 {
             query = match bind {
@@ -85,6 +103,30 @@ impl Binds {
             })
             .collect())
     }
+}
+
+/// The numbers of the `?N` placeholders in `sql`, outside quotes.
+fn placeholders(sql: &str) -> std::collections::BTreeSet<usize> {
+    let bytes = sql.as_bytes();
+    let (mut found, mut quote, mut at) = (std::collections::BTreeSet::new(), None, 0);
+    while at < bytes.len() {
+        match (quote, bytes[at]) {
+            (Some(open), byte) if byte == open => quote = None,
+            (Some(_), _) => {}
+            (None, byte @ (b'\'' | b'"' | b'`')) => quote = Some(byte),
+            (None, b'?') => {
+                let digits = bytes[at + 1..]
+                    .iter()
+                    .take_while(|byte| byte.is_ascii_digit());
+                let end = at + 1 + digits.count();
+                found.extend(sql[at + 1..end].parse::<usize>().ok());
+                at = end - 1;
+            }
+            (None, _) => {}
+        }
+        at += 1;
+    }
+    found
 }
 
 #[cfg(test)]

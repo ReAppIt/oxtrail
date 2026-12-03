@@ -133,9 +133,11 @@ Taken from PostHog's recordings list (`posthog/session_recordings/queries/sessio
 - **Console logs** (`console_log_filters: [{"type": "log_entry", "key": "level"|"message", "operator", "value"}]`):
   the session has one console line on which they hold, joined by `operand`, within the same days as events. Lines
   are stored as recordings arrive, while `capture_console_log_opt_in` is on, as PostHog's replay ingestion keeps
-  them: level `warn`/`countReset` → `warn`, `error`/`assert` → `error`, anything else `info`; the message the text
-  items of the payload, each cut to 2,999 characters, joined by spaces; one line per level and message in each
-  request's block. Oxtrail's own caps, where PostHog has none: a message is cut to 16 KiB, and a block keeps its
+  them: level `warn`/`countReset` → `warn`, `error`/`assert` → `error`, anything else `info`; the message the
+  non-empty text items of the payload, each cut to 2,999 characters, joined by spaces; one line per level and
+  message in each request's block. posthog-ios (and react-native and flutter on iOS) sends the payload as one
+  string, which PostHog's ingestion stores as an empty message; Oxtrail keeps it as one item, so a message filter
+  finds those lines. Oxtrail's own caps, where PostHog has none: a message is cut to 16 KiB, and a block keeps its
   first 1,000 distinct lines; the rest still count in the console counts and stay in the block for playback, but
   no filter finds them ([intake.md](intake.md) §8). They are deleted with their recording, and when it expires. **Recordings stored before Oxtrail kept console lines
   (before migration `0013`) have none and are never found by a console log filter.**

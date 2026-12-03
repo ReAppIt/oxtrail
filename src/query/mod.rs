@@ -3,6 +3,7 @@
 
 pub mod dates;
 pub mod filters;
+pub mod formula;
 pub mod funnels;
 pub mod retention;
 pub mod trends;
@@ -83,7 +84,7 @@ impl IntoResponse for Failure {
                 })),
             )
                 .into_response(),
-            Self::Database(error) => crate::auth::unavailable(error),
+            Self::Database(error) => crate::api::unavailable(error),
             Self::Rebuilding(percent) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 [(
@@ -166,7 +167,7 @@ pub async fn run(
     let kind = source.get("kind").and_then(Value::as_str);
     let answer = match kind {
         Some("TrendsQuery") => trends::run(db, web_fill, project, &parse(source)?, &now).await?,
-        Some("FunnelsQuery") => funnels::run(db, project, &parse(source)?, &now).await?,
+        Some("FunnelsQuery") => funnels::run(db, web_fill, project, &parse(source)?, &now).await?,
         Some("RetentionQuery") => retention::run(db, project, &parse(source)?, &now).await?,
         Some("WebOverviewQuery") => {
             web::overview(db, web_fill, project, &parse(source)?, &now).await?

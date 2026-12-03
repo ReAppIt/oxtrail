@@ -46,6 +46,10 @@ filters (`posthog/session_recordings/queries/`). `src/geoip.rs` adapts the GeoIP
 `apps/app/src/components/live-tail.tsx` adapts the logs viewer's live tail
 (`products/logs/frontend/components/LogsViewer/data/logsViewerDataLogic.ts`): its poll interval and back-off, the
 250-line cap, the merge by uuid and newest first, and what stops it.
+`src/query/formula.rs` adapts the trends formulas (`posthog/hogql_queries/utils/formula_ast.py`,
+`products/product_analytics/backend/hogql_queries/trends/trends_query_runner.py`): the arithmetic a
+formula allows, its refusals and their messages, and the rows a formula gives per breakdown value and
+compare period.
 Nothing comes from
 PostHog's `ee/` directory, which is not under this license.
 
@@ -69,6 +73,36 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+```
+
+## Turso
+
+`src/web.rs` (`real_text`, `decimal_digits`, `Dekker`) adapts how
+[Turso](https://github.com/tursodatabase/turso) 0.8.4 turns a real into text (`core/numeric/mod.rs`,
+after SQLite's `sqlite3FpDecode`), so a number stored in the web analytics tables reads as the
+database's own `CAST` prints it.
+
+```text
+MIT License
+
+Copyright 2024 the Turso authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
 ## posthog-js

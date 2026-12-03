@@ -1,5 +1,5 @@
 //! `RetentionQuery`: of the actors who did the start event in a period, how many came back in each
-//! later one, as PostHog's retention runner counts them (docs/compat/query.md §8).
+//! later one, as PostHog's retention runner counts them (docs/compat/query.md §9).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
