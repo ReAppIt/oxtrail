@@ -12,8 +12,8 @@ read on 2026-12-01. Oxtrail's code: `src/query/` (`dates.rs`, `filters.rs`, `tre
 - Signed in by session or by a personal API key (`Authorization: Bearer phx_…`).
 - Body `{"query": {...}}`; `refresh` and the other `QueryRequest` fields are accepted and ignored: every query is
   computed now, never cached, and answered with 200.
-- `query` is a `TrendsQuery` (§2 to §6), `FunnelsQuery` (§7), `RetentionQuery` (§8), `WebOverviewQuery` or
-  `WebStatsTableQuery` (§9), `WebVitalsQuery` or `WebVitalsPathBreakdownQuery` (§10), a `RecordingsQuery`
+- `query` is a `TrendsQuery` (§2 to §6), `FunnelsQuery` (§8), `RetentionQuery` (§9), `WebOverviewQuery` or
+  `WebStatsTableQuery` (§10), `WebVitalsQuery` or `WebVitalsPathBreakdownQuery` (§11), a `RecordingsQuery`
   ([replay.md](replay.md) §5), or an `InsightVizNode` whose `source` is one (saved insights store that wrapper).
 - Errors: 400 `{"type": "validation_error", "code": "invalid_input", "detail": "...", "attr": null}`, the shape the
   MCP server maps. `HogQLQuery` and every other kind answer 400 for now.
@@ -48,7 +48,9 @@ Everything is UTC: projects have no timezone setting yet. Weeks start on Sunday.
   - `dau`: distinct persons (an event without a person counts its distinct ID).
   - `weekly_active`/`monthly_active`: distinct persons with an event in the 7 or 30 days ending with the bucket's
     start (by day; by hour or minute for those intervals). Weekly by week or month, and monthly by month, are `dau`.
-  - `unique_session`: distinct `$session_id`.
+  - `unique_session`: distinct `$session_id` by its text, as PostHog counts its non-null text column: a missing or
+    `""` id is one session (the empty one), and `5` and `"5"` are one. Deviation: a JSON `null` id is the empty
+    session too, where PostHog's column holds the text `null`, one more session.
   - `unique_group` with `math_group_type_index`: distinct groups of that type ([groups.md](groups.md)); without the
     index a 400. `dau`, `weekly_active` and `monthly_active` with `math_group_type_index` count groups the same way.
     Events without a group of the type are left out.
@@ -57,13 +59,12 @@ Everything is UTC: projects have no timezone setting yet. Weeks start on Sunday.
     empty buckets are 0. Without `math_property`: 400 `The sum math type needs a property.` Percentiles interpolate
     linearly between the closest ranks.
 - Query `properties` and the series' own are both applied.
-- A `$pageview` or `$screen` series with `total`, `dau`, `weekly_active`, `monthly_active` or `unique_session` (no
-  `math_group_type_index`) that reads event properties (`unique_session`, an event-property filter or breakdown) is
-  read from `web_views` (§9) when those filters and breakdowns are all on its columns, and gives the answer the
-  events give, with two exceptions: there a `$session_id` that is `""` or over 200 bytes is no session and one is its
-  text (`5` and `"5"` are one session), and a filter compares a value's first 2 KiB. `gt`, `gte`, `lt` and `lte`
-  filters, and filters on `$pathname` that tell `""` from not set, read the events. While a fill adds rows to
-  `web_views` (§9), every series reads the events.
+- A `$pageview` or `$screen` series with `total`, `dau`, `weekly_active`, `monthly_active` or `unique_session`, unless
+  `math_group_type_index` makes it count groups, that reads event properties (`unique_session`, an event-property
+  filter or breakdown) is read from `web_views` (§10) when those filters and breakdowns are all on its columns, and
+  gives the answer the events give, with two exceptions: there a `$session_id` over 200 bytes is the empty session,
+  and a filter compares a value's first 2 KiB. `gt`, `gte`, `lt` and `lte` filters, and filters on `$pathname` that
+  tell `""` from not set, read the events. While a fill adds rows to `web_views` (§10), every series reads the events.
 
 ## 4. Property filters
 
@@ -82,6 +83,12 @@ types answer 400. A missing or JSON-null property is "not set". Values compare a
 | `gt`, `gte`, `lt`, `lte` | is a number compared with `value` |
 | `is_set` / `is_not_set` | has a non-null value / hasn't |
 
+A pattern filter without patterns (`"value": []`, `null` or missing) matches every row, as in PostHog, except that
+PostHog writes an empty list into its `ILIKE` pattern as `[]`: `icontains` with `[]` matches values that contain the
+text `[]`, and `not_icontains` the others and those not set. Deviation: PostHog also matches every row with `exact`,
+`is_not`, `in`, `not_in`, `gt`, `gte`, `lt` or `lte` and `[]` or no value; Oxtrail reads `exact` and `in` without a
+value as not set, `is_not` and `not_in` as set, and refuses the comparisons.
+
 Other operators answer 400. `filterTestAccounts` is accepted and filters nothing: there are no test-account filters yet.
 Deviation: a `regex` or `not_regex` pattern over 1 KiB (1,024 bytes), or patterns over 4 KiB (4,096 bytes) together
 in one request's filters (one query's, for each insight a dashboard computes), are refused wherever filters are taken,
@@ -89,7 +96,8 @@ with the route's own 400 (queries, the events list, logs, recordings and their c
 `query_status` error, since Turso compiles each pattern again for every row it tests; PostHog takes any length RE2
 compiles. A pattern that doesn't compile is refused the same way with PostHog's `Invalid regular expression: '…'`, but
 Oxtrail compiles it with Rust's `regex`, as Turso does, not RE2, so a few compile in only one of them: `a{1001}` and
-`\<` in Rust's only, `\C`, `\Q…\E` and `[[]` in RE2's only.
+`\<` in Rust's only, `\C`, `\Q…\E` and `[[]` in RE2's only. On a column of `web_views` (§10), a pattern is tested
+once per distinct value of the range instead of once per row.
 
 ## 5. Breakdowns
 
@@ -114,7 +122,34 @@ Oxtrail compiles it with Rust's `regex`, as Turso does, not RE2, so a few compil
 - `compareFilter.compare: true` adds a previous-period row after all current ones. The previous period has the
   same length and ends at `date_from` (times aligned to the current period); for `-7d`, `-14d`… by day without a
   relative `date_to`, PostHog starts it a day later, so the two share a day. `compare_to: "-1w"` (any relative
-  date, from `date_from`) sets its start instead.
+  date, from `date_from`) sets its start instead. `display: "Metric"` compares too, unless `metricShowChange` is
+  false, `metricSummary` is `latest` or `date_from` is `all`.
+- Formulas: `trendsFilter.formulaNodes` (`[{formula, custom_name}]`), else one node per `formulas`, else `formula`.
+  The letters `A` to `Z` (either case) are the series in query order, and a formula is arithmetic between them as
+  Python reads it: `+ - * / % **`, unary `+` and `-`, brackets, and number literals (`2`, `0.5`, `1_000`, `1e3`,
+  `0x10`). Whole numbers stay whole except through `/`, `%` takes the divisor's sign, and a division or `%` by zero, or
+  zero to a negative power, is 0. Anything else answers 400 with PostHog's message: another letter (`Formula references
+  series C, but only 2 series are defined (A, B)`), a function (`… not SUM(). …`), `//`, `@`, bit operators, `~`,
+  comparisons, `and`, `or`, `not`, strings and other constants, lists and the like; so does a formula that isn't one
+  Python expression (an error inside PostHog). As in PostHog, a formula is only checked when it computes a row, so a
+  breakdown without values answers `[]`.
+- A formula's rows replace the series' rows, formula by formula (`order` is its index). Each is series A's row with
+  `data` the formula per bucket, `count` the formula over each series' sum of `data` (a float), `label` its
+  `custom_name` or `Formula (<formula>)`, and `custom_name` its own or null; with a total display, `aggregated_value`
+  is the formula over the series' totals (a float), `data` null and `count` 0. With a breakdown, a formula has a row
+  per value of any series, a series without it counting zeros (the row is then PostHog's stand-in: `aggregated_value:
+  0`, `compare_label` null without comparison, and `days` and `labels` of a series that has it), sorted highest first
+  by Other last and the null value before it, then `aggregated_value` (else the sum of `data`), `count`, `data` and
+  the value. With comparison, a formula's current rows come before its previous ones, each by `count`, highest first.
+  With a breakdown and two or more series, the series share their top `breakdown_limit` values, ranked by the events
+  each series matches (as `total`, over a weekly or monthly active window) summed across series, so no series puts into
+  Other a value another shows; every row then has `breakdown_event_count`, and an Other row
+  `breakdown_other_values_count`. `breakdown_hide_other_aggregation` drops a formula's Other rows; `hasMore` says one
+  existed.
+- Other `trendsFilter` fields are read for drawing only and accepted. Two that change numbers in PostHog are not
+  implemented: the `Metric` display's `count` over the whole range (PostHog computes it as `BoldNumber` for formulas
+  and for maths that don't add up; here it is the sum of `data`), and the `BoxPlot` and `SlopeGraph` displays, which
+  are time series here, with `boxplot_data` null.
 
 ## 7. The response
 
@@ -131,9 +166,9 @@ Oxtrail compiles it with Rust's `regex`, as Turso does, not RE2, so a few compil
  "used_data_warehouse_sources": null, "warehouse_suggestions": null}
 ```
 
-- Rows: series in query order (`order` is the series' index); with comparison every current row comes first, each
-  with `"compare": true, "compare_label": "current"|"previous"`. Without a breakdown, every series has exactly one
-  row, zeros included.
+- Rows: series in query order (`order` is the series' index; formulas, §6); with comparison every current row
+  comes first, each with `"compare": true, "compare_label": "current"|"previous"`. Without a breakdown, every series
+  has exactly one row, zeros included.
 - `data`: integers for counts, floats for property maths. `count`: their sum as a float, or the last value when
   cumulative. `custom_name`: `custom_name`, else `name` when it differs from `event`, else null.
 - `days`: `2026-12-01`, or `2026-12-01 14:00:00` by hour or minute. `labels`: `1-Dec-2026` by day, `1-Dec 14:00` by
@@ -145,7 +180,7 @@ Oxtrail compiles it with Rust's `regex`, as Turso does, not RE2, so a few compil
 - Not produced: `hogql` text, `query_metadata`, timings, and the `formatted_results` text PostHog adds for its MCP
   server (built in its proprietary `ee/`); the MCP server falls back to the raw results without it.
 
-## 7. `FunnelsQuery`
+## 8. `FunnelsQuery`
 
 Taken from PostHog's funnel runner (`…/hogql_queries/funnels/`) and its matching code (`funnel-udf/`, Rust, MIT).
 
@@ -166,6 +201,11 @@ Taken from PostHog's funnel runner (`…/hogql_queries/funnels/`) and its matchi
   isn't the next step breaks the attempt. Unordered: the most distinct steps seen within one window, any order;
   step `k` is "completed k+1 steps". An exclusion event between an attempt's `from` and `to` steps, within its
   window, spoils that attempt; an actor whose furthest attempt is spoiled leaves the funnel.
+- An ordered or unordered funnel of persons whose steps and exclusions all name an event reads a `$pageview` or
+  `$screen` step from `web_views` (§10) when its events would be read with their JSON (a breakdown or an event
+  property filter) and that table holds all of it, by §3's rules; other events still come from the events. The answer
+  is the same, except that a filter compares a value's first 2 KiB; a breakdown value the table may have cut is read
+  from its event. Strict, group and session funnels, and every funnel while a fill adds rows, read only the events.
 - Breakdowns: the single form only (`breakdown`, a property name or a list of them, and `breakdown_type` `event`,
   `person`, or `group` with `breakdown_group_type_index`); `breakdowns` is ignored, as PostHog does. A value is a list of texts, `""` when missing, attributed
   from the actor's first (or last) event carrying one. Groups rank by the last step's count, then the one before,
@@ -181,7 +221,7 @@ Taken from PostHog's funnel runner (`…/hogql_queries/funnels/`) and its matchi
 - Envelope: no `hasMore`, `action_names` or `boxplot_data`; `error` null; `total_median_conversion_time` over
   everyone who finished.
 
-## 8. `RetentionQuery`
+## 9. `RetentionQuery`
 
 Taken from PostHog's retention runner (`…/hogql_queries/retention/`).
 
@@ -206,7 +246,7 @@ Taken from PostHog's retention runner (`…/hogql_queries/retention/`).
   values each, counts as floats. With a breakdown, a block of rows per value.
 - Envelope: as funnels without `total_median_conversion_time`; `resolved_date_range` is the cohorts' span.
 
-## 9. Web analytics: `WebOverviewQuery` and `WebStatsTableQuery`
+## 10. Web analytics: `WebOverviewQuery` and `WebStatsTableQuery`
 
 Taken from PostHog's web analytics runners (`products/web_analytics/backend/hogql_queries/`) and its sessions table
 (`posthog/hogql/database/schema/sessions_v2.py`).
@@ -251,7 +291,7 @@ Taken from PostHog's web analytics runners (`products/web_analytics/backend/hogq
   `limit`, `offset` and `types` in the answer.
 - Envelope: also `dateFrom`, `dateTo` (`2026-12-01 00:00:00`), `samplingRate` null, `preComputeStrategy` `live`.
 
-## 10. Web vitals: `WebVitalsQuery` and `WebVitalsPathBreakdownQuery`
+## 11. Web vitals: `WebVitalsQuery` and `WebVitalsPathBreakdownQuery`
 
 Taken from PostHog's web vitals runners (`products/web_analytics/backend/hogql_queries/web_vitals_*.py`), its query
 schema and the web analytics scene (`frontend/src/scenes/web-analytics/webAnalyticsLogic.tsx`).
@@ -270,4 +310,4 @@ schema and the web analytics scene (`frontend/src/scenes/web-analytics/webAnalyt
   of `{path, value, count}` with `value <= good` good, `value <= poor` needing improvement, the rest poor, sorted worst
   first then by path, at most 20 per band. `doPathCleaning` and `useWebAnalyticsPrecompute` are accepted and change
   nothing (Oxtrail has no path cleaning rules). The envelope adds `preComputeStrategy: "live"` and
-  `preComputeIneligibleReason: null`, as §9.
+  `preComputeIneligibleReason: null`, as §10.

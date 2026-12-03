@@ -9,6 +9,7 @@ use toasty::stmt::Type;
 
 use super::dates::{self, DateRangeInput, Interval, Range, bucket_sql};
 use super::filters::{ACTOR, NULL_VALUE, OTHER_VALUE, Sql, group_key, number_of_json, read_once};
+use super::formula::{self, Formula, FormulaNode};
 use super::web::view_column;
 use super::{Answer, Failure, QueryError};
 use crate::api::rows::Row;
@@ -16,6 +17,8 @@ use crate::api::rows::Row;
 /// Most buckets one chart may have.
 const MAX_BUCKETS: usize = 50_000;
 const DEFAULT_BREAKDOWN_LIMIT: usize = 25;
+/// The largest `breakdown_limit` whose values the series of a formula share.
+const MAX_SHARED_BREAKDOWN_VALUES: usize = 10_000;
 const DAY_MS: i64 = 86_400_000;
 /// `date_from: "all"` never reaches before this (PostHog's 1980 floor).
 const EARLIEST_MS: i64 = 315_532_800_000;
@@ -68,6 +71,32 @@ pub struct TrendsFilter {
     pub display: Option<String>,
     #[serde(rename = "smoothingIntervals", default)]
     pub smoothing_intervals: Option<usize>,
+    #[serde(default)]
+    pub formula: Option<String>,
+    #[serde(default)]
+    pub formulas: Option<Vec<String>>,
+    #[serde(rename = "formulaNodes", default)]
+    pub formula_nodes: Option<Vec<FormulaNode>>,
+    #[serde(rename = "metricShowChange", default)]
+    pub metric_show_change: Option<bool>,
+    #[serde(rename = "metricSummary", default)]
+    pub metric_summary: Option<String>,
+}
+
+impl TrendsFilter {
+    /// `formulaNodes`, else one node per `formulas`, else `formula`: PostHog's order.
+    fn formula_nodes(&self) -> Vec<FormulaNode> {
+        let node = |formula: &String| FormulaNode {
+            formula: formula.clone(),
+            custom_name: None,
+        };
+        match (&self.formula_nodes, &self.formulas, &self.formula) {
+            (Some(nodes), ..) if !nodes.is_empty() => nodes.clone(),
+            (_, Some(formulas), _) if !formulas.is_empty() => formulas.iter().map(node).collect(),
+            (.., Some(formula)) if !formula.is_empty() => vec![node(formula)],
+            _ => Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -253,7 +282,22 @@ pub async fn run(
     } else {
         Interval::parse(query.interval.as_deref())?
     };
-    let breakdowns = parse_breakdowns(query.breakdown_filter.as_ref())?;
+    let mut breakdowns = parse_breakdowns(query.breakdown_filter.as_ref())?;
+    let formulas: Vec<Formula> = query
+        .trends_filter
+        .as_ref()
+        .map(TrendsFilter::formula_nodes)
+        .unwrap_or_default()
+        .iter()
+        .map(Formula::new)
+        .collect();
+    // A formula reads Other rows too; PostHog hides them from its answer afterwards.
+    let hide_other = breakdowns.hide_other;
+    breakdowns.hide_other &= formulas.is_empty();
+    let shared = !formulas.is_empty()
+        && series.len() > 1
+        && !breakdowns.items.is_empty()
+        && breakdowns.limit <= MAX_SHARED_BREAKDOWN_VALUES;
     let input = query.date_range.clone().unwrap_or_default();
     let earliest = if input.date_from.as_deref() == Some("all") {
         let events: Vec<Option<String>> =
@@ -263,9 +307,16 @@ pub async fn run(
         None
     };
     let range = Range::new(&input, interval, now, earliest);
+    let filter = query.trends_filter.as_ref();
+    // PostHog's Metric display compares with the previous period unless its change isn't shown.
+    let metric_compare = display == "Metric"
+        && filter.and_then(|filter| filter.metric_show_change) != Some(false)
+        && filter.and_then(|filter| filter.metric_summary.as_deref()) != Some("latest")
+        && input.date_from.as_deref() != Some("all");
     let compare = query.compare_filter.as_ref();
-    let previous = match compare {
-        Some(filter) if filter.compare == Some(true) => Some(match &filter.compare_to {
+    let compared = compare.is_some_and(|filter| filter.compare == Some(true)) || metric_compare;
+    let previous = compared.then(
+        || match compare.and_then(|filter| filter.compare_to.as_ref()) {
             Some(offset) => {
                 let from = dates::parse(offset, &range.from, false).time;
                 let length = range.from.duration_until(&range.to);
@@ -280,11 +331,10 @@ pub async fn run(
                 }
             }
             None => range.previous(),
-        }),
-        _ => None,
-    };
+        },
+    );
 
-    let mut results = Vec::new();
+    let mut lines: Vec<Vec<Map<String, Value>>> = Vec::new();
     let mut has_more = false;
     let periods: Vec<(&Range, Option<&str>)> = match &previous {
         Some(previous) => vec![(&range, Some("current")), (previous, Some("previous"))],
@@ -304,6 +354,11 @@ pub async fn run(
                 quantiles(db, project, query, &members, &breakdowns, period, width).await?;
             quantile_values.extend(group.into_iter().zip(answers));
         }
+        let ranking = if shared {
+            Some(Ranking::new(&reader, query, &series, &breakdowns, period, total_value).await?)
+        } else {
+            None
+        };
         for (order, one) in series.iter().enumerate() {
             let mut values = if let Some(values) = quantile_values.remove(&order) {
                 values
@@ -312,8 +367,12 @@ pub async fn run(
             } else {
                 series_values(&reader, query, one, &breakdowns, period, &buckets).await?
             };
-            let (kept, other) = rank(&mut values, &breakdowns, one.math);
+            let (kept, other) = match &ranking {
+                Some(ranking) => ranking.rank(&mut values, &breakdowns, one.math),
+                None => rank(&mut values, &breakdowns, one.math),
+            };
             has_more |= other;
+            let mut rows = Vec::new();
             for (key, data) in kept {
                 let mut row = Map::new();
                 if total_value {
@@ -384,13 +443,47 @@ pub async fn run(
                         json!(parts.first())
                     };
                     row.insert("breakdown_value".into(), value);
+                    if let Some(ranking) = &ranking {
+                        ranking.describe(parts, &mut row);
+                    }
                 }
                 row.insert("order".into(), json!(order));
                 row.insert("custom_name".into(), json!(one.custom_name));
-                results.push(Value::Object(row));
+                rows.push(row);
             }
+            lines.push(rows);
         }
     }
+    let results: Vec<Value> = if formulas.is_empty() {
+        lines.into_iter().flatten().map(Value::Object).collect()
+    } else {
+        let by = if !breakdowns.items.is_empty() {
+            Some("breakdown_value")
+        } else {
+            previous.is_some().then_some("compare_label")
+        };
+        let mut rows = Vec::new();
+        for (order, formula) in formulas.iter().enumerate() {
+            for period in lines.chunks(series.len()) {
+                let computed =
+                    formula::apply(formula, period, by, previous.is_some(), total_value)?;
+                for mut row in computed {
+                    row.insert("order".into(), json!(order));
+                    rows.push(row);
+                }
+            }
+        }
+        let other = |row: &Map<String, Value>| match row.get("breakdown_value") {
+            Some(Value::String(value)) => value == OTHER_VALUE,
+            Some(Value::Array(parts)) => parts.iter().any(|part| part == OTHER_VALUE),
+            _ => false,
+        };
+        has_more = rows.iter().any(other);
+        if hide_other {
+            rows.retain(|row| !other(row));
+        }
+        rows.into_iter().map(Value::Object).collect()
+    };
     let mut extra = Map::new();
     extra.insert("hasMore".into(), json!(has_more));
     extra.insert("action_names".into(), json!({}));
@@ -602,7 +695,7 @@ impl Table {
 
 /// Whether a `web_views` column answers a filter as the event's JSON does: it keeps reals to 15 digits, and its
 /// `$pathname` holds `''` as not set.
-fn stored_filter(key: &str, operator: &str, values: &[String]) -> bool {
+pub(super) fn stored_filter(key: &str, operator: &str, values: &[String]) -> bool {
     let empty = values.iter().any(String::is_empty);
     match operator {
         "gt" | "gte" | "lt" | "lte" => false,
@@ -674,10 +767,11 @@ fn source(
     (lower, upper): (i64, i64),
     table: Table,
 ) -> Result<Source, QueryError> {
+    let (from, to) = (sql.binds.int(lower), sql.binds.int(upper));
     let mut conditions = vec![
         "e.project_id = ?1".to_owned(),
-        format!("e.timestamp_ms >= {}", sql.binds.int(lower)),
-        format!("e.timestamp_ms <= {}", sql.binds.int(upper)),
+        format!("e.timestamp_ms >= {from}"),
+        format!("e.timestamp_ms <= {to}"),
     ];
     match table {
         Table::Events => {
@@ -686,9 +780,17 @@ fn source(
             }
         }
         Table::Views { screen } => {
+            let screen = i64::from(screen);
             sql.columns = Some(|key| view_column("e", key));
             sql.stored_filter = Some(stored_filter);
-            conditions.push(format!("e.screen = {}", i64::from(screen)));
+            sql.values_from = Some((
+                |key| view_column("x", key),
+                format!(
+                    "web_views x WHERE x.project_id = ?1 AND x.screen = {screen} \
+                     AND x.timestamp_ms >= {from} AND x.timestamp_ms <= {to}"
+                ),
+            ));
+            conditions.push(format!("e.screen = {screen}"));
         }
     }
     // Group maths leave out events without a group of that type.
@@ -742,9 +844,13 @@ fn aggregate_sql(sql: &mut Sql, series: &Series, table: Table) -> Result<String,
         Math::Dau | Math::WeeklyActive | Math::MonthlyActive | Math::UniqueGroup => {
             format!("count(DISTINCT {})", series.actor())
         }
-        Math::UniqueSession if table != Table::Events => "count(DISTINCT e.session_id)".to_owned(),
+        // PostHog's `$session_id` is a non-null text: not set and `''` are one session, `5` and `"5"` too.
+        Math::UniqueSession if table != Table::Events => {
+            "count(DISTINCT COALESCE(e.session_id, ''))".to_owned()
+        }
         Math::UniqueSession => {
-            "count(DISTINCT json_extract(e.properties, '$.\"$session_id\"'))".to_owned()
+            "count(DISTINCT COALESCE(CAST(json_extract(e.properties, '$.\"$session_id\"') AS TEXT), ''))"
+                .to_owned()
         }
         Math::Sum => format!("COALESCE(sum({value}), 0)"),
         Math::Avg => format!("COALESCE(avg({value}), 0)"),
@@ -1183,26 +1289,159 @@ fn rank(values: &mut Values, breakdowns: &Breakdowns, math: Math) -> (Vec<(Key, 
         .into_iter()
         .map(|(key, data)| (Some(key), data))
         .collect();
+    let rest: Vec<Vec<f64>> = rest.into_iter().map(|(_, data)| data).collect();
     let has_other = !rest.is_empty();
     if has_other && !breakdowns.hide_other {
-        let width = rest[0].1.len();
-        let data = (0..width)
-            .map(|at| {
-                let column = rest.iter().map(|(_, data)| data[at]);
-                match math {
-                    Math::Min => column.fold(f64::INFINITY, f64::min),
-                    Math::Max => column.fold(f64::NEG_INFINITY, f64::max),
-                    Math::Avg | Math::Quantile(_) => column.sum::<f64>() / rest.len() as f64,
-                    _ => column.sum(),
-                }
-            })
-            .collect();
-        rows.push((
-            Some(vec![OTHER_VALUE.to_owned(); breakdowns.items.len()]),
-            data,
-        ));
+        rows.push(other_row(&rest, breakdowns, math));
     }
     (rows, has_other)
+}
+
+/// The Other row of the values a breakdown limit leaves out.
+fn other_row(rest: &[Vec<f64>], breakdowns: &Breakdowns, math: Math) -> (Key, Vec<f64>) {
+    let width = rest[0].len();
+    let data = (0..width)
+        .map(|at| {
+            let column = rest.iter().map(|data| data[at]);
+            match math {
+                Math::Min => column.fold(f64::INFINITY, f64::min),
+                Math::Max => column.fold(f64::NEG_INFINITY, f64::max),
+                Math::Avg | Math::Quantile(_) => column.sum::<f64>() / rest.len() as f64,
+                _ => column.sum(),
+            }
+        })
+        .collect();
+    (
+        Some(vec![OTHER_VALUE.to_owned(); breakdowns.items.len()]),
+        data,
+    )
+}
+
+/// PostHog's shared breakdown values: a formula over several series keeps, per period, the `limit` values with the
+/// most events across them, so no series puts into Other a value another shows.
+struct Ranking {
+    events: HashMap<Vec<String>, i64>,
+    other_values: usize,
+    other_events: i64,
+}
+
+impl Ranking {
+    async fn new(
+        reader: &Reader<'_>,
+        query: &TrendsQuery,
+        series: &[Series],
+        breakdowns: &Breakdowns,
+        period: &Range,
+        total_value: bool,
+    ) -> Result<Self, Failure> {
+        let columns = breakdowns.items.len();
+        let mut totals: HashMap<Vec<String>, f64> = HashMap::new();
+        for one in series {
+            let counted = Series {
+                event: one.event.clone(),
+                label: String::new(),
+                custom_name: None,
+                math: Math::Total,
+                math_property: None,
+                group: one.group,
+                properties: one.properties.clone(),
+            };
+            let (mut lower, upper) = period.millis();
+            let window = if total_value {
+                one.math.window_days().map(|days| (upper, days))
+            } else {
+                active_math(one.math, period.interval)
+                    .window_days()
+                    .map(|days| (lower, days))
+            };
+            if let Some((end, days)) = window {
+                lower = end - days * DAY_MS;
+            }
+            let (sql, statement) = reader.statement(&counted, |table| {
+                let mut sql = Sql::new(reader.project);
+                let source = source(&mut sql, query, &counted, breakdowns, (lower, upper), table)?;
+                let select = select_list(&["CAST(count(*) AS REAL)".to_owned()], &source.columns);
+                let group: Vec<String> = (2..=columns + 1).map(|n| n.to_string()).collect();
+                let statement = format!(
+                    "SELECT {select} {} GROUP BY {}",
+                    source.from(false),
+                    group.join(", ")
+                );
+                Ok((sql, statement))
+            })?;
+            let rows = sql
+                .binds
+                .query(reader.db, &statement, &types(&[Type::F64], columns))
+                .await?;
+            for row in &rows {
+                *totals.entry(key_of(row, 1, columns)).or_default() += row.float(0).unwrap_or(0.0);
+            }
+        }
+        let class = |key: &[String]| {
+            let has = |label: &str| key.iter().any(|part| part == label);
+            if has(OTHER_VALUE) {
+                2
+            } else {
+                u8::from(has(NULL_VALUE))
+            }
+        };
+        let mut entries: Vec<(Vec<String>, f64)> = totals.into_iter().collect();
+        entries.sort_by(|(a_key, a), (b_key, b)| {
+            class(a_key)
+                .cmp(&class(b_key))
+                .then(b.total_cmp(a))
+                .then(a_key.cmp(b_key))
+        });
+        let all: f64 = entries.iter().map(|(_, events)| events).sum();
+        let other_values = entries.len().saturating_sub(breakdowns.limit);
+        entries.truncate(breakdowns.limit);
+        let kept: f64 = entries.iter().map(|(_, events)| events).sum();
+        Ok(Self {
+            events: entries
+                .into_iter()
+                .map(|(key, events)| (key, events as i64))
+                .collect(),
+            other_values,
+            other_events: (all - kept) as i64,
+        })
+    }
+
+    /// One series' rows: the ranked values it has, the rest merged into Other.
+    fn rank(
+        &self,
+        values: &mut Values,
+        breakdowns: &Breakdowns,
+        math: Math,
+    ) -> (Vec<(Key, Vec<f64>)>, bool) {
+        let mut rows = Vec::new();
+        let mut rest = Vec::new();
+        for (key, data) in std::mem::take(values) {
+            if self.events.contains_key(&key) {
+                rows.push((Some(key), data));
+            } else {
+                rest.push(data);
+            }
+        }
+        let has_other = !rest.is_empty();
+        if has_other {
+            rows.push(other_row(&rest, breakdowns, math));
+        }
+        (rows, has_other)
+    }
+
+    /// `breakdown_event_count`, and on Other `breakdown_other_values_count`, as PostHog adds them.
+    fn describe(&self, key: &[String], row: &mut Map<String, Value>) {
+        if key.iter().any(|part| part == OTHER_VALUE) {
+            row.insert("breakdown_event_count".into(), json!(self.other_events));
+            row.insert(
+                "breakdown_other_values_count".into(),
+                json!(self.other_values),
+            );
+        } else {
+            let events = self.events.get(key).copied().unwrap_or(0);
+            row.insert("breakdown_event_count".into(), json!(events));
+        }
+    }
 }
 
 fn select_list(first: &[String], columns: &[String]) -> String {
@@ -1287,14 +1526,16 @@ pub(super) async fn earliest(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::intake::writer::{EventWriter, NewEvent};
     use crate::web::Fill;
 
     /// 2026-01-01T00:00:00Z.
-    const T0: i64 = 1_767_225_600_000;
-    const HOUR: i64 = 3_600_000;
+    pub(in crate::query) const T0: i64 = 1_767_225_600_000;
+    pub(in crate::query) const HOUR: i64 = 3_600_000;
+    /// The plan step of a `web_views` read that seeks its screen index.
+    pub(in crate::query) const SCREEN_SEEK: &str = "SEARCH e USING INDEX index_web_views_by_project_id_and_screen_and_timestamp_ms (project_id=? AND screen=? AND timestamp_ms>=?";
 
     /// Weekly and monthly actives match the rule they replace: per bucket start t, the actors with an event in
     /// (t - window, t], by day, hour or minute, with persons merged or groups counted, per breakdown value and period.
@@ -1579,7 +1820,7 @@ mod tests {
     }
 
     /// Stores `events` (name, distinct ID, properties, ms) through the writer, which adds their web rows.
-    async fn store(
+    pub(in crate::query) async fn store(
         db: &toasty::Db,
         project: uuid::Uuid,
         events: Vec<(String, String, Value, i64)>,
@@ -1612,8 +1853,18 @@ mod tests {
     /// `query`'s results and extra fields, or its error, as JSON.
     async fn answer(db: &toasty::Db, fill: &Fill, project: uuid::Uuid, query: &Value) -> Value {
         let now = ZonedDateTime::now().with_time_zone(jiff::tz::TimeZone::UTC);
+        answer_at(db, fill, project, query, &now).await
+    }
+
+    async fn answer_at(
+        db: &toasty::Db,
+        fill: &Fill,
+        project: uuid::Uuid,
+        query: &Value,
+        now: &ZonedDateTime,
+    ) -> Value {
         let parsed: TrendsQuery = serde_json::from_value(query.clone()).unwrap();
-        match run(db, fill, project, &parsed, &now).await {
+        match run(db, fill, project, &parsed, now).await {
             Ok(answer) => json!({ "results": answer.results, "extra": answer.extra }),
             Err(Failure::Invalid(error)) => json!({ "invalid": error.0 }),
             Err(Failure::Database(error)) => json!({ "database": error.to_string() }),
@@ -1622,7 +1873,7 @@ mod tests {
     }
 
     /// A fill that says stored views lack their rows, so every series reads `events`.
-    fn behind() -> Fill {
+    pub(in crate::query) fn behind() -> Fill {
         let fill = Fill::default();
         fill.fall_behind();
         fill
@@ -1648,10 +1899,10 @@ mod tests {
     }
 
     /// A seeded generator, so a failing case can be run again.
-    struct Dice(u64);
+    pub(in crate::query) struct Dice(pub(in crate::query) u64);
 
     impl Dice {
-        fn below(&mut self, n: usize) -> usize {
+        pub(in crate::query) fn below(&mut self, n: usize) -> usize {
             self.0 = self
                 .0
                 .wrapping_mul(6_364_136_223_846_793_005)
@@ -1659,13 +1910,13 @@ mod tests {
             ((self.0 >> 33) % n as u64) as usize
         }
 
-        fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        pub(in crate::query) fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
             &items[self.below(items.len())]
         }
     }
 
     /// The event properties `web_views` has a column for.
-    const VIEW_KEYS: [&str; 12] = [
+    pub(crate) const VIEW_KEYS: [&str; 12] = [
         "$pathname",
         "$host",
         "$referring_domain",
@@ -1688,7 +1939,7 @@ mod tests {
     ];
 
     /// Property values whose text a view must keep as the event's JSON reads it; `None` leaves the key out.
-    fn mean_values() -> Vec<Option<Value>> {
+    pub(crate) fn mean_values() -> Vec<Option<Value>> {
         let mut values: Vec<Option<Value>> = [
             json!(null),
             json!(""),
@@ -1704,6 +1955,10 @@ mod tests {
             json!(-0.0),
             json!(5e-324),
             json!(12_345_678_901_234_567_890_u64),
+            json!(1.5e14),
+            json!(123_456_789_012_345.6),
+            json!(1.234_567_890_123_455),
+            json!(-9.876_543_210_987_655e-5),
             json!(true),
             json!(false),
             json!({ "a": [1, "é", null, 2.50], "b": {} }),
@@ -1726,7 +1981,7 @@ mod tests {
     }
 
     /// Filters on `key`, every operator with values that match some events, none, `''` and lists.
-    fn operations() -> Vec<(&'static str, Value)> {
+    pub(in crate::query) fn operations() -> Vec<(&'static str, Value)> {
         vec![
             ("exact", json!("Chrome")),
             ("exact", json!(["", "12"])),
@@ -1754,7 +2009,7 @@ mod tests {
         ]
     }
 
-    fn filter(key: &str, operator: &str, value: &Value) -> Value {
+    pub(in crate::query) fn filter(key: &str, operator: &str, value: &Value) -> Value {
         let mut filter = json!({ "key": key, "operator": operator, "type": "event" });
         if !value.is_null() {
             filter["value"] = value.clone();
@@ -1764,7 +2019,8 @@ mod tests {
 
     /// A series that reads `web_views` answers as it does from `events`, value for value: over generated events with
     /// mean property values, merged persons, sessions with and without IDs and times at bucket edges, for every column
-    /// key under every operator and as a breakdown, every math it reads there, and mixed queries.
+    /// key under every operator and as a breakdown, every math it reads there, mixed queries, relative ranges and
+    /// compared periods, and beside another project with the same events.
     #[tokio::test]
     async fn series_answer_the_same_from_views_as_from_events() {
         let db = crate::db::open("turso::memory:").await.unwrap();
@@ -1775,6 +2031,8 @@ mod tests {
             (1..=24).map(|n| Some(json!(format!("s{n}")))).collect();
         sessions.extend([
             Some(json!(7)),
+            Some(json!("7")),
+            Some(json!("")),
             Some(json!(8.5)),
             Some(json!(true)),
             Some(json!({ "x": 1 })),
@@ -1854,7 +2112,7 @@ mod tests {
                 at,
             ));
         }
-        store(&db, project, sent).await;
+        store(&db, project, sent.clone()).await;
 
         let ranges = [
             ("2025-12-20", "2026-01-31", "day"),
@@ -1968,12 +2226,55 @@ mod tests {
             }
             cases.push(case);
         }
+        // `total` and `unique_session` ignore `math_group_type_index`, so they read `web_views`.
+        for math in ["total", "unique_session"] {
+            let series = json!([{ "kind": "EventsNode", "event": "$pageview", "math": math,
+                                  "math_group_type_index": 0 }]);
+            let mut case = query(series, ranges[0]);
+            case["breakdownFilter"] = json!({ "breakdown": "$browser" });
+            assert!(routed(project, &case), "{case}");
+            cases.push(case);
+        }
+        let now = ZonedDateTime::now().with_time_zone(jiff::tz::TimeZone::UTC);
+        let mut cases: Vec<(Value, ZonedDateTime)> =
+            cases.into_iter().map(|case| (case, now.clone())).collect();
+        // Relative ranges, `compare_to` and smoothing, at a fixed moment inside the events.
+        let inside = jiff::Timestamp::from_millisecond(T0 + 20 * day + 13 * HOUR + 17 * 60_000)
+            .unwrap()
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC);
+        let relative = [
+            ("-7d", "day"),
+            ("-30d", "day"),
+            ("-24h", "hour"),
+            ("mStart", "day"),
+            ("-1dStart", "hour"),
+            ("-90d", "week"),
+        ];
+        for n in 0..36 {
+            let (from, interval) = *dice.pick(&relative);
+            let event = if n % 3 == 0 { "$screen" } else { "$pageview" };
+            let mut case = json!({ "kind": "TrendsQuery", "interval": interval, "dateRange": { "date_from": from },
+                "series": [{ "kind": "EventsNode", "event": event, "math": dice.pick(&COUNTS) }],
+                "trendsFilter": { "smoothingIntervals": dice.pick(&[1, 3, 7]) } });
+            if n % 2 == 0 {
+                case["breakdownFilter"] = json!({ "breakdown": dice.pick(&VIEW_KEYS) });
+            } else {
+                case["properties"] = json!([filters(&mut dice)]);
+            }
+            case["compareFilter"] = match (n / 3) % 3 {
+                0 => Value::Null,
+                1 => json!({ "compare": true }),
+                _ => json!({ "compare": true, "compare_to": dice.pick(&["-7d", "-14d", "-1m"]) }),
+            };
+            cases.push((case, inside.clone()));
+        }
 
         let (stale, current) = (behind(), Fill::default());
         let (mut views, mut counted) = (0, 0);
-        for case in &cases {
-            let from_events = answer(&db, &stale, project, case).await;
-            let from_views = answer(&db, &current, project, case).await;
+        let mut answers = Vec::new();
+        for (case, now) in &cases {
+            let from_events = answer_at(&db, &stale, project, case, now).await;
+            let from_views = answer_at(&db, &current, project, case, now).await;
             assert_eq!(from_views, from_events, "{case}");
             if routed(project, case) {
                 views += 1;
@@ -1985,11 +2286,23 @@ mod tests {
                 if figures.any(|figure| figure.as_f64().is_some_and(|figure| figure != 0.0)) {
                     counted += 1;
                 }
+                drop(figures);
+                answers.push((case, now, from_views));
             }
         }
         // Most cases read `web_views`, and most of those count something.
         assert!(views * 10 > cases.len() * 6, "{views} of {}", cases.len());
         assert!(counted * 10 > views * 8, "{counted} of {views}");
+
+        // Another project with the same events leaves every answer as it was, and answers the same for itself.
+        let other = uuid::Uuid::now_v7();
+        store(&db, other, sent).await;
+        for (case, now, answered) in answers.iter().step_by(3) {
+            for project in [project, other] {
+                let again = answer_at(&db, &current, project, case, now).await;
+                assert_eq!(&again, answered, "{case}");
+            }
+        }
     }
 
     /// Which series read `web_views`: counts, users and sessions of `$pageview` and `$screen` that read event
@@ -2136,7 +2449,7 @@ mod tests {
     }
 
     /// Where `web_views` holds something else than the event, a series read there answers so (docs/compat/query.md
-    /// §3): a `$session_id` that is `''` or over 200 bytes is no session, and is its text; a filter reads 2 KiB.
+    /// §3): a `$session_id` over 200 bytes is the empty session; a filter reads 2 KiB.
     #[tokio::test]
     async fn views_answer_their_documented_differences() {
         let db = crate::db::open("turso::memory:").await.unwrap();
@@ -2191,9 +2504,10 @@ mod tests {
             }
         };
         let sessions = both(query("unique_session", Value::Null, Value::Null)).await;
+        // Events: `''` (with not set), the 201 bytes, `5` (with `"5"`), `s1`; views lose the 201 bytes to `''`.
         assert_eq!(
             sessions,
-            (vec![(Value::Null, json!(5))], vec![(Value::Null, json!(2))])
+            (vec![(Value::Null, json!(4))], vec![(Value::Null, json!(3))])
         );
         let cut = both(query(
             "total",
@@ -2219,10 +2533,10 @@ mod tests {
         );
     }
 
-    /// Every statement of a series that reads `web_views` reads it by its `(project_id, timestamp_ms)` index, and
-    /// never `events`.
+    /// Every statement of a `$pageview` or `$screen` series that reads `web_views` seeks its
+    /// `(project_id, screen, timestamp_ms)` index, so it reads only its own kind, and never reads `events`.
     #[tokio::test]
-    async fn series_on_views_read_their_time_index() {
+    async fn series_on_views_seek_their_screen_index() {
         let db = crate::db::open("turso::memory:").await.unwrap();
         let project = uuid::Uuid::now_v7();
         let now = ZonedDateTime::now().with_time_zone(jiff::tz::TimeZone::UTC);
@@ -2231,7 +2545,12 @@ mod tests {
             filter("$device_type", "exact", &json!("Mobile")),
             filter("$pathname", "icontains", &json!("/b")),
         ]);
+        let patterns = json!([
+            filter("$pathname", "regex", &json!("^/p/")),
+            filter("$browser", "not_regex", &json!("^S")),
+        ]);
         let cases = [
+            ("dau", "day", patterns, json!({ "breakdown": "$os" })),
             ("unique_session", "day", Value::Null, Value::Null),
             (
                 "dau",
@@ -2273,9 +2592,10 @@ mod tests {
             ),
         ];
         let mut statements = Vec::new();
-        for (math, interval, properties, breakdown) in cases {
+        for (n, (math, interval, properties, breakdown)) in cases.into_iter().enumerate() {
+            let event = if n % 2 == 0 { "$pageview" } else { "$screen" };
             let query = json!({
-                "kind": "TrendsQuery", "series": [{ "kind": "EventsNode", "event": "$pageview", "math": math }],
+                "kind": "TrendsQuery", "series": [{ "kind": "EventsNode", "event": event, "math": math }],
                 "interval": interval, "properties": properties, "breakdownFilter": breakdown,
             });
             assert!(routed(project, &query), "{query}");
@@ -2301,10 +2621,22 @@ mod tests {
             assert!(statement.contains("FROM web_views e"), "{statement}");
             assert!(!statement.contains("events e"), "{statement}");
             let steps = sql.binds.plan(&db, &statement).await.join("\n");
-            assert!(
-                steps.contains("index_web_views_by_project_id_and_timestamp_ms"),
-                "{statement}\n{steps}"
-            );
+            assert!(steps.contains(SCREEN_SEEK), "{statement}\n{steps}");
+            // A regex runs once per distinct value, read by the same index.
+            if statement.contains("REGEXP") {
+                assert!(!statement.contains("e.path REGEXP"), "{statement}");
+                assert!(
+                    steps.contains("SEARCH x USING INDEX index_web_views_by_project_id_and_screen_and_timestamp_ms"),
+                    "{statement}\n{steps}"
+                );
+                // Each row seeks the matching values; a `LIST SUBQUERY` would scan them on every miss.
+                assert_eq!(
+                    steps.matches("SEARCH m USING INDEX ephemeral_").count(),
+                    statement.matches("REGEXP").count(),
+                    "{statement}\n{steps}"
+                );
+                assert!(!steps.contains("LIST SUBQUERY"), "{statement}\n{steps}");
+            }
             assert!(
                 !steps.contains("events") && !steps.contains("SCAN e"),
                 "{statement}\n{steps}"
@@ -2444,5 +2776,243 @@ mod tests {
         }
         drop(writer);
         task.await.unwrap();
+    }
+
+    /// Views and purchases by browser over 2026-01-01 to 01-03: pageviews Chrome 2, 1, 0 / Safari 1, 0, 0 /
+    /// Firefox 0, 0, 1; purchases Chrome 1, 0, 0 / Edge 0, 2, 0.
+    async fn shop() -> (toasty::Db, uuid::Uuid) {
+        let db = crate::db::open("turso::memory:").await.unwrap();
+        let project = uuid::Uuid::now_v7();
+        let event = |event: &str, browser: &str, day: i64, n: i64| {
+            (
+                event.to_owned(),
+                format!("u{day}{n}"),
+                json!({ "$browser": browser }),
+                T0 + day * 24 * HOUR + (n + 1) * HOUR,
+            )
+        };
+        let events = vec![
+            event("$pageview", "Chrome", 0, 0),
+            event("$pageview", "Chrome", 0, 1),
+            event("$pageview", "Chrome", 1, 0),
+            event("$pageview", "Safari", 0, 2),
+            event("$pageview", "Firefox", 2, 0),
+            event("purchase", "Chrome", 0, 3),
+            event("purchase", "Edge", 1, 1),
+            event("purchase", "Edge", 1, 2),
+        ];
+        store(&db, project, events).await;
+        (db, project)
+    }
+
+    fn two_series(trends_filter: Value) -> Value {
+        json!({ "kind": "TrendsQuery",
+                "series": [{ "kind": "EventsNode", "event": "$pageview" }, { "kind": "EventsNode", "event": "purchase" }],
+                "dateRange": { "date_from": "2026-01-01", "date_to": "2026-01-03" },
+                "trendsFilter": trends_filter })
+    }
+
+    /// Each formula row is series A's row with the formula's data, count, label, custom name and order.
+    #[tokio::test]
+    async fn formulas_answer_per_bucket_as_posthog() {
+        let (db, project) = shop().await;
+        let fill = Fill::default();
+        let plain = answer(&db, &fill, project, &two_series(json!({}))).await;
+        let nodes = json!({ "formulaNodes": [{ "formula": "A / B" }, { "formula": "a+b*2", "custom_name": "Weighted" }] });
+        let answered = answer(&db, &fill, project, &two_series(nodes)).await;
+        let mut first = plain["results"][0].clone();
+        first["data"] = json!([3.0, 0.5, 0]);
+        first["count"] = json!(5.0 / 3.0);
+        first["label"] = json!("Formula (A / B)");
+        first["custom_name"] = Value::Null;
+        let mut second = plain["results"][0].clone();
+        second["data"] = json!([5, 5, 1]);
+        second["count"] = json!(11.0);
+        second["label"] = json!("Weighted");
+        second["custom_name"] = json!("Weighted");
+        second["order"] = json!(1);
+        assert_eq!(answered["results"], json!([first, second]));
+        assert_eq!(answered["extra"]["hasMore"], json!(false));
+        for old in [
+            json!({ "formula": "A / B" }),
+            json!({ "formulas": ["A / B", "a+b*2"], "formula": "A" }),
+        ] {
+            let answered = answer(&db, &fill, project, &two_series(old)).await;
+            assert_eq!(answered["results"][0]["data"], json!([3.0, 0.5, 0]));
+        }
+        let wrong = answer(
+            &db,
+            &fill,
+            project,
+            &two_series(json!({ "formula": "A + C" })),
+        )
+        .await;
+        assert_eq!(
+            wrong["invalid"],
+            json!("Formula references series C, but only 2 series are defined (A, B)")
+        );
+        let mut empty = two_series(json!({ "formula": "A +" }));
+        empty["breakdownFilter"] = json!({ "breakdown": "$browser" });
+        empty["dateRange"] = json!({ "date_from": "2025-01-01", "date_to": "2025-01-03" });
+        assert_eq!(
+            answer(&db, &fill, project, &empty).await["results"],
+            json!([])
+        );
+    }
+
+    /// Per breakdown value, a series without it reads as zeros (PostHog's filler row), and the rows sort by total.
+    #[tokio::test]
+    async fn formulas_answer_per_breakdown_value_as_posthog() {
+        let (db, project) = shop().await;
+        let fill = Fill::default();
+        let mut query = two_series(json!({ "formula": "A - B" }));
+        query["breakdownFilter"] = json!({ "breakdown": "$browser" });
+        let answered = answer(&db, &fill, project, &query).await;
+        let rows = answered["results"].as_array().unwrap();
+        let values: Vec<&Value> = rows.iter().map(|row| &row["breakdown_value"]).collect();
+        assert_eq!(
+            values,
+            [
+                &json!("Chrome"),
+                &json!("Safari"),
+                &json!("Firefox"),
+                &json!("Edge")
+            ]
+        );
+        let pick = |row: &Value, keys: &[&str]| -> Value {
+            keys.iter()
+                .map(|key| (key.to_string(), row[*key].clone()))
+                .collect::<Map<_, _>>()
+                .into()
+        };
+        let keys = ["data", "count", "label", "breakdown_event_count", "order"];
+        assert_eq!(
+            pick(&rows[0], &keys),
+            json!({ "data": [1, 1, 0], "count": 2.0, "label": "Formula (A - B)", "breakdown_event_count": 4, "order": 0 })
+        );
+        assert_eq!(
+            pick(
+                &rows[3],
+                &[
+                    "data",
+                    "count",
+                    "aggregated_value",
+                    "compare_label",
+                    "breakdown_event_count"
+                ]
+            ),
+            json!({ "data": [0, -2, 0], "count": -2.0, "aggregated_value": 0, "compare_label": null, "breakdown_event_count": 2 })
+        );
+        assert_eq!(rows[3]["days"], rows[0]["days"]);
+
+        // The series share their top values by events across both: purchases keep Chrome, not Edge.
+        query["breakdownFilter"]["breakdown_limit"] = json!(1);
+        query["trendsFilter"]["formula"] = json!("A + B");
+        let answered = answer(&db, &fill, project, &query).await;
+        let rows = answered["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            pick(
+                &rows[0],
+                &["breakdown_value", "data", "breakdown_event_count"]
+            ),
+            json!({ "breakdown_value": "Chrome", "data": [3, 1, 0], "breakdown_event_count": 4 })
+        );
+        assert_eq!(
+            pick(
+                &rows[1],
+                &[
+                    "breakdown_value",
+                    "data",
+                    "breakdown_event_count",
+                    "breakdown_other_values_count"
+                ]
+            ),
+            json!({ "breakdown_value": OTHER_VALUE, "data": [1, 2, 1], "breakdown_event_count": 4,
+                    "breakdown_other_values_count": 3 })
+        );
+        assert_eq!(answered["extra"]["hasMore"], json!(true));
+        query["breakdownFilter"]["breakdown_hide_other_aggregation"] = json!(true);
+        let hidden = answer(&db, &fill, project, &query).await;
+        assert_eq!(hidden["results"], json!([rows[0]]));
+        assert_eq!(hidden["extra"]["hasMore"], json!(true));
+    }
+
+    /// With compare, each formula answers the current period, then the previous; a total display one number each.
+    #[tokio::test]
+    async fn formulas_answer_compare_and_totals_as_posthog() {
+        let (db, project) = shop().await;
+        let fill = Fill::default();
+        let mut plain = two_series(json!({ "display": "BoldNumber" }));
+        plain["compareFilter"] = json!({ "compare": true });
+        plain["dateRange"] = json!({ "date_from": "2026-01-02", "date_to": "2026-01-03" });
+        let series = answer(&db, &fill, project, &plain).await["results"].clone();
+        let mut query = plain.clone();
+        query["trendsFilter"]["formulas"] = json!(["A * B", "A - B"]);
+        let answered = answer(&db, &fill, project, &query).await;
+        let total = |label: &str, at: usize| {
+            series
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["compare_label"] == label)
+                .nth(at)
+                .unwrap()["aggregated_value"]
+                .as_f64()
+                .unwrap()
+        };
+        let mut expected = Vec::new();
+        for (order, formula) in [|a: f64, b: f64| a * b, |a: f64, b: f64| a - b]
+            .into_iter()
+            .enumerate()
+        {
+            for label in ["current", "previous"] {
+                expected.push(json!({ "compare_label": label, "order": order, "data": null, "count": 0,
+                                      "aggregated_value": formula(total(label, 0), total(label, 1)) }));
+            }
+        }
+        let rows: Vec<Value> = answered["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                [
+                    "compare_label",
+                    "order",
+                    "data",
+                    "count",
+                    "aggregated_value",
+                ]
+                .iter()
+                .map(|key| (key.to_string(), row[*key].clone()))
+                .collect::<Map<_, _>>()
+                .into()
+            })
+            .collect();
+        assert_eq!(rows, expected);
+        assert_ne!(total("current", 0) * total("current", 1), 0.0);
+
+        // The Metric display compares unless its change is hidden.
+        let metric = |filter: Value| {
+            let mut query = two_series(filter);
+            query["series"] = json!([query["series"][0]]);
+            query
+        };
+        let shown = answer(&db, &fill, project, &metric(json!({ "display": "Metric" }))).await;
+        let labels: Vec<&Value> = shown["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| &row["compare_label"])
+            .collect();
+        assert_eq!(labels, [&json!("current"), &json!("previous")]);
+        let hidden = answer(
+            &db,
+            &fill,
+            project,
+            &metric(json!({ "display": "Metric", "metricShowChange": false })),
+        )
+        .await;
+        assert_eq!(hidden["results"].as_array().unwrap().len(), 1);
     }
 }

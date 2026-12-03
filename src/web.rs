@@ -1,5 +1,5 @@
 //! The web analytics tables, `web_views` and `web_sessions`: the writer adds the events it stores, and a fill adds
-//! the events stored without them (docs/compat/query.md §9). Code that deletes events must also rebuild the
+//! the events stored without them (docs/compat/query.md §10). Code that deletes events must also rebuild the
 //! sessions those events belonged to.
 
 use std::collections::{BTreeMap, HashSet};
@@ -236,26 +236,117 @@ fn number_text(json: &str) -> String {
     }
 }
 
-/// `1.5`, `1000.0`, `0.1`, `1.0e-07`, `1.23456789012346e+19`; `-0.0` is `0.0`.
+/// A finite real as Turso 0.8.4's `CAST(… AS TEXT)` prints it, SQLite's `%!.15g`: `1.5`, `1000.0`, `0.1`,
+/// `1.0e-07`, `1.23456789012346e+19`; `-0.0` is `0.0`.
 fn real_text(real: f64) -> String {
-    let real = if real == 0.0 { 0.0 } else { real };
-    let scientific = format!("{real:.14e}");
-    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
-    let exponent: i32 = exponent.parse().unwrap_or(0);
-    let trimmed = |digits: &str| {
-        let digits = digits.trim_end_matches('0');
-        match digits.strip_suffix('.') {
-            Some(whole) => format!("{whole}.0"),
-            None if digits.contains('.') => digits.to_owned(),
-            None => format!("{digits}.0"),
-        }
-    };
-    if !(-4..15).contains(&exponent) {
-        let sign = if exponent < 0 { '-' } else { '+' };
-        return format!("{}e{sign}{:02}", trimmed(mantissa), exponent.abs());
+    if real == 0.0 {
+        return "0.0".to_owned();
     }
-    let decimals = usize::try_from(14 - exponent).unwrap_or(0);
-    trimmed(&format!("{real:.decimals$}"))
+    let (digits, exponent) = decimal_digits(real.abs());
+    let sign = if real < 0.0 { "-" } else { "" };
+    if !(-4..=14).contains(&exponent) {
+        let (first, rest) = digits.split_at(1);
+        let rest = if rest.is_empty() { "0" } else { rest };
+        let exponent_sign = if exponent > 0 { '+' } else { '-' };
+        return format!("{sign}{first}.{rest}e{exponent_sign}{:02}", exponent.abs());
+    }
+    let point = exponent + 1;
+    let (whole, fraction) = match usize::try_from(point) {
+        Ok(point) if point > 0 => match digits.get(point..) {
+            Some(fraction) => (digits[..point].to_owned(), fraction.to_owned()),
+            None => (format!("{digits:0<point$}"), String::new()),
+        },
+        _ => (
+            "0".to_owned(),
+            format!("{}{digits}", "0".repeat(point.unsigned_abs() as usize)),
+        ),
+    };
+    let fraction = if fraction.is_empty() { "0" } else { &fraction };
+    format!("{sign}{whole}.{fraction}")
+}
+
+/// A double-double: the value is `.0 + .1`, with `.1` below half a unit of `.0`.
+#[derive(Clone, Copy)]
+struct Dekker(f64, f64);
+
+impl Dekker {
+    /// Dekker's product, as SQLite's `dekkerMul2`.
+    fn times(self, other: Self) -> Self {
+        let split = |x: f64| {
+            let high = f64::from_bits(x.to_bits() & (u64::MAX << 26));
+            (high, x - high)
+        };
+        let ((hx, tx), (hy, ty)) = (split(self.0), split(other.0));
+        let p = hx * hy;
+        let q = hx * ty + tx * hy;
+        let c = p + q;
+        let cc = p - c + q + tx * ty;
+        let cc = self.0 * other.1 + self.1 * other.0 + cc;
+        let r = c + cc;
+        Self(r, (c - r) + cc)
+    }
+}
+
+/// The first 15 significant digits of a positive real, rounded half up and without trailing zeros, and the decimal
+/// exponent of the first: SQLite's `sqlite3FpDecode`, with Turso's constants.
+fn decimal_digits(real: f64) -> (String, i32) {
+    let mut d = Dekker(real, 0.0);
+    let mut exponent = 0;
+    if d.0 > 9.223_372_036_854_775e18 {
+        while d.0 > 9.223_372_036_854_774e118 {
+            exponent += 100;
+            d = d.times(Dekker(1.0e-100, -1.999_189_980_260_288_3e-117));
+        }
+        while d.0 > 9.223_372_036_854_774e28 {
+            exponent += 10;
+            d = d.times(Dekker(1.0e-10, -3.643_219_731_549_774e-27));
+        }
+        while d.0 > 9.223_372_036_854_775e18 {
+            exponent += 1;
+            d = d.times(Dekker(1.0e-01, -5.551_115_123_125_783e-18));
+        }
+    } else {
+        while d.0 < 9.223_372_036_854_775e-83 {
+            exponent -= 100;
+            d = d.times(Dekker(1.0e100, -1.590_289_110_975_991_8e83));
+        }
+        while d.0 < 9.223_372_036_854_775e7 {
+            exponent -= 10;
+            d = d.times(Dekker(1.0e10, 0.0));
+        }
+        while d.0 < 9.223_372_036_854_775e17 {
+            exponent -= 1;
+            d = d.times(Dekker(1.0e1, 0.0));
+        }
+    }
+    let whole = if d.1 < 0.0 {
+        (d.0 as u64).wrapping_sub(d.1.abs() as u64)
+    } else {
+        (d.0 as u64).wrapping_add(d.1 as u64)
+    };
+    let mut digits = whole.to_string().into_bytes();
+    let mut point = digits.len() as i32 + exponent;
+    if digits.len() > 15 {
+        let up = digits[15] >= b'5';
+        digits.truncate(15);
+        if up {
+            match digits.iter().rposition(|digit| *digit < b'9') {
+                Some(at) => {
+                    digits[at] += 1;
+                    digits[at + 1..].fill(b'0');
+                }
+                None => {
+                    digits.fill(b'0');
+                    digits.insert(0, b'1');
+                    point += 1;
+                }
+            }
+        }
+    }
+    while digits.len() > 1 && digits.last() == Some(&b'0') {
+        digits.pop();
+    }
+    (String::from_utf8(digits).unwrap_or_default(), point - 1)
 }
 
 /// `text` cut to [`MAX_TEXT`] bytes at a character boundary.
@@ -566,10 +657,43 @@ impl Fill {
         self.behind.store(true, Ordering::Release);
     }
 
+    /// [`Fill::fall_behind`] before the transaction that stores events without their web rows commits; the guard
+    /// puts the state back when dropped unless [`Behind::committed`] says the transaction committed.
+    pub fn falling_behind(&self) -> Behind<'_> {
+        let was = self.behind.swap(true, Ordering::AcqRel);
+        Behind {
+            fill: self,
+            was,
+            committed: false,
+        }
+    }
+
     fn begin(&self, mark: i64, last: i64) {
         self.mark.store(mark, Ordering::Relaxed);
         self.last.store(last, Ordering::Relaxed);
         self.behind.store(true, Ordering::Release);
+    }
+}
+
+/// [`Fill::falling_behind`]'s guard; only the writer, the one task that changes the fill, holds one.
+pub struct Behind<'a> {
+    fill: &'a Fill,
+    was: bool,
+    committed: bool,
+}
+
+impl Behind<'_> {
+    /// The events without web rows are stored: the fill stays behind.
+    pub fn committed(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for Behind<'_> {
+    fn drop(&mut self) {
+        if !self.committed && !self.was {
+            self.fill.behind.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -994,6 +1118,41 @@ mod tests {
         id.simple().to_string().to_uppercase()
     }
 
+    /// A fill over views, screens and clicks with mean values in every column, the session and the URL gives the
+    /// writer's rows.
+    #[tokio::test]
+    async fn a_fill_over_mean_values_gives_the_writers_rows() {
+        let values = crate::query::trends::tests::mean_values();
+        let mut keys = crate::query::trends::tests::VIEW_KEYS.to_vec();
+        keys.extend(["utm_term", "utm_content", "$current_url", "$session_id"]);
+        let events: Vec<Sent> = (0..values.len() * 4)
+            .map(|n| {
+                let mut properties = serde_json::Map::new();
+                for (at, key) in keys.iter().enumerate() {
+                    if let Some(value) = &values[(n + at * 7) % values.len()] {
+                        properties.insert((*key).to_owned(), value.clone());
+                    }
+                }
+                let kind = ["$pageview", "$screen", "$autocapture"][n % 3];
+                let at = (n * 37 % 500) as i64;
+                (
+                    id(1 + n as u128),
+                    kind,
+                    ["a", "b"][n % 2],
+                    at,
+                    Json::Object(properties),
+                )
+            })
+            .collect();
+        let (db, project) = open().await;
+        write(&db, project, &events).await;
+        let expected = tables(&db, project).await;
+        assert!(expected[0].len() > 10 && expected[1].len() > 50);
+        forget(&db).await;
+        fill(&db).await;
+        assert_eq!(tables(&db, project).await, expected);
+    }
+
     #[tokio::test]
     async fn a_fill_resumes_where_it_stopped_and_the_writer_moves_its_mark() {
         let (db, project) = open().await;
@@ -1270,6 +1429,78 @@ mod tests {
         }
     }
 
+    /// A real's text is Turso's `CAST(? AS TEXT)`: every exponent, the 1e14 to 1e15 band, 15-digit ties and their
+    /// neighbours, 16 and 17 digits, subnormals, and each of them negative.
+    #[tokio::test]
+    async fn real_text_is_what_turso_casts() {
+        let (db, project) = open().await;
+        let mut reals: Vec<f64> = Vec::new();
+        let mantissas = [
+            "1",
+            "1.5",
+            "9.99999999999999",
+            "1.23456789012345",
+            "1.234567890123456789",
+            "9.999999999999995",
+        ];
+        for exponent in -324..=308 {
+            for mantissa in mantissas {
+                reals.push(format!("{mantissa}e{exponent}").parse().unwrap());
+            }
+        }
+        for text in [
+            "1e14",
+            "1.5e14",
+            "999999999999999",
+            "123456789012345",
+            "100000000000000.5",
+            "999999999999999.5",
+        ] {
+            reals.push(text.parse().unwrap());
+        }
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..4_000 {
+            reals.push(1e14 + (next() % 9_000_000_000_000_000) as f64 / 10.0);
+            let digits = next() % 900_000_000_000_000 + 100_000_000_000_000;
+            let tie: f64 = format!("{digits}5e{}", (next() % 60) as i64 - 30)
+                .parse()
+                .unwrap();
+            reals.extend([
+                tie,
+                f64::from_bits(tie.to_bits() + 1),
+                f64::from_bits(tie.to_bits() - 1),
+            ]);
+            reals.push(f64::from_bits(next() >> 1));
+            reals.push(f64::from_bits(next() % (1 << 52)));
+        }
+        reals.extend([f64::MIN_POSITIVE, f64::MAX, f64::EPSILON, 5e-324]);
+        reals.retain(|real| real.is_finite());
+        let negatives: Vec<f64> = reals.iter().map(|real| -real).collect();
+        reals.extend(negatives);
+        assert!(reals.len() > 50_000);
+        for chunk in reals.chunks(100) {
+            let mut binds = Binds::new(project);
+            let columns: Vec<String> = chunk
+                .iter()
+                .map(|real| format!("CAST({} AS TEXT)", binds.real(*real)))
+                .collect();
+            let statement = format!("SELECT {} WHERE ?1 IS NOT NULL", columns.join(", "));
+            let rows = binds
+                .query(&db, &statement, &vec![Type::String; chunk.len()])
+                .await
+                .unwrap();
+            for (at, real) in chunk.iter().enumerate() {
+                assert_eq!(real_text(*real), rows[0].text(at), "{real:e}");
+            }
+        }
+    }
+
     /// The fill seeks events by rowid and views by uuid; it never scans or sorts.
     #[tokio::test]
     async fn the_fill_reads_by_key() {
@@ -1285,5 +1516,24 @@ mod tests {
                 "{statement}: {plan:?}"
             );
         }
+    }
+
+    /// A transaction that stores events without their web rows keeps the fill behind once it commits; one that fails
+    /// leaves the fill as it found it.
+    #[test]
+    fn falling_behind_lasts_only_if_its_transaction_commits() {
+        let fill = Fill::default();
+        fill.falling_behind().committed();
+        assert!(fill.rebuilding().is_some());
+
+        let fill = Fill::default();
+        let behind = fill.falling_behind();
+        assert!(fill.rebuilding().is_some());
+        drop(behind);
+        assert_eq!(fill.rebuilding(), None);
+
+        fill.fall_behind();
+        drop(fill.falling_behind());
+        assert!(fill.rebuilding().is_some());
     }
 }

@@ -191,8 +191,9 @@ async fn counts_per_day_in_posthogs_shape() {
     let wau = setup.trends(pageviews("weekly_active"), json!({})).await;
     assert_eq!(wau["results"][0]["data"], json!([2, 2, 2, 3, 3, 3, 3]));
 
+    // As in PostHog, events without a `$session_id` are one more session: `''`.
     let sessions = setup.trends(pageviews("unique_session"), json!({})).await;
-    assert_eq!(sessions["results"][0]["data"], json!([0, 0, 0, 1, 0, 0, 0]));
+    assert_eq!(sessions["results"][0]["data"], json!([1, 1, 0, 2, 0, 0, 0]));
 
     // A property sum is a float, and text holding a number counts.
     let revenue = setup
@@ -345,6 +346,50 @@ async fn filters_compare_and_totals() {
         json!([2, 3, 3, 6, 6, 6, 6])
     );
     assert_eq!(cumulative["results"][0]["count"], json!(6.0));
+}
+
+/// A pattern filter with an empty list matches every event, whatever property it names, except that `icontains`
+/// and `not_icontains` look for the text `[]`, as PostHog does.
+#[tokio::test]
+async fn pattern_filters_with_an_empty_list() {
+    let setup = Setup::new().await;
+    let operators = [
+        "icontains",
+        "not_icontains",
+        "regex",
+        "not_regex",
+        "starts_with",
+        "ends_with",
+        "not_starts_with",
+        "not_ends_with",
+    ];
+    let properties = [
+        ("event", "price"),
+        ("event", "$browser"),
+        ("person", "email"),
+        ("group", "tier"),
+    ];
+    for operator in operators {
+        for (kind, key) in properties {
+            for value in [json!([]), Value::Null] {
+                let mut filter =
+                    json!({ "key": key, "operator": operator, "value": value, "type": kind });
+                if kind == "group" {
+                    filter["group_type_index"] = json!(0);
+                }
+                let body = setup
+                    .trends(pageviews("total"), json!({ "properties": [filter] }))
+                    .await;
+                let none = operator == "icontains" && value.is_array();
+                let expected = if none { [0; 7] } else { [2, 1, 0, 3, 0, 0, 0] };
+                assert_eq!(
+                    body["results"][0]["data"],
+                    json!(expected),
+                    "{operator} {kind} {key} {value}"
+                );
+            }
+        }
+    }
 }
 
 /// Active users count a person once whichever of their distinct IDs was active, whether the statement

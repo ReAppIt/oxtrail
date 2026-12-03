@@ -111,14 +111,16 @@ pub const CONSOLE_MESSAGE_BYTES: usize = 16 * 1024;
 /// …and distinct lines kept of a block.
 pub const CONSOLE_LINES: usize = 1_000;
 
-/// A console line's text as PostHog's replay ingestion keeps it: its text items, cut, joined by spaces; then cut
-/// to [`CONSOLE_MESSAGE_BYTES`].
+/// A console line's text as PostHog's replay ingestion keeps it: its non-empty text items, cut, joined by spaces;
+/// then cut to [`CONSOLE_MESSAGE_BYTES`]. posthog-ios sends one string, which PostHog drops and Oxtrail keeps.
 fn console_message(payload: &Value) -> String {
-    let Value::Array(items) = payload else {
-        return String::new();
+    let items: Vec<&str> = match payload {
+        Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
+        Value::String(text) => vec![text],
+        _ => Vec::new(),
     };
     let mut message = String::new();
-    for item in items.iter().filter_map(Value::as_str) {
+    for item in items.into_iter().filter(|item| !item.is_empty()) {
         if message.len() > CONSOLE_MESSAGE_BYTES {
             break;
         }
@@ -921,7 +923,32 @@ mod tests {
             "a c"
         );
         assert_eq!(console_message(&json!([long])).len(), 2_999);
-        assert_eq!(console_message(&json!("not a list")), "");
+        // PostHog drops an empty item.
+        assert_eq!(console_message(&json!(["a", "", "b"])), "a b");
+        assert_eq!(console_message(&json!({ "text": "x" })), "");
+        assert_eq!(console_message(&json!(12)), "");
+    }
+
+    /// Each SDK's console line keeps its text: posthog-js sends its arguments as texts, posthog-android (and
+    /// react-native and flutter on Android) one `tag: text`, posthog-ios (and both on iOS) one plain string.
+    #[test]
+    fn console_lines_keep_the_text_of_every_sdk() {
+        let line = |payload: Value| {
+            let data = json!({ "plugin": "rrweb/console@1", "payload": { "level": "warn", "payload": payload } });
+            let (summary, _) = summarize(&[event(1_000, 6, data)], "w", true);
+            assert_eq!(summary.console_warn, 1);
+            summary.console_lines[0].message.clone()
+        };
+        assert_eq!(
+            line(json!(["\"cart\"", "{\"items\":2}"])),
+            "\"cart\" {\"items\":2}"
+        );
+        assert_eq!(
+            line(json!(["MainActivity: tapped buy"])),
+            "MainActivity: tapped buy"
+        );
+        assert_eq!(line(json!("signed in as shopper")), "signed in as shopper");
+        assert_eq!(line(json!("x".repeat(3_005))).len(), 2_999);
     }
 
     fn console(timestamp: i64, text: String) -> Value {

@@ -1,5 +1,5 @@
 //! `WebOverviewQuery` and `WebStatsTableQuery`: visitors, views, sessions, duration and bounce, as PostHog's web
-//! analytics counts them (docs/compat/query.md §9), from the `web_views` and `web_sessions` tables (`crate::web`).
+//! analytics counts them (docs/compat/query.md §10), from the `web_views` and `web_sessions` tables (`crate::web`).
 
 use std::collections::BTreeMap;
 
@@ -132,7 +132,14 @@ impl Views {
         persons: bool,
     ) -> Result<Self, QueryError> {
         let mut sql = Sql::new(project);
+        let (from, to) = (sql.binds.int(from), sql.binds.int(to));
         sql.columns = Some(|key| view_column("v", key));
+        sql.values_from = Some((
+            |key| view_column("x", key),
+            format!(
+                "web_views x WHERE x.project_id = ?1 AND x.timestamp_ms >= {from} AND x.timestamp_ms <= {to}"
+            ),
+        ));
         let filters = match &query.properties {
             Some(filters) => sql.condition(filters)?,
             None => None,
@@ -149,7 +156,6 @@ impl Views {
             joins += " LEFT JOIN people p ON p.id = d.person_id";
         }
         joins += &sql.group_joins("e");
-        let (from, to) = (sql.binds.int(from), sql.binds.int(to));
         let conditions = format!(
             "v.project_id = ?1 AND v.timestamp_ms >= {from} AND v.timestamp_ms <= {to} \
              AND v.session_id IS NOT NULL AND ({})",

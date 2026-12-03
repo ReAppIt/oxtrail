@@ -1,4 +1,4 @@
-//! Property filters and property reads as SQL over `events e` and `people p` (docs/compat/query.md §1.2).
+//! Property filters and property reads as SQL over `events e` and `people p` (docs/compat/query.md §4).
 
 use std::collections::BTreeSet;
 
@@ -55,8 +55,23 @@ fn regex_bytes(key: &str, pattern: &str) -> Result<usize, QueryError> {
     Ok(pattern.len())
 }
 
+/// Operators that match any of a filter's patterns (`not_` ones: none of them).
+const PATTERN_OPERATORS: &[&str] = &[
+    "icontains",
+    "not_icontains",
+    "regex",
+    "not_regex",
+    "starts_with",
+    "ends_with",
+    "not_starts_with",
+    "not_ends_with",
+];
+
 /// Whether a filter's `(key, operator, values)` may read the stored column of its key.
 pub type StoredFilter = fn(&str, &str, &[String]) -> bool;
+
+/// The stored-text column that holds an event property, if any.
+pub type StoredColumn = fn(&str) -> Option<String>;
 
 /// One statement under construction: its parameters, and whether it reads person properties.
 pub struct Sql {
@@ -67,9 +82,12 @@ pub struct Sql {
     /// Group type indexes whose groups a filter or breakdown reads, joined as `g<index>`.
     pub groups: BTreeSet<i64>,
     /// The stored-text column, if any, that holds an event property, so it is read there and not from `e`.
-    pub columns: Option<fn(&str) -> Option<String>>,
+    pub columns: Option<StoredColumn>,
     /// Whether a filter reads that column; one it refuses reads `e`.
     pub stored_filter: Option<StoredFilter>,
+    /// The stored column of a key on `x`, and rows `x` holding every value the statement reads (`web_views x WHERE
+    /// …`): a regex then runs once per distinct value, since Turso compiles it again for every row.
+    pub values_from: Option<(StoredColumn, String)>,
     /// A filter or breakdown reads `events e`.
     pub events: bool,
 }
@@ -83,6 +101,7 @@ impl Sql {
             groups: BTreeSet::new(),
             columns: None,
             stored_filter: None,
+            values_from: None,
             events: false,
         }
     }
@@ -223,6 +242,28 @@ impl Sql {
         })
     }
 
+    /// [`Property::text`] of [`Sql::property`] with every byte: a stored value that may have been cut is read from
+    /// the JSON of its event, `events` by the uuid of `e`.
+    pub fn whole_text(&mut self, kind: &str, key: &str) -> Result<String, QueryError> {
+        let property = self.property(kind, key)?;
+        let text = property.text();
+        if !property.stored {
+            return Ok(text);
+        }
+        let json = Property {
+            json: "x.properties".to_owned(),
+            path: self.binds.text(&format!("$.\"{key}\"")),
+            column: false,
+            stored: false,
+        };
+        let cut = format!("octet_length({text}) > {}", crate::web::MAX_TEXT - 4);
+        // The subquery repeats the test: Turso runs it on every row, whatever the CASE says.
+        Ok(format!(
+            "(CASE WHEN {cut} THEN (SELECT {} FROM events x WHERE {cut} AND x.uuid = e.uuid) ELSE {text} END)",
+            json.text()
+        ))
+    }
+
     /// A current property of the group at `index` the event names, read through its `g<index>` join;
     /// `$group_key` is the key itself.
     pub fn group_property(&mut self, index: i64, key: &str) -> Result<Property, QueryError> {
@@ -303,7 +344,17 @@ impl Sql {
             .get("operator")
             .and_then(Value::as_str)
             .unwrap_or("exact");
-        let texts = filter_texts(filter);
+        let mut texts = filter_texts(filter);
+        // PostHog writes an empty list into its `ILIKE` pattern as `[]`.
+        if matches!(operator, "icontains" | "not_icontains")
+            && filter
+                .get("value")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+        {
+            texts.push("[]".to_owned());
+        }
+        let unbound = self.binds.mark();
         let property = if kind == "group" {
             let index = filter
                 .get("group_type_index")
@@ -316,8 +367,16 @@ impl Sql {
                 .is_none_or(|stored| stored(key, operator, &texts));
             self.read(kind, key, stored)?
         };
+        // No pattern matches every row; the property's unused path must not stay bound.
+        if texts.is_empty() && PATTERN_OPERATORS.contains(&operator) {
+            self.binds.rewind(unbound);
+            return Ok("1".to_owned());
+        }
         let text = property.text();
         let json_type = property.json_type();
+        let values = (self.values_from.as_ref())
+            .filter(|_| property.stored)
+            .and_then(|(column, rows)| Some((column(key)?, rows.clone())));
         if matches!(operator, "regex" | "not_regex") {
             for pattern in &texts {
                 regex_bytes(key, pattern)?;
@@ -346,6 +405,23 @@ impl Sql {
                     binds.text(value)
                 )
             }),
+            "regex" | "not_regex" if values.is_some() => {
+                let (column, rows) = values.expect("checked above");
+                let negated = operator == "not_regex";
+                self.each(&texts, if negated { " AND " } else { " OR " }, |binds, value| {
+                    // Not `IN`: Turso scans the whole set for a NULL on every value it doesn't find.
+                    let matching = format!(
+                        "EXISTS (SELECT 1 FROM (SELECT t.v FROM (SELECT DISTINCT {column} AS v FROM {rows}) t \
+                         WHERE t.v REGEXP {}) m WHERE m.v = {text})",
+                        binds.text(value)
+                    );
+                    if negated {
+                        format!("({text} IS NULL OR NOT {matching})")
+                    } else {
+                        matching
+                    }
+                })
+            }
             "regex" => self.each(&texts, " OR ", |binds, value| {
                 format!("{text} REGEXP {}", binds.text(value))
             }),
@@ -422,9 +498,6 @@ impl Sql {
         join: &str,
         mut part: impl FnMut(&mut Binds, &str) -> String,
     ) -> String {
-        if texts.is_empty() {
-            return "1".to_owned();
-        }
         let parts: Vec<String> = texts
             .iter()
             .map(|text| part(&mut self.binds, text))
