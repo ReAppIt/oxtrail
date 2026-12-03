@@ -76,24 +76,29 @@ fn breakdown(name: &str) -> Result<(&'static str, bool, bool), QueryError> {
     })
 }
 
-/// The `web_views v` column that holds an event property, for filters.
-fn view_column(key: &str) -> Option<&'static str> {
-    Some(match key {
+/// The column of `web_views`, read as `alias`, that holds an event property as its stored text.
+pub(super) fn view_column(alias: &str, key: &str) -> Option<String> {
+    let column = match key {
         // A path taken from `$current_url` is not a `$pathname`.
-        "$pathname" => "(CASE WHEN v.path_from_url THEN NULL ELSE v.path END)",
-        "$host" => "v.host",
-        "$referring_domain" => "v.referring_domain",
-        "utm_source" => "v.utm_source",
-        "utm_medium" => "v.utm_medium",
-        "utm_campaign" => "v.utm_campaign",
-        "$browser" => "v.browser",
-        "$os" => "v.os",
-        "$device_type" => "v.device_type",
-        "$geoip_country_code" => "v.country",
-        "$browser_language" => "v.language",
-        "$screen_name" => "v.screen_name",
+        "$pathname" => {
+            return Some(format!(
+                "(CASE WHEN {alias}.path_from_url THEN NULL ELSE {alias}.path END)"
+            ));
+        }
+        "$host" => "host",
+        "$referring_domain" => "referring_domain",
+        "utm_source" => "utm_source",
+        "utm_medium" => "utm_medium",
+        "utm_campaign" => "utm_campaign",
+        "$browser" => "browser",
+        "$os" => "os",
+        "$device_type" => "device_type",
+        "$geoip_country_code" => "country",
+        "$browser_language" => "language",
+        "$screen_name" => "screen_name",
         _ => return None,
-    })
+    };
+    Some(format!("{alias}.{column}"))
 }
 
 /// A view's person, or its distinct ID without one (`d` joined on `v`).
@@ -127,7 +132,7 @@ impl Views {
         persons: bool,
     ) -> Result<Self, QueryError> {
         let mut sql = Sql::new(project);
-        sql.columns = Some(view_column);
+        sql.columns = Some(|key| view_column("v", key));
         let filters = match &query.properties {
             Some(filters) => sql.condition(filters)?,
             None => None,

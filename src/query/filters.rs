@@ -55,6 +55,9 @@ fn regex_bytes(key: &str, pattern: &str) -> Result<usize, QueryError> {
     Ok(pattern.len())
 }
 
+/// Whether a filter's `(key, operator, values)` may read the stored column of its key.
+pub type StoredFilter = fn(&str, &str, &[String]) -> bool;
+
 /// One statement under construction: its parameters, and whether it reads person properties.
 pub struct Sql {
     pub binds: Binds,
@@ -64,7 +67,9 @@ pub struct Sql {
     /// Group type indexes whose groups a filter or breakdown reads, joined as `g<index>`.
     pub groups: BTreeSet<i64>,
     /// The stored-text column, if any, that holds an event property, so it is read there and not from `e`.
-    pub columns: Option<fn(&str) -> Option<&'static str>>,
+    pub columns: Option<fn(&str) -> Option<String>>,
+    /// Whether a filter reads that column; one it refuses reads `e`.
+    pub stored_filter: Option<StoredFilter>,
     /// A filter or breakdown reads `events e`.
     pub events: bool,
 }
@@ -77,6 +82,7 @@ impl Sql {
             no_events: None,
             groups: BTreeSet::new(),
             columns: None,
+            stored_filter: None,
             events: false,
         }
     }
@@ -98,12 +104,21 @@ impl Sql {
 
     /// A property of the event (`"event"`) or of its person (`"person"`).
     pub fn property(&mut self, kind: &str, key: &str) -> Result<Property, QueryError> {
+        self.read(kind, key, true)
+    }
+
+    /// [`Sql::property`]; without `stored`, an event property is read from `e` even when a column holds it.
+    fn read(&mut self, kind: &str, key: &str, stored: bool) -> Result<Property, QueryError> {
         let json = match kind {
             "event" => match self.no_events {
                 Some(why) => return Err(QueryError::new(why)),
                 None => {
-                    if let Some(column) = self.columns.and_then(|columns| columns(key)) {
-                        return Ok(Property::stored(column));
+                    if let Some(column) = self
+                        .columns
+                        .filter(|_| stored)
+                        .and_then(|columns| columns(key))
+                    {
+                        return Ok(Property::stored(&column));
                     }
                     self.events = true;
                     "e.properties"
@@ -288,6 +303,7 @@ impl Sql {
             .get("operator")
             .and_then(Value::as_str)
             .unwrap_or("exact");
+        let texts = filter_texts(filter);
         let property = if kind == "group" {
             let index = filter
                 .get("group_type_index")
@@ -295,11 +311,13 @@ impl Sql {
                 .ok_or_else(|| QueryError::new("A group property needs a group_type_index"))?;
             self.group_property(index, key)?
         } else {
-            self.property(kind, key)?
+            let stored = self
+                .stored_filter
+                .is_none_or(|stored| stored(key, operator, &texts));
+            self.read(kind, key, stored)?
         };
         let text = property.text();
         let json_type = property.json_type();
-        let texts = filter_texts(filter);
         if matches!(operator, "regex" | "not_regex") {
             for pattern in &texts {
                 regex_bytes(key, pattern)?;
