@@ -136,8 +136,8 @@ jobs:
       - run: cargo build --locked
       - run: swift build --package-path examples/ios
       - run: vp -C tests/e2e exec playwright install chromium
-      # Android runs in the image job.
-      - run: vp -C tests/e2e exec playwright test --grep-invert posthog-android
+      # posthog-android on Robolectric (the spec tagged @robolectric) runs in the image job.
+      - run: vp -C tests/e2e exec playwright test --grep-invert @robolectric
         env:
           OXTRAIL_GEOIP_DB: ${{ github.workspace }}/tests/fixtures/geoip.mmdb
 
