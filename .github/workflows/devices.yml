@@ -299,8 +299,6 @@ jobs:
         run: vp -C tests/e2e exec playwright test 01-sign-in 18-ios-replay
         env:
           OXTRAIL_DEVICE: ios
-          # Oxtrail's database, kept below: what it stored of each recording.
-          OXTRAIL_E2E_DATA: ${{ runner.temp }}/oxtrail-data
       # Kept on success too: the app's system log and its stdout, where the SDKs' debug logs go.
       - if: always()
         name: Keep the app's system log and stdout
@@ -318,5 +316,4 @@ jobs:
             ~/.maestro/tests
             ${{ runner.temp }}/shop.log
             ${{ runner.temp }}/shop-stdout.log
-            ${{ runner.temp }}/oxtrail-data
           retention-days: 7

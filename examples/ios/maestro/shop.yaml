@@ -1,6 +1,6 @@
 # The iOS shop on a simulator, tapped through as a person would: CI's devices workflow runs it.
 # shop-runner calls the same features in the same order without a simulator.
-# `maestro test -e OXTRAIL_HOST=http://127.0.0.1:8000 -e OXTRAIL_TOKEN=phc_… -e SENTRY_DSN=http://phc_…@127.0.0.1:8000/1 -e RUN_ID=… maestro/shop.yaml`
+# `maestro test -e OXTRAIL_HOST=http://127.0.0.1:8000 -e OXTRAIL_TOKEN=phc_… -e SENTRY_DSN=http://phc_…@127.0.0.1:8000/1 -e RUN_ID=… [-e SIGNED_IN_URL=…] maestro/shop.yaml`
 appId: com.oxtrail.shop
 ---
 - launchApp:
@@ -42,6 +42,13 @@ appId: com.oxtrail.shop
 - tapOn:
     id: "add_to_cart"
 - assertVisible: "2 in your cart."
+# With SIGNED_IN_URL, waits until that URL answers "go"; any other answer fails the flow. Spec 18 checks the signed-in recording meanwhile.
+- runFlow:
+    when:
+      true: ${typeof SIGNED_IN_URL !== 'undefined'}
+    commands:
+      - evalScript: ${(function () { var until = Date.now() + 360000, answer = 'wait'; while (answer === 'wait' && Date.now() < until) { answer = http.get(SIGNED_IN_URL).body; } output.signedIn = answer; })()}
+      - assertTrue: ${output.signedIn === 'go'}
 - tapOn:
     id: "sign_out"
 - assertVisible: "Signed out."
