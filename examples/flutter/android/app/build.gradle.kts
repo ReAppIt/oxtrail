@@ -39,8 +39,3 @@ kotlin {
 flutter {
     source = "../.."
 }
-
-dependencies {
-    // posthog_flutter takes any posthog-android 4.x; the example pins the one examples/android uses.
-    implementation("com.posthog:posthog-android:4.2.2")
-}
