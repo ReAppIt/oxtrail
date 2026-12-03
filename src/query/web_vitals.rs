@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use toasty::stmt::Type;
 
-use super::filters::Sql;
+use super::filters::{Sql, number_of_json, read_once, text_of_json};
 use super::web::{WebQuery, bounds, periods, web_answer};
 use super::{Answer, Failure, QueryError};
 
@@ -79,15 +79,18 @@ pub async fn path_breakdown(
     spans.extend(previous.as_ref().map(bounds));
 
     let mut sql = Sql::new(project);
-    let path = sql.property("event", "$pathname")?.text();
-    let value = sql
-        .property("event", &format!("$web_vitals_{}_value", breakdown.metric))?
-        .number();
+    let metric = format!("$web_vitals_{}_value", breakdown.metric);
+    let read = read_once(&[
+        &sql.property("event", "$pathname")?,
+        &sql.property("event", &metric)?,
+    ]);
+    let [(path_json, true), (value_json, true)] = &read.outer[..] else {
+        return Err(QueryError::new("Web vitals are read from event properties.").into());
+    };
+    let (path, value) = (text_of_json("t.path"), number_of_json("t.value"));
     let mut conditions = vec![
         "e.project_id = ?1".to_owned(),
         "e.event = '$web_vitals'".to_owned(),
-        format!("NULLIF({path}, '') IS NOT NULL"),
-        format!("{value} IS NOT NULL"),
     ];
     let periods: Vec<String> = spans
         .iter()
@@ -106,14 +109,16 @@ pub async fn path_breakdown(
         conditions.push(format!("({condition})"));
     }
     let person_join = if sql.person {
-        " LEFT JOIN people p ON p.id = d.person_id"
+        " LEFT JOIN person_distinct_ids d ON d.project_id = e.project_id AND d.distinct_id = e.distinct_id \
+         LEFT JOIN people p ON p.id = d.person_id"
     } else {
         ""
     };
     let statement = format!(
-        "SELECT CAST({path} AS TEXT), CAST({value} AS REAL) FROM events e \
-         LEFT JOIN person_distinct_ids d ON d.project_id = e.project_id AND d.distinct_id = e.distinct_id\
-         {person_join}{} WHERE {}",
+        "SELECT CAST({path} AS TEXT), CAST({value} AS REAL) FROM (SELECT {path_json} AS path, {value_json} AS value \
+         FROM (SELECT {} FROM events e{person_join}{} WHERE {}) u) t \
+         WHERE NULLIF({path}, '') IS NOT NULL AND {value} IS NOT NULL",
+        read.inner.join(", "),
         sql.group_joins("e"),
         conditions.join(" AND ")
     );

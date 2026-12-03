@@ -61,7 +61,11 @@ docker compose start oxtrail
 - **Upgrades.** A new image applies its migrations at start, before it listens. The first start
   with `0015_read_indexes` builds new indexes on events and logs, about 90 s and a 2.5 GiB memory
   peak for 4 million events and 1.7 million log lines, during which the health check fails and
-  intake is refused.
+  intake is refused. The first start with `0016_web_tables` serves at once, then fills the web
+  analytics tables from the stored events, about 47,000 events a second (4 million in 84 s, under
+  170 MB of memory), a few thousand events at a time between the writer's other work. Until that is
+  done, web analytics says it is being rebuilt; everything else, intake included, works as usual. A
+  fill that fails is tried again every minute, and events stored without their web rows start one.
 - **Retention.** Each project's Settings say how long logs (14 days unless
   changed) and session recordings (30 days unless changed) are kept, with
   PostHog's settings. Every hour, starting a minute after Oxtrail starts, the
@@ -101,7 +105,8 @@ docker compose start oxtrail
   memory ([docs/compat/errors.md](docs/compat/errors.md#6-resolving-javascript-frames)).
 - **Request memory.** Intake requests share 256 MiB for their bodies and what they decode to; past
   that, intake answers 503, which the SDKs retry. Sign-in runs Argon2 (19 MiB each) for 2 to 4
-  requests at once, lets 32 more wait and answers 503 to the rest.
+  requests at once, lets 32 more wait and answers 503 to the rest. The allocator keeps the memory
+  it frees for reuse, so the process's memory stays near its recent peak.
 - **Headers.** The dashboard and its API send a Content-Security-Policy (scripts and frames only
   from Oxtrail; images, fonts and styles from Oxtrail, `data:` or HTTPS, so a recording's
   plain-HTTP files and frames don't load in the player), `X-Frame-Options: DENY`,

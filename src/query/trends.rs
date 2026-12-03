@@ -1,6 +1,6 @@
 //! `TrendsQuery` over Turso, answering as PostHog's trends runner does (docs/compat/query.md).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use jiff::ZonedDateTime;
 use serde::Deserialize;
@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use toasty::stmt::Type;
 
 use super::dates::{self, DateRangeInput, Interval, Range, bucket_sql};
-use super::filters::{ACTOR, NULL_VALUE, OTHER_VALUE, Sql, group_key};
+use super::filters::{ACTOR, NULL_VALUE, OTHER_VALUE, Sql, group_key, number_of_json, read_once};
 use super::{Answer, Failure, QueryError};
 use crate::api::rows::Row;
 
@@ -292,8 +292,18 @@ pub async fn run(
         } else {
             period.buckets(MAX_BUCKETS)?
         };
+        let mut quantile_values: HashMap<usize, Values> = HashMap::new();
+        for group in quantile_groups(&series) {
+            let members: Vec<&Series> = group.iter().map(|&at| &series[at]).collect();
+            let width = (!total_value).then_some(buckets.as_slice());
+            let answers =
+                quantiles(db, project, query, &members, &breakdowns, period, width).await?;
+            quantile_values.extend(group.into_iter().zip(answers));
+        }
         for (order, one) in series.iter().enumerate() {
-            let mut values = if total_value {
+            let mut values = if let Some(values) = quantile_values.remove(&order) {
+                values
+            } else if total_value {
                 totals(db, project, query, one, &breakdowns, period).await?
             } else {
                 series_values(db, project, query, one, &breakdowns, period, &buckets).await?
@@ -665,37 +675,80 @@ async fn series_values(
         };
         let source = source(&mut sql, query, series, breakdowns, (lower - window, upper))?;
         let day = format!("CAST({truncate} AS INTEGER)");
-        let statement = if series.counts_persons() && !source.person {
+        let columns = source.columns.len();
+        let named = |first: [String; 2], keys: &[String]| -> String {
+            let keys = keys
+                .iter()
+                .enumerate()
+                .map(|(at, key)| format!("{key} AS k{at}"));
+            let [day, actor] = first;
+            [format!("{day} AS a"), format!("{actor} AS who")]
+                .into_iter()
+                .chain(keys)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let active = if series.counts_persons() && !source.person {
             let (from, keys) = source.pairs(&[[day].as_slice(), &source.columns].concat());
-            let select = select_list(&[keys[0].clone(), PAIR_ACTOR.to_owned()], &keys[1..]);
+            let select = named([keys[0].clone(), PAIR_ACTOR.to_owned()], &keys[1..]);
             format!("SELECT DISTINCT {select} {from}")
         } else {
-            let select = select_list(&[day, series.actor()], &source.columns);
+            let select = named([day, series.actor()], &source.columns);
             format!(
                 "SELECT DISTINCT {select} {}",
                 source.from(series.counts_persons())
             )
         };
-        let columns = source.columns;
-        let types = types(&[Type::I64, Type::String], columns.len());
-        let rows = sql.binds.query(db, &statement, &types).await?;
-        let mut seen: HashMap<Vec<String>, Vec<(i64, String)>> = HashMap::new();
+        let keys: Vec<String> = (0..columns).map(|at| format!("k{at}")).collect();
+        let partition = std::iter::once("who".to_owned())
+            .chain(keys.iter().cloned())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let read_keys: String = keys
+            .iter()
+            .map(|key| format!(", CAST(y.{key} AS TEXT)"))
+            .collect();
+        let group_keys: String = (4..4 + columns).map(|at| format!(", {at}")).collect();
+        let window_bind = sql.binds.int(window);
+        // Each active day a covers buckets [a, a + window), cut where the actor's next active day begins.
+        let statement = format!(
+            "SELECT CAST(y.a AS INTEGER), CAST(CASE WHEN y.n IS NOT NULL AND y.n < y.a + {window_bind} \
+             THEN y.n ELSE y.a + {window_bind} END AS INTEGER), CAST(count(*) AS INTEGER){read_keys} \
+             FROM (SELECT t.*, lead(t.a) OVER (PARTITION BY {partition} ORDER BY t.a) AS n FROM ({active}) t) y \
+             GROUP BY 1, 2{group_keys}"
+        );
+        let rows = sql
+            .binds
+            .query(
+                db,
+                &statement,
+                &types(&[Type::I64, Type::I64, Type::I64], columns),
+            )
+            .await?;
+        let starts: Vec<i64> = buckets
+            .iter()
+            .map(|bucket| bucket.timestamp().as_millisecond())
+            .collect();
+        let mut changes: HashMap<Vec<String>, Vec<i64>> = HashMap::new();
         for row in &rows {
-            seen.entry(key_of(row, 2, columns.len()))
-                .or_default()
-                .push((row.int(0), row.text(1)));
+            let (first, end) = (
+                starts.partition_point(|start| *start < row.int(0)),
+                starts.partition_point(|start| *start < row.int(1)),
+            );
+            if first < end {
+                let change = changes
+                    .entry(key_of(row, 3, columns))
+                    .or_insert_with(|| vec![0; starts.len() + 1]);
+                change[first] += row.int(2);
+                change[end] -= row.int(2);
+            }
         }
-        for (key, active) in seen {
-            let data = buckets
+        for (key, change) in changes {
+            let data = change[..starts.len()]
                 .iter()
-                .map(|bucket| {
-                    let end = bucket.timestamp().as_millisecond();
-                    active
-                        .iter()
-                        .filter(|(at, _)| *at > end - window && *at <= end)
-                        .map(|(_, actor)| actor.as_str())
-                        .collect::<HashSet<_>>()
-                        .len() as f64
+                .scan(0, |active, change| {
+                    *active += change;
+                    Some(*active as f64)
                 })
                 .collect();
             values.insert(key, data);
@@ -709,39 +762,6 @@ async fn series_values(
     let source = source(&mut sql, query, series, breakdowns, (lower, upper))?;
     let from = source.from(series.counts_persons());
     let columns = &source.columns;
-    if let Math::Quantile(q) = math {
-        let select = select_list(&[bucket, format!("CAST({aggregate} AS REAL)")], columns);
-        let statement = format!("SELECT {select} {from} AND {aggregate} IS NOT NULL");
-        let rows = sql
-            .binds
-            .query(
-                db,
-                &statement,
-                &types(&[Type::I64, Type::F64], columns.len()),
-            )
-            .await?;
-        let mut samples: HashMap<Vec<String>, Vec<Vec<f64>>> = HashMap::new();
-        for row in &rows {
-            let Some(&at) = index.get(&row.int(0)) else {
-                continue;
-            };
-            let per_bucket = samples
-                .entry(key_of(row, 2, columns.len()))
-                .or_insert_with(|| vec![Vec::new(); buckets.len()]);
-            per_bucket[at].extend(row.float(1));
-        }
-        for (key, per_bucket) in samples {
-            values.insert(
-                key,
-                per_bucket
-                    .into_iter()
-                    .map(|samples| quantile(samples, q))
-                    .collect(),
-            );
-        }
-        return finish(values, breakdowns, buckets.len());
-    }
-
     let group: Vec<String> = std::iter::once(1)
         .chain(3..3 + columns.len())
         .map(|n| n.to_string())
@@ -775,6 +795,138 @@ async fn series_values(
     finish(values, breakdowns, buckets.len())
 }
 
+/// The quantile series, grouped when they read the same events: event, filters, math property kind and group.
+fn quantile_groups(series: &[Series]) -> Vec<Vec<usize>> {
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    for (at, one) in series.iter().enumerate() {
+        if !matches!(one.math, Math::Quantile(_)) {
+            continue;
+        }
+        let kind = one.math_property.as_ref().map(|(kind, _)| kind);
+        let reads = json!([one.event, one.properties, kind, one.group]).to_string();
+        match groups.iter_mut().find(|(other, _)| *other == reads) {
+            Some((_, members)) => members.push(at),
+            None => groups.push((reads, vec![at])),
+        }
+    }
+    groups.into_iter().map(|(_, members)| members).collect()
+}
+
+/// Values of quantile series that read the same events, from one statement: per bucket, or one total
+/// without `buckets`. Each series' samples are its own non-NULL values.
+async fn quantiles(
+    db: &toasty::Db,
+    project: uuid::Uuid,
+    query: &TrendsQuery,
+    group: &[&Series],
+    breakdowns: &Breakdowns,
+    range: &Range,
+    buckets: Option<&[ZonedDateTime]>,
+) -> Result<Vec<Values>, Failure> {
+    let mut sql = Sql::new(project);
+    let mut properties = Vec::new();
+    for series in group {
+        let Some((kind, key)) = &series.math_property else {
+            return Err(QueryError::new("A quantile needs a property.").into());
+        };
+        properties.push(sql.property(kind, key)?);
+    }
+    let read = read_once(&properties.iter().collect::<Vec<_>>());
+    let source = source(&mut sql, query, group[0], breakdowns, range.millis())?;
+    let columns = &source.columns;
+    let mut inner = read.inner;
+    let mut middle = Vec::new();
+    let mut values = Vec::new();
+    for (at, (value, json)) in read.outer.iter().enumerate() {
+        middle.push(format!("{value} AS j{at}"));
+        values.push(if *json {
+            number_of_json(&format!("t.j{at}"))
+        } else {
+            format!("t.j{at}")
+        });
+    }
+    if buckets.is_some() {
+        inner.push(format!("{} AS b", bucket_sql(range.interval)));
+        middle.push("u.b AS b".to_owned());
+    }
+    for (at, column) in columns.iter().enumerate() {
+        inner.push(format!("{column} AS k{at}"));
+        middle.push(format!("u.k{at} AS k{at}"));
+    }
+    let mut first: Vec<String> = buckets
+        .map(|_| "CAST(t.b AS INTEGER)".to_owned())
+        .into_iter()
+        .collect();
+    first.extend(values.iter().map(|value| format!("CAST({value} AS REAL)")));
+    let keys: Vec<String> = (0..columns.len()).map(|at| format!("t.k{at}")).collect();
+    let any = values
+        .iter()
+        .map(|value| format!("{value} IS NOT NULL"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let statement = format!(
+        "SELECT {} FROM (SELECT {} FROM (SELECT {} {}) u) t WHERE {any}",
+        select_list(&first, &keys),
+        middle.join(", "),
+        inner.join(", "),
+        source.from(false)
+    );
+    let offset = usize::from(buckets.is_some());
+    let mut kinds = vec![Type::I64; offset];
+    kinds.extend(std::iter::repeat_n(Type::F64, group.len()));
+    let rows = sql
+        .binds
+        .query(db, &statement, &types(&kinds, columns.len()))
+        .await?;
+    let index: HashMap<i64, usize> = buckets
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+        .map(|(index, bucket)| (bucket.timestamp().as_millisecond(), index))
+        .collect();
+    let width = buckets.map_or(1, <[ZonedDateTime]>::len);
+    let mut samples: Vec<HashMap<Vec<String>, Vec<Vec<f64>>>> = vec![HashMap::new(); group.len()];
+    for row in &rows {
+        let at = match buckets {
+            Some(_) => match index.get(&row.int(0)) {
+                Some(&at) => at,
+                None => continue,
+            },
+            None => 0,
+        };
+        let key = key_of(row, offset + group.len(), columns.len());
+        for (column, samples) in samples.iter_mut().enumerate() {
+            if let Some(value) = row.float(offset + column) {
+                samples
+                    .entry(key.clone())
+                    .or_insert_with(|| vec![Vec::new(); width])[at]
+                    .push(value);
+            }
+        }
+    }
+    group
+        .iter()
+        .zip(samples)
+        .map(|(series, samples)| {
+            let q = match series.math {
+                Math::Quantile(q) => q,
+                _ => 0.5,
+            };
+            let values = samples
+                .into_iter()
+                .map(|(key, per_bucket)| {
+                    let data = per_bucket
+                        .into_iter()
+                        .map(|samples| quantile(samples, q))
+                        .collect();
+                    (key, data)
+                })
+                .collect();
+            finish(values, breakdowns, width)
+        })
+        .collect()
+}
+
 /// Weekly and monthly actives over buckets at least that long are plain unique users.
 fn active_math(math: Math, interval: Interval) -> Math {
     match (math, interval) {
@@ -803,25 +955,6 @@ async fn totals(
     let from = source.from(series.counts_persons());
     let columns = &source.columns;
     let mut values = Values::new();
-    if let Math::Quantile(q) = series.math {
-        let select = select_list(&[format!("CAST({aggregate} AS REAL)")], columns);
-        let statement = format!("SELECT {select} {from} AND {aggregate} IS NOT NULL");
-        let rows = sql
-            .binds
-            .query(db, &statement, &types(&[Type::F64], columns.len()))
-            .await?;
-        let mut samples: HashMap<Vec<String>, Vec<f64>> = HashMap::new();
-        for row in &rows {
-            samples
-                .entry(key_of(row, 1, columns.len()))
-                .or_default()
-                .extend(row.float(0));
-        }
-        for (key, samples) in samples {
-            values.insert(key, vec![quantile(samples, q)]);
-        }
-        return finish(values, breakdowns, 1);
-    }
     let mut statement = if series.counts_persons() && !source.person {
         let (from, keys) = source.pairs(columns);
         let select = select_list(
@@ -995,4 +1128,296 @@ pub(super) async fn earliest(
             .ok()
             .map(|timestamp| timestamp.to_zoned_datetime(jiff::tz::TimeZone::UTC))
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::intake::writer::{EventWriter, NewEvent};
+
+    /// 2026-01-01T00:00:00Z.
+    const T0: i64 = 1_767_225_600_000;
+    const HOUR: i64 = 3_600_000;
+
+    /// Weekly and monthly actives match the rule they replace: per bucket start t, the actors with an event in
+    /// (t - window, t], by day, hour or minute, with persons merged or groups counted, per breakdown value and period.
+    #[tokio::test]
+    async fn active_users_count_each_window_as_before() {
+        let db = crate::db::open("turso::memory:").await.unwrap();
+        let project = uuid::Uuid::now_v7();
+        let mut seed: u64 = 7;
+        let mut next = |below: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % below
+        };
+        let actor = |id: &str| match id.strip_prefix("anon-") {
+            Some(n) if n.parse::<u32>().unwrap() < 3 => format!("user-{n}"),
+            _ => id.to_owned(),
+        };
+        let browsers = [Some("Chrome"), Some("Safari"), None];
+        let groups = [Some("g0"), Some("g1"), Some("g2"), None];
+        // (distinct ID, browser, `$group_0`, ms)
+        let mut views: Vec<(String, Option<&str>, Option<&str>, i64)> = Vec::new();
+        for _ in 0..400 {
+            let id = if next(3) == 0 {
+                format!("anon-{}", next(5))
+            } else {
+                format!("user-{}", next(10))
+            };
+            let at = T0 + (next(45 * 24) as i64 - 35 * 24) * HOUR + next(HOUR as u64) as i64;
+            let (browser, group) = (browsers[next(3) as usize], groups[next(4) as usize]);
+            views.push((id, browser, group, at));
+        }
+        let mut sent: Vec<(String, String, Value, i64)> = views
+            .iter()
+            .map(|(id, browser, group, at)| {
+                let mut properties = json!({});
+                if let Some(browser) = browser {
+                    properties["$browser"] = json!(browser);
+                }
+                if let Some(group) = group {
+                    properties["$group_0"] = json!(group);
+                }
+                ("$pageview".to_owned(), id.clone(), properties, *at)
+            })
+            .collect();
+        for n in 0..3 {
+            sent.push((
+                "$identify".to_owned(),
+                format!("user-{n}"),
+                json!({ "$anon_distinct_id": format!("anon-{n}") }),
+                T0 - 40 * 24 * HOUR,
+            ));
+        }
+        let (writer, task) = EventWriter::start(db.clone(), 10_000);
+        let batch = sent
+            .into_iter()
+            .map(|(event, distinct_id, properties, at)| {
+                let mut properties = properties.as_object().cloned().unwrap_or_default();
+                let person = crate::persons::prepare(&event, &mut properties);
+                NewEvent {
+                    uuid: uuid::Uuid::now_v7(),
+                    project_id: project,
+                    event,
+                    distinct_id,
+                    timestamp_ms: at,
+                    received_at_ms: at,
+                    properties: Value::Object(properties).to_string(),
+                    ip: None,
+                    person,
+                    exception: None,
+                }
+            })
+            .collect();
+        writer.try_send_all(batch).unwrap();
+        drop(writer);
+        task.await.unwrap();
+
+        let now = ZonedDateTime::now().with_time_zone(jiff::tz::TimeZone::UTC);
+        let (day, minute) = (
+            ("2026-01-01", "2026-01-10"),
+            ("2026-01-05T10:00:00Z", "2026-01-05T10:30:00Z"),
+        );
+        let cases = [
+            ("weekly_active", 7, "day", day, None, false),
+            ("monthly_active", 30, "day", day, None, false),
+            (
+                "weekly_active",
+                7,
+                "hour",
+                ("2026-01-05", "2026-01-05"),
+                None,
+                false,
+            ),
+            ("weekly_active", 7, "day", day, Some(0), true),
+            ("monthly_active", 30, "minute", minute, Some(0), false),
+            ("weekly_active", 7, "minute", minute, None, true),
+        ];
+        for (math, days, interval, (from, to), group, compare) in cases {
+            for breakdown in [false, true] {
+                let case = format!(
+                    "{math} {interval} group {group:?} compare {compare} breakdown {breakdown}"
+                );
+                let mut query = json!({
+                    "kind": "TrendsQuery",
+                    "series": [{ "kind": "EventsNode", "event": "$pageview", "math": math,
+                                 "math_group_type_index": group }],
+                    "dateRange": { "date_from": from, "date_to": to },
+                    "interval": interval,
+                });
+                if breakdown {
+                    query["breakdownFilter"] = json!({ "breakdown": "$browser" });
+                }
+                if compare {
+                    query["compareFilter"] = json!({ "compare": true });
+                }
+                let query: TrendsQuery = serde_json::from_value(query).unwrap();
+                let Ok(answer) = run(&db, project, &query, &now).await else {
+                    panic!("{case}");
+                };
+                // Per (period, breakdown value): the data, and per period its buckets' starts.
+                let mut got: BTreeMap<(String, String), Vec<f64>> = BTreeMap::new();
+                let mut periods: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+                for row in answer.results.as_array().unwrap() {
+                    let period = row["compare_label"]
+                        .as_str()
+                        .unwrap_or("current")
+                        .to_owned();
+                    let key = row["breakdown_value"].as_str().unwrap_or("").to_owned();
+                    let data = row["data"].as_array().unwrap().iter();
+                    got.insert(
+                        (period.clone(), key),
+                        data.map(|value| value.as_f64().unwrap()).collect(),
+                    );
+                    let starts = row["days"].as_array().unwrap().iter().map(|day| {
+                        let day = day.as_str().unwrap();
+                        match day.split_once(' ') {
+                            Some((date, time)) => format!("{date}T{time}Z"),
+                            None => format!("{day}T00:00:00Z"),
+                        }
+                        .parse::<jiff::Timestamp>()
+                        .unwrap()
+                        .as_millisecond()
+                    });
+                    periods.insert(period, starts.collect());
+                }
+
+                let unit = match interval {
+                    "minute" => 60_000,
+                    "hour" => HOUR,
+                    _ => DAY_MS,
+                };
+                let key_of = |browser: &Option<&str>| {
+                    if breakdown {
+                        browser.unwrap_or(NULL_VALUE)
+                    } else {
+                        ""
+                    }
+                    .to_owned()
+                };
+                let mut expected: BTreeMap<(String, String), Vec<f64>> = BTreeMap::new();
+                for (period, starts) in &periods {
+                    for (_, browser, _, _) in &views {
+                        let key = key_of(browser);
+                        let data = starts
+                            .iter()
+                            .map(|end| {
+                                let active: std::collections::HashSet<String> = views
+                                    .iter()
+                                    .filter(|(_, other, _, _)| key_of(other) == key)
+                                    .filter(|(_, _, _, at)| {
+                                        let truncated = at.div_euclid(unit) * unit;
+                                        truncated > end - days * DAY_MS && truncated <= *end
+                                    })
+                                    .filter_map(|(id, _, view_group, _)| match group {
+                                        Some(_) => view_group.map(str::to_owned),
+                                        None => Some(actor(id)),
+                                    })
+                                    .collect();
+                                active.len() as f64
+                            })
+                            .collect();
+                        expected.insert((period.clone(), key), data);
+                    }
+                }
+                expected.retain(|_, data: &mut Vec<f64>| data.iter().any(|value| *value > 0.0));
+                assert_eq!(periods.len(), if compare { 2 } else { 1 }, "{case}");
+                assert_eq!(got, expected, "{case}");
+            }
+        }
+    }
+
+    /// Quantiles of person properties read together, through one parse of each person's properties, give what
+    /// each gives alone, per day and as one total.
+    #[tokio::test]
+    async fn quantiles_of_person_properties_read_together_as_alone() {
+        let db = crate::db::open("turso::memory:").await.unwrap();
+        let project = uuid::Uuid::now_v7();
+        // (distinct ID, `$set`, views)
+        let people = [
+            ("ann", json!({ "age": 20, "height": 150 }), 1),
+            ("bob", json!({ "age": "30", "height": 171.5 }), 3),
+            ("cy", json!({ "age": 40 }), 2),
+            ("dee", json!({ "height": true }), 1),
+        ];
+        let mut sent = Vec::new();
+        for (distinct_id, set, count) in &people {
+            sent.push(("$set", *distinct_id, json!({ "$set": set }), 0));
+            sent.extend((0..*count).map(|n| ("$pageview", *distinct_id, json!({}), n * 24 * HOUR)));
+        }
+        sent.push((
+            "$pageview",
+            "anon",
+            json!({ "$process_person_profile": false }),
+            0,
+        ));
+        let (writer, task) = EventWriter::start(db.clone(), 1_000);
+        let batch = sent
+            .into_iter()
+            .map(|(event, distinct_id, properties, after)| {
+                let mut properties = properties.as_object().cloned().unwrap_or_default();
+                let person = crate::persons::prepare(event, &mut properties);
+                NewEvent {
+                    uuid: uuid::Uuid::now_v7(),
+                    project_id: project,
+                    event: event.to_owned(),
+                    distinct_id: distinct_id.to_owned(),
+                    timestamp_ms: T0 + HOUR + after,
+                    received_at_ms: T0,
+                    properties: Value::Object(properties).to_string(),
+                    ip: None,
+                    person,
+                    exception: None,
+                }
+            })
+            .collect();
+        writer.try_send_all(batch).unwrap();
+        drop(writer);
+        task.await.unwrap();
+
+        let now = ZonedDateTime::now().with_time_zone(jiff::tz::TimeZone::UTC);
+        let series = |math: &str, key: &str| {
+            json!({ "kind": "EventsNode", "event": "$pageview", "math": math, "math_property": key,
+                    "math_property_type": "person_properties" })
+        };
+        let all = [
+            series("median", "age"),
+            series("p90", "height"),
+            series("p99", "age"),
+        ];
+        let answers = |series: Vec<Value>, total: bool| {
+            let mut query = json!({
+                "kind": "TrendsQuery",
+                "series": series,
+                "dateRange": { "date_from": "2026-01-01", "date_to": "2026-01-04" },
+                "interval": "day",
+            });
+            if total {
+                query["trendsFilter"] = json!({ "display": "BoldNumber" });
+            }
+            let query: TrendsQuery = serde_json::from_value(query).unwrap();
+            let (db, now) = (db.clone(), now.clone());
+            async move {
+                let Ok(answer) = run(&db, project, &query, &now).await else {
+                    panic!("{series:?}");
+                };
+                let figure = if total { "aggregated_value" } else { "data" };
+                let rows = answer.results.as_array().unwrap().iter();
+                rows.map(|row| row[figure].clone()).collect::<Vec<Value>>()
+            }
+        };
+        for total in [false, true] {
+            let together = answers(all.to_vec(), total).await;
+            let mut alone = Vec::new();
+            for one in &all {
+                alone.extend(answers(vec![one.clone()], total).await);
+            }
+            assert_eq!(together, alone, "total {total}");
+        }
+        // Ages 20, 30, 30, 30, 40, 40; heights 150, 171.5, 171.5, 171.5.
+        let totals = answers(all[..2].to_vec(), true).await;
+        assert_eq!(totals, [json!(30.0), json!(171.5)]);
+    }
 }

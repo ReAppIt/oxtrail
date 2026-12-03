@@ -42,6 +42,20 @@ impl QueryError {
 pub enum Failure {
     Invalid(QueryError),
     Database(toasty::Error),
+    /// Web analytics is being rebuilt from stored events; the percent of them read so far.
+    Rebuilding(u8),
+}
+
+/// Seconds a client waits before asking again while web analytics is being rebuilt.
+pub const REBUILDING_RETRY_SECONDS: u64 = 10;
+
+impl Failure {
+    /// What the dashboard shows while web analytics is being rebuilt.
+    pub fn rebuilding_detail(percent: u8) -> String {
+        format!(
+            "Web analytics is being rebuilt: {percent}% of stored events read. It answers again when that is done."
+        )
+    }
 }
 
 impl From<QueryError> for Failure {
@@ -70,6 +84,20 @@ impl IntoResponse for Failure {
             )
                 .into_response(),
             Self::Database(error) => crate::auth::unavailable(error),
+            Self::Rebuilding(percent) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(
+                    axum::http::header::RETRY_AFTER,
+                    REBUILDING_RETRY_SECONDS.to_string(),
+                )],
+                Json(json!({
+                    "type": "server_error",
+                    "code": "web_analytics_rebuilding",
+                    "detail": Self::rebuilding_detail(percent),
+                    "attr": null,
+                })),
+            )
+                .into_response(),
         }
     }
 }
@@ -103,7 +131,7 @@ async fn query(
     let Some(query) = body.get("query") else {
         return Failure::from(QueryError::new("The body needs a `query`.")).into_response();
     };
-    match run(&state.db, project.id, query).await {
+    match run(&state.db, state.events.web(), project.id, query).await {
         Ok(response) => Json(response).into_response(),
         Err(failure) => failure.into_response(),
     }
@@ -120,8 +148,13 @@ pub struct Answer {
     pub extra: Map<String, Value>,
 }
 
-/// Runs one query and wraps its rows in PostHog's response envelope.
-pub async fn run(db: &toasty::Db, project: uuid::Uuid, query: &Value) -> Result<Value, Failure> {
+/// Runs one query in PostHog's response envelope; a valid web analytics query answers 503 while `web_fill` runs.
+pub async fn run(
+    db: &toasty::Db,
+    web_fill: &crate::web::Fill,
+    project: uuid::Uuid,
+    query: &Value,
+) -> Result<Value, Failure> {
     filters::regex_budget([query])?;
     let source = match query.get("kind").and_then(Value::as_str) {
         Some("InsightVizNode") => query
@@ -130,12 +163,17 @@ pub async fn run(db: &toasty::Db, project: uuid::Uuid, query: &Value) -> Result<
         _ => query,
     };
     let now = ZonedDateTime::now().with_time_zone(jiff::tz::TimeZone::UTC);
-    let answer = match source.get("kind").and_then(Value::as_str) {
+    let kind = source.get("kind").and_then(Value::as_str);
+    let answer = match kind {
         Some("TrendsQuery") => trends::run(db, project, &parse(source)?, &now).await?,
         Some("FunnelsQuery") => funnels::run(db, project, &parse(source)?, &now).await?,
         Some("RetentionQuery") => retention::run(db, project, &parse(source)?, &now).await?,
-        Some("WebOverviewQuery") => web::overview(db, project, &parse(source)?, &now).await?,
-        Some("WebStatsTableQuery") => web::stats(db, project, &parse(source)?, &now).await?,
+        Some("WebOverviewQuery") => {
+            web::overview(db, web_fill, project, &parse(source)?, &now).await?
+        }
+        Some("WebStatsTableQuery") => {
+            web::stats(db, web_fill, project, &parse(source)?, &now).await?
+        }
         Some("WebVitalsPathBreakdownQuery") => {
             web_vitals::path_breakdown(db, project, source, &now).await?
         }
