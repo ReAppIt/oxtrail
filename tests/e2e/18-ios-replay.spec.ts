@@ -71,7 +71,7 @@ async function shopOnSimulator(page: Page, baseURL: string | undefined) {
   return run;
 }
 
-/** Prints each recording of the page's project as the API lists it: who, when, how many events and clicks. */
+/** Prints each recording of the page's project, then the signed-in session's events with posthog-ios's replay state. */
 async function logRecordings(page: Page) {
   await listRecordings(page).catch((error: unknown) =>
     console.log(`no recordings listed: ${String(error)}`),
@@ -103,6 +103,27 @@ async function listRecordings(page: Page) {
     );
   }
   if (results.length === 0) console.log(`no recordings yet (${response.status()})`);
+  const signedIn = results.find((recording) => recording.person?.name === email);
+  if (!signedIn) return;
+  const session = [{ key: "$session_id", value: signedIn.id, operator: "exact", type: "event" }];
+  const answer = await page.request.get(
+    `/api/projects/${project}/events/?limit=100&properties=${encodeURIComponent(JSON.stringify(session))}`,
+  );
+  const { results: events = [] } = (await answer.json()) as {
+    results?: { event: string; timestamp: string; properties: Record<string, unknown> }[];
+  };
+  for (const { event, timestamp, properties } of [...events].sort((a, b) =>
+    a.timestamp.localeCompare(b.timestamp),
+  )) {
+    const [status, hold, unsent] = [
+      properties.$recording_status,
+      properties.$sdk_debug_replay_flush_hold_reason ?? "none",
+      properties.$sdk_debug_replay_internal_buffer_length,
+    ].map((value) => JSON.stringify(value));
+    console.log(
+      `  ${timestamp} ${event}: replay ${status}, hold ${hold}, ${unsent} snapshots unsent`,
+    );
+  }
 }
 
 test("posthog-ios and sentry-cocoa on a simulator: the shop's data, the app's lifecycle, a recording and the failed checkout", async ({
@@ -153,7 +174,7 @@ test("posthog-ios and sentry-cocoa on a simulator: the shop's data, the app's li
   ).toBeVisible();
 });
 
-// Gap in posthog-ios 4.2.1: it sent the signed-in session's first frame only, none of its touches (CI run 47079211567).
+// Gap in posthog-ios 4.2.1, intermittent: run 47079211567 got only the signed-in session's first frame though replay was active and unbuffered before the first tap.
 test.fixme("posthog-ios on a simulator: the signed-in recording counts Maestro's taps", async ({
   page,
   baseURL,
@@ -163,7 +184,7 @@ test.fixme("posthog-ios on a simulator: the signed-in recording counts Maestro's
   await expectRecording(page, { email, sentBy: "posthog-ios" });
 });
 
-// Gap: Oxtrail keeps posthog-ios's rrweb/network@1 events in the recording, but the player shows no requests.
+// Gap: Oxtrail never answers capturePerformance.network_timing, so posthog-ios sends no requests and the player lists none.
 test.fixme("posthog-ios on a simulator: the recording lists sentry-cocoa's report of the failed checkout as a network request", async ({
   page,
   baseURL,
