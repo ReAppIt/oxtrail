@@ -1,8 +1,16 @@
 import PostHog, { PostHogProvider, usePostHog } from "posthog-react-native";
 import { useState } from "react";
-import { Button, KeyboardAvoidingView, StyleSheet, Text, TextInput } from "react-native";
+import { Button, Keyboard, KeyboardAvoidingView, StyleSheet, Text, TextInput } from "react-native";
 
-import { addToCart, checkOut, signIn } from "./src/shop";
+import {
+  addToCart,
+  checkOut,
+  linkLoyaltyCard,
+  shopForCompany,
+  signIn,
+  signOut,
+  viewCart,
+} from "./src/shop";
 
 export default function App({ client }: { client: PostHog }) {
   return (
@@ -15,7 +23,7 @@ export default function App({ client }: { client: PostHog }) {
 function Shop() {
   const posthog = usePostHog();
   const [cart, setCart] = useState(0);
-  const [paymentFailed, setPaymentFailed] = useState(false);
+  const [status, setStatus] = useState("");
   const [email, setEmail] = useState("");
   const [user, setUser] = useState<string>();
 
@@ -36,16 +44,53 @@ function Shop() {
         {cart === 0 ? "Your cart is empty." : `${cart} in your cart.`}
       </Text>
       <Button
+        testID="view-cart"
+        title="View cart"
+        onPress={() => {
+          viewCart(posthog);
+          setStatus("Viewing your cart.");
+        }}
+      />
+      <Button
         testID="check-out"
         title="Check out"
         onPress={() => {
           checkOut(posthog);
-          setPaymentFailed(true);
+          setStatus("The payment failed: it was reported.");
         }}
       />
-      {paymentFailed ? <Text>The payment failed: it was reported.</Text> : null}
+      {status ? <Text accessibilityLiveRegion="polite">{status}</Text> : null}
       {user ? (
-        <Text>Signed in as {user}.</Text>
+        <>
+          <Text>Signed in as {user}.</Text>
+          <Button
+            testID="link-card"
+            title="Link loyalty card"
+            onPress={() => {
+              linkLoyaltyCard(posthog, user);
+              setStatus("Loyalty card linked.");
+            }}
+          />
+          <Button
+            testID="shop-for-company"
+            title="Shop for a company"
+            onPress={() => {
+              shopForCompany(posthog);
+              setStatus("Shopping for Oxtrail.");
+            }}
+          />
+          <Button
+            testID="sign-out"
+            title="Sign out"
+            onPress={() => {
+              void signOut(posthog).then(() => {
+                setUser(undefined);
+                setEmail("");
+                setStatus("Signed out.");
+              });
+            }}
+          />
+        </>
       ) : (
         <>
           <Text nativeID="email-label">Email</Text>
@@ -65,6 +110,7 @@ function Shop() {
               const trimmed = email.trim();
               if (!trimmed) return;
               signIn(posthog, trimmed);
+              Keyboard.dismiss();
               setUser(trimmed);
             }}
           />

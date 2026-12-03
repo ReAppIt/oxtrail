@@ -9,6 +9,7 @@ class ShopApp : Application() {
             this,
             BuildConfig.OXTRAIL_HOST,
             BuildConfig.OXTRAIL_TOKEN,
+            BuildConfig.RUN_ID,
             BuildConfig.SENTRY_DSN,
             debug = BuildConfig.DEBUG,
             replay = true,

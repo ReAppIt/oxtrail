@@ -1,31 +1,24 @@
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { type Locator, type Page, expect, test } from "@playwright/test";
+import { expect, test } from "@playwright/test";
 
-import { createProject, signIn, waitForEvent } from "./admin.ts";
+import { createProject, signIn } from "./admin.ts";
+import {
+  expectCheckoutReports,
+  expectLifecycle,
+  expectRecording,
+  expectShop,
+} from "./mobile-shop.ts";
 
 const project = fileURLToPath(new URL("../../examples/android/", import.meta.url));
+const email = "android-device@example.com";
 
 test.skip(
   process.env.OXTRAIL_DEVICE !== "android",
   "needs an Android emulator: CI's devices workflow sets OXTRAIL_DEVICE=android",
 );
 
-function tab(page: Page, name: string) {
-  return page.getByRole("navigation", { name: "Project" }).getByRole("link", { name });
-}
-
-/** Each row's occurrences and users, as the Errors tab lists them. */
-function issueCounts(rows: Locator) {
-  return rows.evaluateAll((found) =>
-    found.map((row) => {
-      const cells = row.querySelectorAll("td");
-      return { occurrences: Number(cells[0]?.textContent), users: Number(cells[1]?.textContent) };
-    }),
-  );
-}
-
-test("posthog-android and Sentry's Android SDK on an emulator: a recording, and the failed checkout reported twice", async ({
+test("posthog-android and Sentry's Android SDK on an emulator: the shop's data, the app's lifecycle, a recording and the failed checkout", async ({
   page,
   baseURL,
 }) => {
@@ -43,6 +36,7 @@ test("posthog-android and Sentry's Android SDK on an emulator: a recording, and 
   const port = new URL(baseURL ?? "http://127.0.0.1:8199").port;
   const dsn = new URL(shown?.trim() ?? "");
   dsn.host = `10.0.2.2:${port}`;
+  const run = Date.now().toString(36);
   execFileSync(
     "./gradlew",
     [
@@ -51,6 +45,7 @@ test("posthog-android and Sentry's Android SDK on an emulator: a recording, and 
       `-PoxtrailHost=http://10.0.2.2:${port}`,
       `-PoxtrailToken=${token}`,
       `-PsentryDsn=${dsn.href}`,
+      `-PrunId=${run}`,
     ],
     { cwd: project, stdio: "inherit", timeout: 840_000 },
   );
@@ -60,33 +55,40 @@ test("posthog-android and Sentry's Android SDK on an emulator: a recording, and 
     timeout: 300_000,
   });
 
-  await tab(page, "Events").click();
-  await waitForEvent(page, "add_to_cart");
-  await waitForEvent(page, "$identify");
+  await expectShop(page, {
+    platform: "android",
+    run,
+    email,
+    lib: "posthog-android",
+    os: "Android",
+    deviceProperties: [
+      "$lib_version",
+      "$app_version",
+      "$app_build",
+      "$os_version",
+      "$device_manufacturer",
+      "$device_model",
+      "$screen_width",
+      "$screen_height",
+      "$locale",
+      "$timezone",
+    ],
+    sendsNull: false,
+    // posthog-android names the activity as a screen when it starts.
+    screens: { Cart: 1, MainActivity: 1 },
+    service: "android-shop",
+  });
+  await expectLifecycle(page);
 
-  await tab(page, "Replays").click();
-  const row = page.getByRole("row").filter({ hasText: "com.oxtrail.shop.MainActivity" });
-  await expect(async () => {
-    await page.reload();
-    await expect(row).toBeVisible({ timeout: 1_000 });
-  }).toPass({ timeout: 120_000 });
-  // The recording started anonymously; identify made it the person's.
-  await expect(row).toContainText("android-device@example.com");
-  await row.getByRole("link").click();
-  await expect(page.getByText("posthog-android", { exact: true })).toBeVisible();
-  await expect(page.frameLocator(".replay-screen iframe").locator("img").first()).toBeVisible();
+  // posthog-android records the app's logcat errors as console lines.
+  await expectRecording(page, {
+    email,
+    sentBy: "posthog-android",
+    consoleLine: "Shop: Payment failed: Payment provider unreachable",
+  });
 
-  // Both SDKs send the Throwable's own frames: count both reports, in one issue or two, each issue one user.
-  await tab(page, "Errors").click();
-  const issues = page.getByRole("row").filter({ hasText: "Payment provider unreachable" });
-  await expect(async () => {
-    await page.reload();
-    const counts = await issueCounts(issues);
-    expect(counts.reduce((sum, issue) => sum + issue.occurrences, 0)).toBe(2);
-    expect(counts.map((issue) => issue.users)).toEqual(counts.map(() => 1));
-  }).toPass({ timeout: 60_000 });
-  console.log(`Android: the failed checkout's reports are in ${await issues.count()} issue(s)`);
-  await issues.first().getByRole("link").click();
+  // Both SDKs send the Throwable's own frames.
+  await expectCheckoutReports(page);
   await expect(
     page.getByRole("heading", { name: "IllegalStateException", exact: true }),
   ).toBeVisible();

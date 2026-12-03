@@ -12,13 +12,15 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "1.0"
-        // `./gradlew installDebug -PoxtrailHost=… -PoxtrailToken=phc_… -PsentryDsn=…` points the app at your server.
+        // `./gradlew installDebug -PoxtrailHost=… -PoxtrailToken=phc_… -PsentryDsn=… -PrunId=…` points the app at your server.
         val host = providers.gradleProperty("oxtrailHost").getOrElse("http://10.0.2.2:8000")
         val token = providers.gradleProperty("oxtrailToken").getOrElse("")
         val sentryDsn = providers.gradleProperty("sentryDsn").getOrElse("")
+        val runId = providers.gradleProperty("runId").getOrElse("manual")
         buildConfigField("String", "OXTRAIL_HOST", "\"$host\"")
         buildConfigField("String", "OXTRAIL_TOKEN", "\"$token\"")
         buildConfigField("String", "SENTRY_DSN", "\"$sentryDsn\"")
+        buildConfigField("String", "RUN_ID", "\"$runId\"")
     }
 
     buildFeatures {

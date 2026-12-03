@@ -1,9 +1,11 @@
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { type Page, expect } from "@playwright/test";
+import { promisify } from "node:util";
+import { expect } from "@playwright/test";
 
-import { createProject, signIn, waitForEvent, waitForLog, test } from "./admin.ts";
+import { createProject, signIn, test } from "./admin.ts";
+import { expectShop, tab, unreachableAtFirst } from "./mobile-shop.ts";
 
 const project = fileURLToPath(new URL("../../examples/android/", import.meta.url));
 
@@ -12,11 +14,7 @@ test.skip(
   "needs the Android SDK: set ANDROID_HOME",
 );
 
-function tab(page: Page, name: string) {
-  return page.getByRole("navigation", { name: "Project" }).getByRole("link", { name });
-}
-
-test("posthog-android and Sentry's Android SDK: events, the person, a log and one error issue show in the dashboard", async ({
+test("posthog-android and Sentry's Android SDK: the shop's events, person, group, screens, logs and one error issue show in the dashboard", async ({
   page,
   baseURL,
 }) => {
@@ -27,38 +25,52 @@ test("posthog-android and Sentry's Android SDK: events, the person, a log and on
     (await page.getByRole("region", { name: "Sentry DSN" }).locator("code").textContent()) ?? "";
 
   const run = Date.now().toString(36);
-  const gradlew = process.platform === "win32" ? "gradlew.bat" : "./gradlew";
-  execFileSync(
-    gradlew,
-    ["--quiet", ":app:testDebugUnitTest", "--tests", "com.oxtrail.shop.ShopRunner"],
-    {
-      cwd: project,
-      env: {
-        ...process.env,
-        OXTRAIL_HOST: baseURL,
-        OXTRAIL_TOKEN: token,
-        SENTRY_DSN: dsn.trim(),
-        RUN_ID: run,
+  const oxtrail = await unreachableAtFirst(baseURL ?? "");
+  try {
+    await promisify(execFile)(
+      process.platform === "win32" ? "gradlew.bat" : "./gradlew",
+      ["--quiet", ":app:testDebugUnitTest", "--tests", "com.oxtrail.shop.ShopRunner"],
+      {
+        cwd: project,
+        env: {
+          ...process.env,
+          OXTRAIL_HOST: oxtrail.url,
+          OXTRAIL_TOKEN: token,
+          SENTRY_DSN: dsn.trim(),
+          RUN_ID: run,
+        },
+        maxBuffer: 64 * 1024 * 1024,
+        timeout: 840_000,
       },
-      stdio: "pipe",
-      timeout: 840_000,
-    },
-  );
-  const email = `android-${run}@example.com`;
+    );
+  } finally {
+    await oxtrail.close();
+  }
+  expect(oxtrail.refused()).toBeGreaterThan(0);
 
-  await tab(page, "Events").click();
-  await waitForEvent(page, "add_to_cart");
-  await waitForEvent(page, "$identify");
-  await expect(page.getByRole("row", { name: /add_to_cart/ })).toContainText(email);
-  await page.getByRole("button", { name: "add_to_cart" }).click();
-  await expect(page.getByText("posthog-android", { exact: true })).toBeVisible();
-  await expect(page.getByText("Android", { exact: true }).first()).toBeVisible();
-
-  await page.getByRole("link", { name: email }).first().click();
-  await expect(page.getByRole("heading", { name: email })).toBeVisible();
-  await expect(page.getByText("Identified")).toBeVisible();
-
-  await waitForLog(page, "Added to cart", "android-shop");
+  await expectShop(page, {
+    platform: "android",
+    run,
+    email: `android-${run}@example.com`,
+    lib: "posthog-android",
+    os: "Android",
+    deviceProperties: [
+      "$lib_version",
+      "$app_version",
+      "$app_build",
+      "$os_version",
+      "$device_model",
+      "$screen_width",
+      "$screen_height",
+      "$locale",
+      "$timezone",
+    ],
+    sendsNull: false,
+    // Robolectric starts the activity, which posthog-android names as a screen.
+    screens: { Cart: 1, MainActivity: 1 },
+    service: "android-shop",
+    upAt: oxtrail.upAt(),
+  });
 
   // Both SDKs send the Throwable's own frames, and Sentry's user is PostHog's distinct ID: one issue, one user.
   await tab(page, "Errors").click();
