@@ -332,6 +332,9 @@ posthog-js `packages/browser/src/posthog-core.ts`, `packages/browser/src/extensi
   queue, or a spool that can't be written, answers 503 (V1: with `Retry-After: 1`). A failed batch write is
   retried with backoff, never dropped; after 10 tries it's written one event at a time, and only an event that
   still fails is lost (logged). On startup, events a crash left in the spool are stored, skipping stored ones.
+  A 200 means the events are written to the spool file but not yet synced to the disk: a process crash loses
+  none of them, while a power loss can lose those accepted after the writer's last sync, which it runs before
+  every batch it stores.
 - Properties over 1 MiB: legacy capture answers 413 for the request; Capture V1 stores the event with `{}`
   (without its person changes when the properties as sent are over 1 MiB).
 - The token, and whether it names a project, are checked before any event is read (§8). So a request without

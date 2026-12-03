@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use super::spool::{self, Spool};
+use super::spool::{self, Lines, Spool};
 
 use crate::definitions::{Known, Sightings};
 use crate::errors::ExceptionStep;
@@ -183,18 +183,18 @@ impl EventWriter {
             return Ok(());
         }
         let budget = Arc::new(self.reserve(events.iter().map(NewEvent::weight).sum())?);
+        let lines = match self.spool {
+            Some(_) => Some(Lines::new(&events).map_err(refuse)?),
+            None => None,
+        };
         // One lock over spooling and queueing, so the queue keeps the spool's order.
         let mut spool = self.spool.as_ref().map(|spool| lock(spool));
         let permits = self
             .sender
             .try_reserve_many(events.len())
             .map_err(|_| QueueFull)?;
-        let segment = match spool.as_deref_mut().map(|spool| spool.append(&events)) {
-            Some(Ok(id)) => Some(id),
-            Some(Err(error)) => {
-                tracing::error!(%error, "cannot write the spool; refusing events");
-                return Err(QueueFull);
-            }
+        let segment = match spool.as_deref_mut().zip(lines.as_ref()) {
+            Some((spool, lines)) => Some(spool.append(lines).map_err(refuse)?),
             None => None,
         };
         for (permit, event) in permits.zip(events) {
@@ -316,6 +316,40 @@ impl EventWriter {
 
 fn lock(spool: &Mutex<Spool>) -> std::sync::MutexGuard<'_, Spool> {
     spool.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn refuse(error: std::io::Error) -> QueueFull {
+    tracing::error!(%error, "cannot write the spool; refusing events");
+    QueueFull
+}
+
+/// Runs file work on the blocking pool, so no async worker waits for the disk; its panic resumes here.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(value) => value,
+        Err(error) => std::panic::resume_unwind(error.into_panic()),
+    }
+}
+
+/// Syncs all the spool wrote so far; the lock is held only to take and record it, so appends never wait for the disk.
+async fn sync_spool(spool: &Mutex<Spool>) {
+    let unsynced = lock(spool).unsynced();
+    if unsynced.is_empty() {
+        return;
+    }
+    let unsynced = blocking(move || {
+        unsynced.sync();
+        unsynced
+    })
+    .await;
+    lock(spool).synced(&unsynced);
+}
+
+/// Deletes the segments [`Spool::finished`] returned, outside the spool's lock.
+async fn delete_segments(finished: Vec<std::path::PathBuf>) {
+    if !finished.is_empty() {
+        blocking(move || spool::delete(&finished)).await;
+    }
 }
 
 /// Stores the events a previous run spooled but may not have written, a segment at a time and a
@@ -486,10 +520,13 @@ async fn run(
             () = tokio::time::sleep_until(retry.unwrap_or(now)), if retry.is_some() => {}
         }
     }
-    if let Some(spool) = &writer.spool
-        && let Err(error) = lock(spool).close_current()
-    {
-        tracing::warn!(%error, "could not close the spool");
+    if let Some(spool) = &writer.spool {
+        let finished = {
+            let mut spool = lock(spool);
+            spool.close_current();
+            spool.finished()
+        };
+        delete_segments(finished).await;
     }
 }
 
@@ -613,10 +650,16 @@ async fn write_events(
     known: &mut Known,
     web: &crate::web::Fill,
 ) -> bool {
-    if let Some(spool) = spool
-        && let Err(error) = lock(spool).sync()
-    {
-        tracing::warn!(%error, "could not flush the spool");
+    let mut segments: HashMap<u64, u64> = HashMap::new();
+    for segment in batch.iter().filter_map(|queued| queued.segment) {
+        *segments.entry(segment).or_default() += 1;
+    }
+    if let Some(spool) = spool {
+        sync_spool(spool).await;
+        debug_assert!(
+            lock(spool).covers(&segments),
+            "a batch is stored before its spool lines are synced"
+        );
     }
     let (mut rest, mut web_failed) = (batch, false);
     while !rest.is_empty() {
@@ -634,16 +677,14 @@ async fn write_events(
         rest = after;
     }
     if let Some(spool) = spool {
-        let mut stored: HashMap<u64, u64> = HashMap::new();
-        for queued in batch {
-            if let Some(segment) = queued.segment {
-                *stored.entry(segment).or_default() += 1;
+        let finished = {
+            let mut spool = lock(spool);
+            for (segment, count) in segments {
+                spool.stored(segment, count);
             }
-        }
-        let mut spool = lock(spool);
-        for (segment, count) in stored {
-            spool.stored(segment, count);
-        }
+            spool.finished()
+        };
+        delete_segments(finished).await;
     }
     web_failed
 }
@@ -1405,17 +1446,23 @@ mod tests {
         assert_eq!(writer.web().rebuilding(), None);
         assert_eq!(count(&db, "web_views").await, 10_000);
 
-        // Shutting down doesn't wait for a fill.
+        // Shutting down ends the step in progress and runs no other.
         forget(&writer).await;
         let fill = start_fill(&writer);
         first_step(&writer).await;
         fill.abort();
+        let _ = fill.await;
         drop(writer);
-        tokio::time::timeout(Duration::from_secs(1), task)
+        let views = count(&db, "web_views").await;
+        tokio::time::timeout(Duration::from_secs(120), task)
             .await
-            .expect("the writer waited for the fill")
+            .expect("the writer hung")
             .unwrap();
-        assert!(count(&db, "web_views").await < 10_000);
+        let after = count(&db, "web_views").await;
+        assert!(
+            after <= views + 2_000 && after < 10_000,
+            "{views} views at shutdown, {after} once the writer ended: it went on with the fill"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1539,5 +1586,67 @@ mod tests {
         assert!(task.await.unwrap());
         assert_eq!(count(&db, "events").await, 2);
         assert!(fill.rebuilding().is_some());
+    }
+
+    /// The batch spans a segment closed after the last sync and the one after it. While its store waits for the
+    /// write turn, a sync already covers it and nothing is deleted; once stored, only the closed segment goes.
+    #[tokio::test]
+    async fn a_batch_is_stored_after_its_segments_sync_and_before_any_is_deleted() {
+        let db = crate::db::open("turso::memory:").await.unwrap();
+        let dir = std::env::temp_dir().join(format!("oxtrail-writer-{}", uuid::Uuid::now_v7()));
+        let spool = Mutex::new(Spool::open(&dir).unwrap());
+        let append = |event: NewEvent| {
+            let segment = lock(&spool).append(&Lines::new(std::slice::from_ref(&event)).unwrap());
+            Queued {
+                event,
+                segment: Some(segment.unwrap()),
+                _budget: None,
+            }
+        };
+        let mut batch = vec![append(pageview("{}".into()))];
+        sync_spool(&spool).await;
+        batch.push(append(pageview("{}".into())));
+        lock(&spool).close_current();
+        batch.push(append(pageview("{}".into())));
+        let [old, new] = [batch[0].segment, batch[2].segment].map(Option::unwrap);
+        let all = HashMap::from([(old, 2), (new, 1)]);
+        assert!(!lock(&spool).covers(&all));
+        let files = || {
+            let mut files: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            files.sort();
+            files
+        };
+        let both = files();
+        assert_eq!(both.len(), 2);
+
+        let mut held = db.clone();
+        let turn = held.transaction().await.unwrap();
+        let (mut writing, mut known, fill) =
+            (db.clone(), Known::default(), crate::web::Fill::default());
+        let write = write_events(&mut writing, &batch, Some(&spool), &mut known, &fill);
+        let check = async {
+            tokio::time::timeout(Duration::from_secs(120), async {
+                while !lock(&spool).covers(&all) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the batch is synced before its store, which waits for the turn");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(count(&db, "events").await, 0);
+            assert_eq!(files(), both, "nothing is deleted before the store");
+            turn.rollback().await.unwrap();
+        };
+        tokio::join!(write, check);
+        assert_eq!(count(&db, "events").await, 3);
+        assert_eq!(
+            files(),
+            [std::ffi::OsString::from(format!("{new:020}.jsonl"))],
+            "the closed segment is deleted, the open one stays"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

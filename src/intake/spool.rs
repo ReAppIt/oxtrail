@@ -1,10 +1,12 @@
-//! Accepted events on disk until the writer has stored them, so a crash loses none: JSON lines in
-//! numbered segment files under `<data dir>/spool`. A segment is deleted once closed and fully stored.
+//! Accepted events as JSON lines in numbered segments under `<data dir>/spool` until stored. A 200 means they are
+//! written (in the page cache), so a process crash loses none; before each batch the writer syncs all written so far,
+//! so a power loss loses what came after its last sync. Stored, closed segments are deleted; a restart stores the rest.
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::writer::NewEvent;
@@ -18,22 +20,75 @@ pub struct Spool {
     dir: PathBuf,
     current: Option<Segment>,
     next_id: u64,
-    /// Per segment: events appended, events stored, whether it's closed.
+    /// Per segment that isn't deleted yet.
     progress: HashMap<u64, Progress>,
+    /// A segment was created since the last sync, so the directory needs one too.
+    created: bool,
 }
 
 struct Segment {
     id: u64,
-    file: File,
+    file: Arc<File>,
     bytes: u64,
     opened: Instant,
 }
 
-#[derive(Default)]
 struct Progress {
     appended: u64,
+    /// Appended events a finished sync covered.
+    synced: u64,
     stored: u64,
     closed: bool,
+    /// Dropped once the segment is closed and a sync has taken it.
+    file: Option<Arc<File>>,
+}
+
+/// Events encoded as spool lines, outside the spool's lock.
+pub struct Lines {
+    bytes: Vec<u8>,
+    events: u64,
+}
+
+impl Lines {
+    pub fn new(events: &[NewEvent]) -> std::io::Result<Self> {
+        let mut bytes = Vec::new();
+        for event in events {
+            serde_json::to_writer(&mut bytes, event)?;
+            bytes.push(b'\n');
+        }
+        Ok(Self {
+            bytes,
+            events: events.len() as u64,
+        })
+    }
+}
+
+/// What the spool wrote since its last sync: [`Spool::unsynced`], then [`Unsynced::sync`] outside the lock,
+/// then [`Spool::synced`].
+pub struct Unsynced {
+    /// Segment, its appended events when taken, its file.
+    files: Vec<(u64, u64, Arc<File>)>,
+    dir: Option<PathBuf>,
+}
+
+impl Unsynced {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.dir.is_none()
+    }
+
+    /// Fsyncs the segments, then the directory if a segment was created; blocks, and logs what fails.
+    pub fn sync(&self) {
+        for (id, _, file) in &self.files {
+            if let Err(error) = file.sync_data() {
+                tracing::warn!(%error, id, "could not sync a spool segment");
+            }
+        }
+        if let Some(dir) = &self.dir
+            && let Err(error) = File::open(dir).and_then(|dir| dir.sync_all())
+        {
+            tracing::warn!(%error, "could not sync the spool directory");
+        }
+    }
 }
 
 impl Spool {
@@ -46,23 +101,37 @@ impl Spool {
             current: None,
             next_id,
             progress: HashMap::new(),
+            created: false,
         })
     }
 
-    /// Writes `events` to the current segment; returns its id for [`Spool::stored`].
-    pub fn append(&mut self, events: &[NewEvent]) -> std::io::Result<u64> {
+    /// Writes `lines` to the current segment, without syncing; returns its id for [`Spool::stored`].
+    pub fn append(&mut self, lines: &Lines) -> std::io::Result<u64> {
         if self.current.as_ref().is_some_and(|segment| {
             segment.bytes >= MAX_SEGMENT_BYTES || segment.opened.elapsed() >= MAX_SEGMENT_AGE
         }) {
-            self.close_current()?;
+            self.close_current();
         }
         if self.current.is_none() {
             let id = self.next_id;
             self.next_id += 1;
-            let file = OpenOptions::new()
-                .create_new(true)
-                .append(true)
-                .open(self.path(id))?;
+            let file = Arc::new(
+                OpenOptions::new()
+                    .create_new(true)
+                    .append(true)
+                    .open(self.path(id))?,
+            );
+            self.created = true;
+            self.progress.insert(
+                id,
+                Progress {
+                    appended: 0,
+                    synced: 0,
+                    stored: 0,
+                    closed: false,
+                    file: Some(file.clone()),
+                },
+            );
             self.current = Some(Segment {
                 id,
                 file,
@@ -70,16 +139,58 @@ impl Spool {
                 opened: Instant::now(),
             });
         }
-        let mut lines = Vec::new();
-        for event in events {
-            serde_json::to_writer(&mut lines, event)?;
-            lines.push(b'\n');
-        }
         let segment = self.current.as_mut().expect("opened above");
-        segment.file.write_all(&lines)?;
-        segment.bytes += lines.len() as u64;
-        self.progress.entry(segment.id).or_default().appended += events.len() as u64;
+        (&*segment.file).write_all(&lines.bytes)?;
+        segment.bytes += lines.bytes.len() as u64;
+        if let Some(progress) = self.progress.get_mut(&segment.id) {
+            progress.appended += lines.events;
+        }
         Ok(segment.id)
+    }
+
+    /// Ends the current segment; the next append opens another.
+    pub fn close_current(&mut self) {
+        if let Some(segment) = self.current.take()
+            && let Some(progress) = self.progress.get_mut(&segment.id)
+        {
+            progress.closed = true;
+        }
+    }
+
+    /// Every segment with events no sync has covered, and the directory if a segment was created since.
+    pub fn unsynced(&mut self) -> Unsynced {
+        let mut files = Vec::new();
+        for (&id, progress) in &mut self.progress {
+            let file = match progress.closed {
+                true => progress.file.take(),
+                false => progress.file.clone(),
+            };
+            if let Some(file) = file
+                && progress.appended > progress.synced
+            {
+                files.push((id, progress.appended, file));
+            }
+        }
+        let dir = std::mem::take(&mut self.created).then(|| self.dir.clone());
+        Unsynced { files, dir }
+    }
+
+    /// Records that `unsynced` was synced, whether or not each fsync succeeded.
+    pub fn synced(&mut self, unsynced: &Unsynced) {
+        for &(id, appended, _) in &unsynced.files {
+            if let Some(progress) = self.progress.get_mut(&id) {
+                progress.synced = progress.synced.max(appended);
+            }
+        }
+    }
+
+    /// Whether storing `events` (segment → count) next stores only events a finished sync covered.
+    pub fn covers(&self, events: &HashMap<u64, u64>) -> bool {
+        events.iter().all(|(id, count)| {
+            self.progress
+                .get(id)
+                .is_some_and(|progress| progress.stored + count <= progress.synced)
+        })
     }
 
     /// The writer stored `count` events of segment `id`.
@@ -87,46 +198,27 @@ impl Spool {
         if let Some(progress) = self.progress.get_mut(&id) {
             progress.stored += count;
         }
-        self.delete_finished();
     }
 
-    /// Flushes the current segment to the disk.
-    pub fn sync(&mut self) -> std::io::Result<()> {
-        match &self.current {
-            Some(segment) => segment.file.sync_data(),
-            None => Ok(()),
-        }
-    }
-
-    /// Closes the current segment, deleting it if everything in it is stored.
-    pub fn close_current(&mut self) -> std::io::Result<()> {
-        if let Some(segment) = self.current.take() {
-            segment.file.sync_data()?;
-            self.progress.entry(segment.id).or_default().closed = true;
-        }
-        self.delete_finished();
-        Ok(())
-    }
-
-    fn delete_finished(&mut self) {
-        let finished: Vec<u64> = self
-            .progress
-            .iter()
-            .filter(|(_, progress)| progress.closed && progress.stored >= progress.appended)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in finished {
-            match std::fs::remove_file(self.path(id)) {
-                Ok(()) => {
-                    self.progress.remove(&id);
-                }
-                Err(error) => tracing::warn!(%error, id, "could not delete a stored spool segment"),
-            }
-        }
+    /// Forgets the closed segments whose events are all stored; returns their files, to delete outside the lock.
+    pub fn finished(&mut self) -> Vec<PathBuf> {
+        self.progress
+            .extract_if(|_, progress| progress.closed && progress.stored >= progress.appended)
+            .map(|(id, _)| segment_path(&self.dir, id))
+            .collect()
     }
 
     fn path(&self, id: u64) -> PathBuf {
         segment_path(&self.dir, id)
+    }
+}
+
+/// Deletes finished segments; blocks. One that stays is read again by the next start, which skips its stored events.
+pub fn delete(paths: &[PathBuf]) {
+    for path in paths {
+        if let Err(error) = std::fs::remove_file(path) {
+            tracing::warn!(%error, path = %path.display(), "could not delete a stored spool segment");
+        }
     }
 }
 
