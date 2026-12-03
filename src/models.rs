@@ -673,6 +673,81 @@ pub struct Backfill {
     pub after: Option<uuid::Uuid>,
 
     pub done: bool,
+
+    /// The `web` fill: every event up to this `events` rowid has its web rows; unset before the first.
+    pub mark: Option<i64>,
+}
+
+/// A web session as its events describe it, kept by the writer as PostHog's `sessions` table is.
+#[derive(Debug, toasty::Model)]
+#[key(project_id, session_id)]
+#[index(project_id, start_ms)]
+pub struct WebSession {
+    pub project_id: uuid::Uuid,
+
+    /// The events' `$session_id`, at most 200 bytes.
+    pub session_id: String,
+
+    /// The first and the last event by (time, uuid); Unix time in milliseconds.
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub entry_uuid: uuid::Uuid,
+    pub exit_uuid: uuid::Uuid,
+
+    /// Stored `$pageview`s, each counted once.
+    pub pageviews: i64,
+
+    /// 1 once the session has an `$autocapture`, else 0.
+    pub autocaptures: i64,
+
+    /// The first and the last event's path; the first event's referrer and UTM properties. Texts as stored on views.
+    pub entry_path: Option<String>,
+    pub exit_path: Option<String>,
+    pub entry_referring_domain: Option<String>,
+    pub entry_utm_source: Option<String>,
+    pub entry_utm_medium: Option<String>,
+    pub entry_utm_campaign: Option<String>,
+    pub entry_utm_term: Option<String>,
+    pub entry_utm_content: Option<String>,
+}
+
+/// A stored `$pageview` or `$screen`, with the properties web analytics breaks down and filters by.
+#[derive(Debug, toasty::Model)]
+#[index(project_id, timestamp_ms)]
+pub struct WebView {
+    /// The event's uuid.
+    #[key]
+    pub uuid: uuid::Uuid,
+
+    pub project_id: uuid::Uuid,
+
+    /// Unix time in milliseconds.
+    pub timestamp_ms: i64,
+
+    /// Unset when the event has no usable `$session_id`.
+    pub session_id: Option<String>,
+
+    pub distinct_id: String,
+
+    /// A `$screen` rather than a `$pageview`.
+    pub screen: bool,
+
+    /// `$pathname`, else the path of `$current_url`; `path_from_url` says which.
+    pub path: Option<String>,
+    pub path_from_url: bool,
+
+    /// Each property's text as filters read it (`true`, `12`, JSON for objects), at most 2 KiB.
+    pub host: Option<String>,
+    pub referring_domain: Option<String>,
+    pub utm_source: Option<String>,
+    pub utm_medium: Option<String>,
+    pub utm_campaign: Option<String>,
+    pub browser: Option<String>,
+    pub os: Option<String>,
+    pub device_type: Option<String>,
+    pub country: Option<String>,
+    pub language: Option<String>,
+    pub screen_name: Option<String>,
 }
 
 /// A project's group type and the index its events' `$group_<index>` use, as PostHog's group type mapping.

@@ -1,8 +1,8 @@
 import { Label } from "@oxtrail/ui/components/label";
 import { NativeSelect, NativeSelectOption } from "@oxtrail/ui/components/native-select";
-import { Link, createFileRoute, useNavigate } from "@tanstack/react-router";
+import { Link, createFileRoute, useNavigate, useRouter } from "@tanstack/react-router";
 import { ArrowDownRight, ArrowUpRight } from "lucide-react";
-import type { ReactNode } from "react";
+import { type ReactNode, useEffect } from "react";
 
 import {
   METRICS,
@@ -15,7 +15,7 @@ import {
   vitalsSeries,
 } from "@/components/web-vitals";
 import { GeoipAttribution } from "@/components/geoip";
-import { type GeoipDatabase, type TrendsResponse, api } from "@/lib/api";
+import { ApiError, type GeoipDatabase, type TrendsResponse, api } from "@/lib/api";
 import { formatDuration, oneOf } from "@/lib/insights";
 
 const RANGES = [
@@ -58,6 +58,9 @@ type OverviewItem = {
   changeFromPreviousPct: number | null;
   isIncreaseBad: boolean | null;
 };
+
+/** How long the page waits before asking again while web analytics is being rebuilt. */
+const REBUILDING_RETRY_MS = 10_000;
 
 /** A stats row: value, then `[current, previous]` pairs per column, then the fill fraction and an empty cell. */
 type StatsRow = [string | null, ...unknown[]];
@@ -108,9 +111,10 @@ export const Route = createFileRoute("/_app/project/$projectId/web")({
         overview: [],
         tables: [],
         geoip: null,
+        rebuilding: null,
       };
     }
-    const [geoip, overview, ...tables] = await Promise.all([
+    const answers = Promise.all([
       api.geoip().then((answer) => answer.database),
       api.query<{ results: OverviewItem[] }>(params.projectId, {
         kind: "WebOverviewQuery",
@@ -127,7 +131,13 @@ export const Route = createFileRoute("/_app/project/$projectId/web")({
         }),
       ),
     ]);
-    return { vitals: null, overview: overview.results, tables, geoip };
+    try {
+      const [geoip, overview, ...tables] = await answers;
+      return { vitals: null, overview: overview.results, tables, geoip, rebuilding: null };
+    } catch (error) {
+      if (!(error instanceof ApiError && error.code === "web_analytics_rebuilding")) throw error;
+      return { vitals: null, overview: [], tables: [], geoip: null, rebuilding: error.message };
+    }
   },
   component: Web,
 });
@@ -154,9 +164,17 @@ function formatItem(item: OverviewItem) {
 }
 
 function Web() {
-  const { vitals, overview, tables, geoip } = Route.useLoaderData();
+  const { vitals, overview, tables, geoip, rebuilding } = Route.useLoaderData();
   const search = Route.useSearch();
   const navigate = useNavigate({ from: Route.fullPath });
+  const router = useRouter();
+
+  const waiting = rebuilding !== null;
+  useEffect(() => {
+    if (!waiting) return;
+    const retry = window.setInterval(() => void router.invalidate(), REBUILDING_RETRY_MS);
+    return () => window.clearInterval(retry);
+  }, [waiting, router]);
 
   return (
     <div className="grid gap-6">
@@ -211,8 +229,12 @@ function Web() {
           }
           onMetric={(metric) => void navigate({ search: (previous) => ({ ...previous, metric }) })}
         />
-      ) : (
+      ) : rebuilding === null ? (
         <Overview overview={overview} tables={tables} geoip={geoip} />
+      ) : (
+        <p role="status" className="border p-4 text-sm text-muted-foreground">
+          {rebuilding}
+        </p>
       )}
     </div>
   );

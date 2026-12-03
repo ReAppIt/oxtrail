@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -64,6 +64,7 @@ pub struct EventWriter {
     spool: Option<Arc<Mutex<Spool>>>,
     /// [`MAX_QUEUED_BYTES`] in [`BUDGET_UNIT`]s; what's queued holds its share until written.
     budget: Arc<Semaphore>,
+    web: Arc<crate::web::Fill>,
 }
 
 /// An event, the spool segment holding it, and its request's share of the queue's budget.
@@ -95,6 +96,8 @@ enum Write {
     },
     /// The next events of the definitions backfill.
     FillDefinitions,
+    /// The next events of the web analytics fill.
+    FillWeb(Option<crate::web::Run>),
 }
 
 /// A write, the request waiting to hear it was stored and how many rows it deleted, and its share
@@ -112,7 +115,7 @@ impl EventWriter {
     /// Starts the writer task with the queue in memory only. It ends once every `EventWriter`
     /// clone is dropped and the queue is empty.
     pub fn start(db: toasty::Db, capacity: usize) -> (Self, JoinHandle<()>) {
-        Self::spawn(db, capacity, MAX_QUEUED_BYTES, None)
+        Self::spawn(db, capacity, MAX_QUEUED_BYTES, None, FILL_RETRY)
     }
 
     /// Starts the writer task with every accepted event spooled in `dir` until stored.
@@ -123,7 +126,13 @@ impl EventWriter {
         dir: &Path,
     ) -> std::io::Result<(Self, JoinHandle<()>)> {
         let spool = Arc::new(Mutex::new(Spool::open(dir)?));
-        Ok(Self::spawn(db, capacity, MAX_QUEUED_BYTES, Some(spool)))
+        Ok(Self::spawn(
+            db,
+            capacity,
+            MAX_QUEUED_BYTES,
+            Some(spool),
+            FILL_RETRY,
+        ))
     }
 
     fn spawn(
@@ -131,10 +140,19 @@ impl EventWriter {
         capacity: usize,
         budget_bytes: usize,
         spool: Option<Arc<Mutex<Spool>>>,
+        fill_retry: Duration,
     ) -> (Self, JoinHandle<()>) {
         let (sender, receiver) = mpsc::channel(capacity);
         let (jobs, job_receiver) = mpsc::channel(WAITING_JOBS);
-        let task = tokio::spawn(run(db, receiver, job_receiver, spool.clone()));
+        let web = Arc::new(crate::web::Fill::default());
+        let task = tokio::spawn(run(
+            db,
+            receiver,
+            job_receiver,
+            spool.clone(),
+            web.clone(),
+            fill_retry,
+        ));
         let units = (budget_bytes / BUDGET_UNIT).clamp(1, Semaphore::MAX_PERMITS);
         (
             Self {
@@ -142,6 +160,7 @@ impl EventWriter {
                 jobs,
                 spool,
                 budget: Arc::new(Semaphore::new(units)),
+                web,
             },
             task,
         )
@@ -248,10 +267,21 @@ impl EventWriter {
         .await
     }
 
-    /// Adds the definitions of events stored before Oxtrail kept them, a few thousand events at a
-    /// time between event batches, resuming where a previous run stopped. Waits for room in the queue.
+    /// Adds the definitions of events stored before Oxtrail kept them, a few thousand events per turn of the
+    /// writer, resuming where a previous run stopped; a failed step is tried again a minute later. Returns once done.
     pub async fn fill_definitions(&self) -> Result<u64, QueueFull> {
         self.queued_job(Write::FillDefinitions).await
+    }
+
+    /// Adds the web analytics rows of events stored without them, as [`fill_definitions`](Self::fill_definitions)
+    /// adds definitions; web queries answer that they are being rebuilt until it is done.
+    pub async fn fill_web(&self) -> Result<u64, QueueFull> {
+        self.queued_job(Write::FillWeb(None)).await
+    }
+
+    /// How far the web analytics fill is.
+    pub fn web(&self) -> &crate::web::Fill {
+        &self.web
     }
 
     async fn job(
@@ -335,83 +365,252 @@ async fn store_fresh(db: &mut toasty::Db, chunk: Vec<NewEvent>) -> anyhow::Resul
     Ok(fresh.len())
 }
 
-/// Writes event batches in order, and jobs between them, waiting events going between a job's
-/// transactions too. A failed batch is retried with backoff, never dropped (intake answers 503 while
-/// the queue is full); after [`ATTEMPTS`] it's written one event at a time.
+/// How long a failed fill waits before it's tried again; web analytics answers 503 meanwhile.
+const FILL_RETRY: Duration = Duration::from_secs(60);
+
+/// A fill the writer advances one step per turn of [`run`].
+struct Filling {
+    write: Write,
+    /// The callers waiting to hear it is done.
+    callers: Vec<oneshot::Sender<Result<u64, QueueFull>>>,
+    /// Started by the writer itself, so it runs until done whether or not anyone waits.
+    own: bool,
+    /// After a failed step: when it is tried again.
+    retry_at: Option<tokio::time::Instant>,
+}
+
+impl Filling {
+    fn wanted(&self) -> bool {
+        self.own || self.callers.iter().any(|caller| !caller.is_closed())
+    }
+
+    fn name(&self) -> &'static str {
+        match self.write {
+            Write::FillWeb(_) => "web analytics",
+            _ => "definitions",
+        }
+    }
+}
+
+/// The writer task's state.
+struct Writer {
+    db: toasty::Db,
+    receiver: mpsc::Receiver<Queued>,
+    spool: Option<Arc<Mutex<Spool>>>,
+    web: Arc<crate::web::Fill>,
+    known: Known,
+    batch: Vec<Queued>,
+    fills: VecDeque<Filling>,
+    fill_retry: Duration,
+}
+
+/// Writes event batches in order and jobs between them and between a job's transactions; a fill advances one step per
+/// turn, after the jobs and events waiting when its last step ended. A failed batch is retried with backoff, never
+/// dropped; after [`ATTEMPTS`] it's written one event at a time.
 async fn run(
-    mut db: toasty::Db,
-    mut receiver: mpsc::Receiver<Queued>,
+    db: toasty::Db,
+    receiver: mpsc::Receiver<Queued>,
     mut jobs: mpsc::Receiver<Job>,
     spool: Option<Arc<Mutex<Spool>>>,
+    web: Arc<crate::web::Fill>,
+    fill_retry: Duration,
 ) {
-    let mut batch = Vec::with_capacity(MAX_BATCH);
-    let mut known = Known::default();
+    let mut writer = Writer {
+        db,
+        receiver,
+        spool,
+        web,
+        known: Known::default(),
+        batch: Vec::with_capacity(MAX_BATCH),
+        fills: VecDeque::new(),
+        fill_retry,
+    };
+    // The jobs and events waiting when the last fill step ended: they go before the next step.
+    let (mut owed_jobs, mut owed_events) = (0, 0);
     loop {
+        writer.fills.retain(Filling::wanted);
+        let now = tokio::time::Instant::now();
+        let due = writer
+            .fills
+            .iter()
+            .position(|fill| fill.retry_at.is_none_or(|at| at <= now));
+        if due.is_none() || owed_jobs > 0 {
+            if let Ok(job) = jobs.try_recv() {
+                owed_jobs -= owed_jobs.min(1);
+                owed_events -= owed_events.min(writer.job(job).await);
+                continue;
+            }
+            owed_jobs = 0;
+        }
+        if due.is_none() || owed_events > 0 {
+            let limit = if due.is_some() {
+                owed_events.min(MAX_BATCH)
+            } else {
+                MAX_BATCH
+            };
+            let written = writer.write_waiting(limit).await;
+            if written > 0 {
+                owed_events -= owed_events.min(written);
+                continue;
+            }
+            owed_events = 0;
+        }
+        if let Some(at) = due {
+            // Shutting down doesn't wait for a fill.
+            if writer.receiver.is_closed() && writer.receiver.is_empty() && jobs.is_empty() {
+                break;
+            }
+            writer.step(at).await;
+            (owed_jobs, owed_events) = (jobs.len(), writer.receiver.len());
+            continue;
+        }
+        let retry = writer.fills.iter().filter_map(|fill| fill.retry_at).min();
         tokio::select! {
             biased;
             Some(job) = jobs.recv() => {
-                let Job { mut write, stored, _budget } = job;
-                let result = loop {
-                    match write_step(&mut db, &mut write).await {
-                        Ok(Some(count)) => break Ok(count),
-                        // The backfill stops with its caller, so shutting down doesn't wait for it.
-                        Ok(None) if matches!(write, Write::FillDefinitions) && stored.is_closed() => {
-                            break Err(QueueFull);
-                        }
-                        Ok(None) => {
-                            take_waiting(&mut receiver, &mut batch);
-                            if !batch.is_empty() {
-                                write_events(&mut db, &batch, spool.as_deref(), &mut known).await;
-                                batch.clear();
-                            }
-                        }
-                        Err(full) => break Err(full),
-                    }
-                };
-                let _ = stored.send(result);
-                take_waiting(&mut receiver, &mut batch);
-                if !batch.is_empty() {
-                    write_events(&mut db, &batch, spool.as_deref(), &mut known).await;
-                    batch.clear();
-                }
+                writer.job(job).await;
             }
-            count = receiver.recv_many(&mut batch, MAX_BATCH) => {
+            count = writer.receiver.recv_many(&mut writer.batch, MAX_BATCH) => {
                 if count == 0 {
                     break;
                 }
-                write_events(&mut db, &batch, spool.as_deref(), &mut known).await;
-                batch.clear();
+                writer.write_batch().await;
             }
+            () = tokio::time::sleep_until(retry.unwrap_or(now)), if retry.is_some() => {}
         }
     }
-    if let Some(spool) = &spool
+    if let Some(spool) = &writer.spool
         && let Err(error) = lock(spool).close_current()
     {
         tracing::warn!(%error, "could not close the spool");
     }
 }
 
-/// Moves the events already waiting into `batch`, up to [`MAX_BATCH`].
-fn take_waiting(receiver: &mut mpsc::Receiver<Queued>, batch: &mut Vec<Queued>) {
-    while batch.len() < MAX_BATCH
+impl Writer {
+    /// Runs `job` to its end, writing the events waiting between its transactions and after it, or adds a fill to
+    /// those advancing. Returns how many events it wrote.
+    async fn job(&mut self, job: Job) -> usize {
+        let Job {
+            mut write,
+            stored,
+            _budget,
+        } = job;
+        if matches!(write, Write::FillDefinitions | Write::FillWeb(_)) {
+            let kind = std::mem::discriminant(&write);
+            match self
+                .fills
+                .iter_mut()
+                .find(|fill| std::mem::discriminant(&fill.write) == kind)
+            {
+                Some(fill) => fill.callers.push(stored),
+                None => self.fills.push_back(Filling {
+                    write,
+                    callers: vec![stored],
+                    own: false,
+                    retry_at: None,
+                }),
+            }
+            return 0;
+        }
+        let mut written = 0;
+        let result = loop {
+            match write_step(&mut self.db, &mut write, &self.web).await {
+                Ok(Some(count)) => break Ok(count),
+                Ok(None) => written += self.write_waiting(MAX_BATCH).await,
+                Err(full) => break Err(full),
+            }
+        };
+        let _ = stored.send(result);
+        written + self.write_waiting(MAX_BATCH).await
+    }
+
+    /// Writes up to `limit` of the events waiting; returns how many.
+    async fn write_waiting(&mut self, limit: usize) -> usize {
+        take_waiting(&mut self.receiver, &mut self.batch, limit);
+        let count = self.batch.len();
+        if count > 0 {
+            self.write_batch().await;
+        }
+        count
+    }
+
+    async fn write_batch(&mut self) {
+        let spool = self.spool.as_deref();
+        if write_events(&mut self.db, &self.batch, spool, &mut self.known).await {
+            self.web_failed();
+        }
+        self.batch.clear();
+    }
+
+    /// Events were stored without their web rows: web analytics answers 503 until a fill adds them.
+    fn web_failed(&mut self) {
+        self.web.fall_behind();
+        match self
+            .fills
+            .iter_mut()
+            .find(|fill| matches!(fill.write, Write::FillWeb(_)))
+        {
+            Some(fill) => fill.own = true,
+            None => self.fills.push_back(Filling {
+                write: Write::FillWeb(None),
+                callers: Vec::new(),
+                own: true,
+                retry_at: None,
+            }),
+        }
+    }
+
+    /// Runs the next step of the fill at `at` in [`Writer::fills`], then puts it last, or tells its callers it's done.
+    async fn step(&mut self, at: usize) {
+        let Some(mut fill) = self.fills.remove(at) else {
+            return;
+        };
+        match write_step(&mut self.db, &mut fill.write, &self.web).await {
+            Ok(Some(count)) => {
+                for caller in fill.callers {
+                    let _ = caller.send(Ok(count));
+                }
+            }
+            Ok(None) => {
+                fill.retry_at = None;
+                self.fills.push_back(fill);
+            }
+            Err(QueueFull) => {
+                tracing::error!(
+                    fill = fill.name(),
+                    retry_seconds = self.fill_retry.as_secs(),
+                    "a fill failed; it's tried again"
+                );
+                fill.retry_at = Some(tokio::time::Instant::now() + self.fill_retry);
+                self.fills.push_back(fill);
+            }
+        }
+    }
+}
+
+/// Moves up to `limit` of the events already waiting into `batch`, at most [`MAX_BATCH`] in all.
+fn take_waiting(receiver: &mut mpsc::Receiver<Queued>, batch: &mut Vec<Queued>, limit: usize) {
+    let limit = limit.min(MAX_BATCH);
+    while batch.len() < limit
         && let Ok(queued) = receiver.try_recv()
     {
         batch.push(queued);
     }
 }
 
+/// Writes `batch`; true when some of its events were stored without their web rows.
 async fn write_events(
     db: &mut toasty::Db,
     batch: &[Queued],
     spool: Option<&Mutex<Spool>>,
     known: &mut Known,
-) {
+) -> bool {
     if let Some(spool) = spool
         && let Err(error) = lock(spool).sync()
     {
         tracing::warn!(%error, "could not flush the spool");
     }
-    let mut rest = batch;
+    let (mut rest, mut web_failed) = (batch, false);
     while !rest.is_empty() {
         let mut bytes = 0;
         let size = rest
@@ -423,7 +622,7 @@ async fn write_events(
             .count()
             .max(1);
         let (transaction, after) = rest.split_at(size);
-        write_with_retries(db, transaction, known).await;
+        web_failed |= write_with_retries(db, transaction, known).await;
         rest = after;
     }
     if let Some(spool) = spool {
@@ -438,6 +637,7 @@ async fn write_events(
             spool.stored(segment, count);
         }
     }
+    web_failed
 }
 
 /// Tries of a job's transaction before the job is refused, so the SDK sends it again later.
@@ -445,7 +645,11 @@ const JOB_ATTEMPTS: u32 = 3;
 
 /// Runs the next transaction of `write`: `Some(rows deleted)` once it's all done, `None` while
 /// more remain.
-async fn write_step(db: &mut toasty::Db, write: &mut Write) -> Result<Option<u64>, QueueFull> {
+async fn write_step(
+    db: &mut toasty::Db,
+    write: &mut Write,
+    web: &crate::web::Fill,
+) -> Result<Option<u64>, QueueFull> {
     let mut delay = Duration::from_millis(100);
     for attempt in 1..=JOB_ATTEMPTS {
         let result = match write {
@@ -479,6 +683,7 @@ async fn write_step(db: &mut toasty::Db, write: &mut Write) -> Result<Option<u64
             .await
             .map(Some),
             Write::FillDefinitions => crate::definitions::fill_step(db).await,
+            Write::FillWeb(run) => crate::web::fill_step(db, run, web).await,
         };
         match result {
             Ok(done) => return Ok(done),
@@ -497,13 +702,17 @@ async fn write_step(db: &mut toasty::Db, write: &mut Write) -> Result<Option<u64
 /// Tries of a whole batch before it's written event by event.
 const ATTEMPTS: u32 = 10;
 
-async fn write_with_retries(db: &mut toasty::Db, batch: &[Queued], known: &mut Known) {
-    let mut rest = batch;
+/// Writes `batch`; true when some of its events were stored without their web rows.
+async fn write_with_retries(db: &mut toasty::Db, batch: &[Queued], known: &mut Known) -> bool {
+    let (mut rest, mut web_failed) = (batch, false);
     let mut delay = Duration::from_millis(100);
     let mut attempt = 1;
     while !rest.is_empty() && attempt <= ATTEMPTS {
         match write(db, rest, known).await {
-            Ok(written) => rest = &rest[written..],
+            Ok(written) => {
+                rest = &rest[written.events..];
+                web_failed |= written.web_failed;
+            }
             Err(error) => {
                 tracing::error!(%error, attempt, count = rest.len(), "batch write failed; retrying");
                 tokio::time::sleep(delay).await;
@@ -513,10 +722,14 @@ async fn write_with_retries(db: &mut toasty::Db, batch: &[Queued], known: &mut K
         }
     }
     for queued in rest {
-        if let Err(error) = write(db, std::slice::from_ref(queued), known).await {
-            tracing::error!(%error, uuid = %queued.event.uuid, "event lost: it can't be written");
+        match write(db, std::slice::from_ref(queued), known).await {
+            Ok(written) => web_failed |= written.web_failed,
+            Err(error) => {
+                tracing::error!(%error, uuid = %queued.event.uuid, "event lost: it can't be written");
+            }
         }
     }
+    web_failed
 }
 
 /// Writes all of `batch`, in as many transactions as [`write`] needs.
@@ -524,16 +737,30 @@ async fn write_all(db: &mut toasty::Db, batch: &[Queued], known: &mut Known) -> 
     let mut rest = batch;
     while !rest.is_empty() {
         let written = write(db, rest, known).await?;
-        rest = &rest[written..];
+        rest = &rest[written.events..];
     }
     Ok(())
 }
 
+/// What one transaction of [`write`] stored.
+struct Written {
+    /// How many of the batch's first events, at least one.
+    events: usize,
+    /// Its web rows failed, so the events were stored without them.
+    web_failed: bool,
+}
+
 /// Writes the first events of `batch` and what they add to the definitions in one transaction, which ends
-/// once the events and the person and group properties read and written pass [`MAX_BATCH_BYTES`]. Returns how
-/// many events it wrote, at least one.
-async fn write(db: &mut toasty::Db, batch: &[Queued], known: &mut Known) -> toasty::Result<usize> {
+/// once the events and the person and group properties read and written pass [`MAX_BATCH_BYTES`].
+async fn write(
+    db: &mut toasty::Db,
+    batch: &[Queued],
+    known: &mut Known,
+) -> toasty::Result<Written> {
     let mut tx = db.transaction().await?;
+    let before = crate::web::last_rowid(&mut tx).await?;
+    let mut web = crate::web::Batch::default();
+    let mut inserted = false;
     let mut sightings = Sightings::default();
     let mut types = crate::groups::Types::default();
     let mut groups = crate::groups::Groups::default();
@@ -620,7 +847,7 @@ async fn write(db: &mut toasty::Db, batch: &[Queued], known: &mut Known) -> toas
                 }
             }
         }
-        Event::upsert_by_uuid(event.uuid)
+        let stored = Event::upsert_by_uuid(event.uuid)
             .project_id(event.project_id)
             .event(&event.event)
             .distinct_id(&event.distinct_id)
@@ -631,6 +858,20 @@ async fn write(db: &mut toasty::Db, batch: &[Queued], known: &mut Known) -> toas
             .or_ignore()
             .exec(&mut tx)
             .await?;
+        // Only the copy stored now reaches the web tables: a repeated uuid changes nothing there.
+        if stored.is_some() {
+            inserted = true;
+            if let Some(facts) = crate::web::WebEvent::read(
+                event.project_id,
+                event.uuid,
+                &event.event,
+                &event.distinct_id,
+                event.timestamp_ms,
+                &properties,
+            ) {
+                bytes += web.add(facts);
+            }
+        }
         sightings.add(
             event.project_id,
             &event.event,
@@ -645,6 +886,19 @@ async fn write(db: &mut toasty::Db, batch: &[Queued], known: &mut Known) -> toas
         Err(error) => {
             tracing::error!(%error, "group update failed");
             savepoint.rollback().await?;
+        }
+    }
+    let mut web_failed = false;
+    if inserted {
+        // A savepoint, so failed web rows never cost the events; a fill adds them.
+        let mut savepoint = tx.transaction().await?;
+        match crate::web::store_new(&mut savepoint, &web, before).await {
+            Ok(()) => savepoint.commit().await?,
+            Err(error) => {
+                tracing::error!(%error, "storing web analytics rows failed");
+                savepoint.rollback().await?;
+                web_failed = true;
+            }
         }
     }
     let unknown = known.unknown(sightings);
@@ -667,7 +921,10 @@ async fn write(db: &mut toasty::Db, batch: &[Queued], known: &mut Known) -> toas
     if stored {
         known.remember(&unknown);
     }
-    Ok(written)
+    Ok(Written {
+        events: written,
+        web_failed,
+    })
 }
 
 /// The group step in a savepoint, so a failed group update loses only itself, never the event.
@@ -882,7 +1139,7 @@ mod tests {
     async fn transactions(db: &mut toasty::Db, batch: &[Queued]) -> Vec<usize> {
         let (mut rest, mut sizes) = (batch, Vec::new());
         while !rest.is_empty() {
-            let written = write(db, rest, &mut Known::default()).await.unwrap();
+            let written = write(db, rest, &mut Known::default()).await.unwrap().events;
             sizes.push(written);
             rest = &rest[written..];
         }
@@ -975,7 +1232,7 @@ mod tests {
     #[tokio::test]
     async fn a_recordings_console_lines_count_against_the_budget() {
         let mut db = crate::db::open("turso::memory:").await.unwrap();
-        let (writer, _task) = EventWriter::spawn(db.clone(), 10, 2 * 1024 * 1024, None);
+        let (writer, _task) = EventWriter::spawn(db.clone(), 10, 2 * 1024 * 1024, None, FILL_RETRY);
         // An open transaction stalls the writer, so the reservation is still held when checked.
         let tx = db.transaction().await.unwrap();
         let line = crate::replay::ConsoleLine {
@@ -1012,7 +1269,7 @@ mod tests {
     #[tokio::test]
     async fn the_queue_is_bounded_by_bytes() {
         let mut db = crate::db::open("turso::memory:").await.unwrap();
-        let (writer, task) = EventWriter::spawn(db.clone(), 1_000, 100 * 1024, None);
+        let (writer, task) = EventWriter::spawn(db.clone(), 1_000, 100 * 1024, None, FILL_RETRY);
         // An open transaction stalls the writer, as a long job did.
         let tx = db.transaction().await.unwrap();
         let properties = format!("{{\"blob\":\"{}\"}}", "x".repeat(10_000));
@@ -1029,5 +1286,148 @@ mod tests {
         drop(writer);
         task.await.unwrap();
         assert_eq!(Event::all().exec(&mut db).await.unwrap().len(), queued);
+    }
+
+    async fn sql(db: &toasty::Db, statement: &str) {
+        toasty::sql::statement(statement)
+            .exec(&mut db.clone())
+            .await
+            .unwrap();
+    }
+
+    /// Waits until `table` holds `rows` rows.
+    async fn rows(db: &toasty::Db, table: &str, rows: i64) {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while count(db, table).await != rows {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{table} never held {rows} rows"));
+    }
+
+    fn view(session: usize, path: usize) -> NewEvent {
+        pageview(
+            serde_json::json!({ "$session_id": format!("s{session}"), "$pathname": format!("/{path}") })
+                .to_string(),
+        )
+    }
+
+    fn recording() -> crate::replay::Snapshot {
+        crate::replay::Snapshot {
+            project_id: uuid::Uuid::nil(),
+            session_id: "s".into(),
+            distinct_id: "d".into(),
+            source: "web".into(),
+            library: None,
+            received_ms: 0,
+            retention_days: 30,
+            summary: crate::replay::Summary {
+                event_count: 1,
+                ..Default::default()
+            },
+            block: vec![0; 10],
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn jobs_go_between_the_steps_of_a_fill() {
+        let db = crate::db::open("turso::memory:").await.unwrap();
+        let (writer, task) = EventWriter::start(db.clone(), 10_000);
+        writer
+            .try_send_all((0..10_000).map(|n| view(n % 50, n % 9)).collect())
+            .unwrap();
+        rows(&db, "events", 10_000).await;
+        // As on the first start with web tables: five fill steps of 2,000 events.
+        let forget = async |writer: &EventWriter| {
+            sql(&db, "DELETE FROM web_views").await;
+            sql(&db, "DELETE FROM web_sessions").await;
+            sql(&db, "DELETE FROM backfills WHERE name = 'web'").await;
+            crate::web::check(&mut db.clone(), writer.web())
+                .await
+                .unwrap();
+        };
+        let start_fill = |writer: &EventWriter| {
+            let writer = writer.clone();
+            tokio::spawn(async move { writer.fill_web().await })
+        };
+        let first_step = async |writer: &EventWriter| {
+            while writer.web().rebuilding() == Some(0) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        forget(&writer).await;
+        let fill = start_fill(&writer);
+        first_step(&writer).await;
+        writer.store_logs(logs(10)).await.unwrap();
+        writer.store_recording(recording()).await.unwrap();
+        writer
+            .delete_recordings(uuid::Uuid::nil(), vec!["s".into()])
+            .await
+            .unwrap();
+        assert!(
+            writer.web().rebuilding().is_some(),
+            "the jobs waited for the whole fill"
+        );
+        assert_eq!(fill.await.unwrap(), Ok(10_000));
+        assert_eq!(writer.web().rebuilding(), None);
+        assert_eq!(count(&db, "web_views").await, 10_000);
+
+        // Shutting down doesn't wait for a fill.
+        forget(&writer).await;
+        let fill = start_fill(&writer);
+        first_step(&writer).await;
+        fill.abort();
+        drop(writer);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("the writer waited for the fill")
+            .unwrap();
+        assert!(count(&db, "web_views").await < 10_000);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_web_rows_close_web_analytics_until_a_fill_adds_them() {
+        let db = crate::db::open("turso::memory:").await.unwrap();
+        let (writer, _task) = EventWriter::spawn(
+            db.clone(),
+            100,
+            MAX_QUEUED_BYTES,
+            None,
+            Duration::from_millis(20),
+        );
+        writer.try_send_all(vec![view(1, 1)]).unwrap();
+        rows(&db, "web_views", 1).await;
+        assert_eq!(writer.web().rebuilding(), None);
+
+        sql(
+            &db,
+            "CREATE TRIGGER no_views BEFORE INSERT ON web_views BEGIN SELECT RAISE(ABORT, 'no views'); END",
+        )
+        .await;
+        writer.try_send_all(vec![view(1, 2), view(1, 3)]).unwrap();
+        rows(&db, "events", 3).await;
+        assert!(
+            writer.web().rebuilding().is_some(),
+            "web analytics answered"
+        );
+        // The fill fails while the trigger stands, and is tried again.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(writer.web().rebuilding().is_some());
+        assert_eq!(count(&db, "web_views").await, 1);
+
+        sql(&db, "DROP TRIGGER no_views").await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while writer.web().rebuilding().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the fill never ended");
+        assert_eq!(count(&db, "web_views").await, 3);
+        assert_eq!(
+            count(&db, "web_sessions WHERE pageviews = 3 AND exit_path = '/3'").await,
+            1
+        );
     }
 }

@@ -1,7 +1,7 @@
 //! `WebOverviewQuery` and `WebStatsTableQuery`: visitors, views, sessions, duration and bounce, as PostHog's web
-//! analytics counts them (docs/compat/query.md §9). Sessions are rebuilt from their events by `$session_id`.
+//! analytics counts them (docs/compat/query.md §9), from the `web_views` and `web_sessions` tables (`crate::web`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 
 use jiff::ZonedDateTime;
 use serde::Deserialize;
@@ -9,14 +9,11 @@ use serde_json::{Map, Value, json};
 use toasty::stmt::Type;
 
 use super::dates::{self, DateRangeInput, Interval, Range};
-use super::filters::{ACTOR, Sql};
+use super::filters::Sql;
 use super::trends::CompareFilter;
 use super::{Answer, Failure, QueryError};
+use crate::api::rows::Binds;
 
-/// Sessions are read this far past each end of the range, so their start, end and entry are whole.
-const SESSION_MARGIN_MS: i64 = 86_400_000;
-/// A session lasting this long is never a bounce (PostHog's default).
-const BOUNCE_SECONDS: i64 = 10;
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 50_000;
 
@@ -46,35 +43,31 @@ pub struct WebQuery {
     pub order_by: Option<Vec<String>>,
 }
 
-/// Where a breakdown's value comes from.
-#[derive(Clone, Copy, PartialEq)]
-enum Source {
-    /// The view event's own property.
-    Event,
-    /// The session's first event.
-    Entry,
-    /// The session's last event.
-    Exit,
-}
-
-/// `(source, property, whether a missing value keeps its row, whether it's a path)`.
-fn breakdown(name: &str) -> Result<(Source, &'static str, bool, bool), QueryError> {
+/// A breakdown's value in SQL, whether it is the session's (`s`) rather than the view's (`v`), and whether a
+/// missing value keeps its row.
+fn breakdown(name: &str) -> Result<(&'static str, bool, bool), QueryError> {
     Ok(match name {
-        "Page" => (Source::Event, "$pathname", false, true),
-        "InitialPage" => (Source::Entry, "$pathname", false, true),
-        "ExitPage" => (Source::Exit, "$pathname", false, true),
-        "ScreenName" => (Source::Event, "$screen_name", false, false),
-        "InitialReferringDomain" => (Source::Entry, "$referring_domain", true, false),
-        "InitialUTMSource" => (Source::Entry, "utm_source", true, false),
-        "InitialUTMMedium" => (Source::Entry, "utm_medium", true, false),
-        "InitialUTMCampaign" => (Source::Entry, "utm_campaign", true, false),
-        "InitialUTMTerm" => (Source::Entry, "utm_term", true, false),
-        "InitialUTMContent" => (Source::Entry, "utm_content", true, false),
-        "Browser" => (Source::Event, "$browser", true, false),
-        "OS" => (Source::Event, "$os", true, false),
-        "DeviceType" => (Source::Event, "$device_type", true, false),
-        "Country" => (Source::Event, "$geoip_country_code", true, false),
-        "Language" => (Source::Event, "$browser_language", true, false),
+        "Page" => ("v.path", false, false),
+        "InitialPage" => ("s.entry_path", true, false),
+        "ExitPage" => ("s.exit_path", true, false),
+        "ScreenName" => ("NULLIF(v.screen_name, '')", false, false),
+        "InitialReferringDomain" => ("NULLIF(s.entry_referring_domain, '')", true, true),
+        "InitialUTMSource" => ("NULLIF(s.entry_utm_source, '')", true, true),
+        "InitialUTMMedium" => ("NULLIF(s.entry_utm_medium, '')", true, true),
+        "InitialUTMCampaign" => ("NULLIF(s.entry_utm_campaign, '')", true, true),
+        "InitialUTMTerm" => ("NULLIF(s.entry_utm_term, '')", true, true),
+        "InitialUTMContent" => ("NULLIF(s.entry_utm_content, '')", true, true),
+        "Browser" => ("NULLIF(v.browser, '')", false, true),
+        "OS" => ("NULLIF(v.os, '')", false, true),
+        "DeviceType" => ("NULLIF(v.device_type, '')", false, true),
+        "Country" => ("NULLIF(v.country, '')", false, true),
+        // The language before its first `-`.
+        "Language" => (
+            "(CASE WHEN instr(NULLIF(v.language, ''), '-') > 0 \
+             THEN substr(v.language, 1, instr(v.language, '-') - 1) ELSE NULLIF(v.language, '') END)",
+            false,
+            true,
+        ),
         other => {
             return Err(QueryError::new(format!(
                 "Breaking web analytics down by {other} isn't supported yet."
@@ -83,151 +76,198 @@ fn breakdown(name: &str) -> Result<(Source, &'static str, bool, bool), QueryErro
     })
 }
 
-/// One event of the fetched window.
-struct Row {
-    session: String,
-    at: i64,
-    event: String,
-    actor: String,
-    matches: bool,
-    value: Option<String>,
+/// The `web_views v` column that holds an event property, for filters.
+fn view_column(key: &str) -> Option<&'static str> {
+    Some(match key {
+        // A path taken from `$current_url` is not a `$pathname`.
+        "$pathname" => "(CASE WHEN v.path_from_url THEN NULL ELSE v.path END)",
+        "$host" => "v.host",
+        "$referring_domain" => "v.referring_domain",
+        "utm_source" => "v.utm_source",
+        "utm_medium" => "v.utm_medium",
+        "utm_campaign" => "v.utm_campaign",
+        "$browser" => "v.browser",
+        "$os" => "v.os",
+        "$device_type" => "v.device_type",
+        "$geoip_country_code" => "v.country",
+        "$browser_language" => "v.language",
+        "$screen_name" => "v.screen_name",
+        _ => return None,
+    })
 }
 
-#[derive(Default)]
-struct Session {
-    start: i64,
-    end: i64,
-    pageviews: u32,
-    autocaptures: u32,
-    entry: Option<String>,
-    exit: Option<String>,
+/// A view's person, or its distinct ID without one (`d` joined on `v`).
+const VIEW_ACTOR: &str =
+    "(CASE WHEN d.person_id IS NULL THEN 'd:' || v.distinct_id ELSE hex(d.person_id) END)";
+/// The same for the grouped views `x` (`pd` joined on `x.did`).
+const GROUP_ACTOR: &str =
+    "(CASE WHEN pd.person_id IS NULL THEN 'd:' || x.did ELSE hex(pd.person_id) END)";
+/// 1 for a bounced session, 0 for one that didn't, NULL without pageviews (PostHog's 10-second default).
+const VERDICT: &str = "(CASE WHEN s.pageviews = 0 THEN NULL \
+     WHEN s.pageviews > 1 OR s.autocaptures > 0 OR s.end_ms - s.start_ms >= 10000 THEN 0 ELSE 1 END)";
+/// Each view's session by its key: without `INDEXED BY` Turso reads the project's sessions by start for each row.
+const SESSION_BY_KEY: &str = " CROSS JOIN web_sessions s INDEXED BY sqlite_autoindex_web_sessions_1 ON s.project_id = ?1 AND s.session_id = ";
+
+/// A statement over the views of one period that match `properties`: its binds, the joins after `web_views v`,
+/// and the `WHERE` conditions.
+struct Views {
+    sql: Sql,
+    joins: String,
+    conditions: String,
+    from: String,
+    to: String,
 }
 
-impl Session {
-    fn duration(&self) -> i64 {
-        (self.end - self.start) / 1000
-    }
-
-    /// No pageviews: neither bounce nor not. Otherwise one pageview, no clicks and under 10 seconds.
-    fn bounce(&self) -> Option<bool> {
-        (self.pageviews > 0).then(|| {
-            !(self.pageviews > 1 || self.autocaptures > 0 || self.duration() >= BOUNCE_SECONDS)
-        })
-    }
-}
-
-/// A path from `$pathname`, else from `$current_url` without host, query or fragment.
-fn path(pathname: Option<String>, url: Option<String>) -> Option<String> {
-    if let Some(path) = pathname.filter(|path| !path.is_empty()) {
-        return Some(path);
-    }
-    let url = url.filter(|url| !url.is_empty())?;
-    let rest = match url.split_once("://") {
-        Some((_, rest)) => rest.find('/').map_or("/", |at| &rest[at..]),
-        None => url.as_str(),
-    };
-    let end = rest.find(['?', '#']).unwrap_or(rest.len());
-    Some(rest[..end].to_owned())
-}
-
-struct Window {
-    sessions: HashMap<String, Session>,
-    rows: Vec<Row>,
-}
-
-/// Every event with a `$session_id` around the periods, its sessions, and which views match the filters.
-async fn fetch(
-    db: &toasty::Db,
-    project: uuid::Uuid,
-    query: &WebQuery,
-    periods: &[(i64, i64)],
-    property: Option<(&str, bool)>,
-) -> Result<Window, Failure> {
-    let lower = periods.iter().map(|period| period.0).min().unwrap_or(0) - SESSION_MARGIN_MS;
-    let upper = periods.iter().map(|period| period.1).max().unwrap_or(0) + SESSION_MARGIN_MS;
-    let mut sql = Sql::new(project);
-    let filters = match &query.properties {
-        Some(filters) => sql.condition(filters)?,
-        None => None,
-    };
-    let session = "CAST(json_extract(e.properties, '$.\"$session_id\"') AS TEXT)";
-    let (value, url) = match property {
-        Some((key, is_path)) => {
-            let value = sql.property("event", key)?.text();
-            let url = if is_path {
-                sql.property("event", "$current_url")?.text()
-            } else {
-                "NULL".to_owned()
-            };
-            (value, url)
-        }
-        None => ("NULL".to_owned(), "NULL".to_owned()),
-    };
-    let lower_bind = sql.binds.int(lower);
-    let upper_bind = sql.binds.int(upper);
-    let person_join = if sql.person {
-        " LEFT JOIN people p ON p.id = d.person_id"
-    } else {
-        ""
-    };
-    let group_joins = sql.group_joins("e");
-    let statement = format!(
-        "SELECT {session}, CAST(e.timestamp_ms AS INTEGER), e.event, {ACTOR}, \
-         CAST(CASE WHEN {} THEN 1 ELSE 0 END AS INTEGER), CAST({value} AS TEXT), CAST({url} AS TEXT) \
-         FROM events e LEFT JOIN person_distinct_ids d ON d.project_id = e.project_id AND d.distinct_id = e.distinct_id\
-         {person_join}{group_joins} WHERE e.project_id = ?1 AND e.timestamp_ms >= {lower_bind} AND e.timestamp_ms <= {upper_bind} \
-         AND {session} IS NOT NULL AND {session} <> '' ORDER BY 1, 2",
-        filters.as_deref().unwrap_or("1"),
-    );
-    let types = [
-        Type::String,
-        Type::I64,
-        Type::String,
-        Type::String,
-        Type::I64,
-        Type::String,
-        Type::String,
-    ];
-    let fetched = sql.binds.query(db, &statement, &types).await?;
-    let mut sessions: HashMap<String, Session> = HashMap::new();
-    let mut rows = Vec::with_capacity(fetched.len());
-    for row in &fetched {
-        let text = |index: usize| Some(row.text(index)).filter(|text| !text.is_empty());
-        let value = match property {
-            Some((_, true)) => path(text(5), text(6)),
-            Some(_) => text(5),
+impl Views {
+    /// `persons`: join each view's person as `d` even when no filter reads it.
+    fn new(
+        project: uuid::Uuid,
+        query: &WebQuery,
+        (from, to): (i64, i64),
+        persons: bool,
+    ) -> Result<Self, QueryError> {
+        let mut sql = Sql::new(project);
+        sql.columns = Some(view_column);
+        let filters = match &query.properties {
+            Some(filters) => sql.condition(filters)?,
             None => None,
         };
-        let id = row.text(0);
-        let at = row.int(1);
-        let event = row.text(2);
-        let session = sessions.entry(id.clone()).or_insert_with(|| Session {
-            start: at,
-            end: at,
-            entry: value.clone(),
-            ..Session::default()
-        });
-        session.end = at;
-        session.exit = value.clone();
-        match event.as_str() {
-            "$pageview" => session.pageviews += 1,
-            "$autocapture" => session.autocaptures += 1,
-            _ => {}
+        let mut joins = String::new();
+        // CROSS JOIN keeps Turso from scanning events first.
+        if sql.events {
+            joins += " CROSS JOIN events e ON e.uuid = v.uuid";
         }
-        rows.push(Row {
-            session: id,
-            at,
-            event,
-            actor: row.text(3),
-            matches: row.int(4) != 0,
-            value,
-        });
+        if persons || sql.person {
+            joins += " LEFT JOIN person_distinct_ids d ON d.project_id = ?1 AND d.distinct_id = v.distinct_id";
+        }
+        if sql.person {
+            joins += " LEFT JOIN people p ON p.id = d.person_id";
+        }
+        joins += &sql.group_joins("e");
+        let (from, to) = (sql.binds.int(from), sql.binds.int(to));
+        let conditions = format!(
+            "v.project_id = ?1 AND v.timestamp_ms >= {from} AND v.timestamp_ms <= {to} \
+             AND v.session_id IS NOT NULL AND ({})",
+            filters.as_deref().unwrap_or("1")
+        );
+        Ok(Self {
+            sql,
+            joins,
+            conditions,
+            from,
+            to,
+        })
     }
-    Ok(Window { sessions, rows })
+
+    /// `s` began in the period.
+    fn started(&self) -> String {
+        format!("s.start_ms >= {} AND s.start_ms <= {}", self.from, self.to)
+    }
 }
 
-fn is_view(row: &Row) -> bool {
-    matches!(row.event.as_str(), "$pageview" | "$screen")
+/// Visitors, views, sessions, summed duration, sessions with a bounce verdict, and bounces, of the sessions that
+/// began in the period and had a matching view in it.
+fn overview_statement(
+    project: uuid::Uuid,
+    query: &WebQuery,
+    span: (i64, i64),
+) -> Result<(Binds, String), QueryError> {
+    let views = Views::new(project, query, span, false)?;
+    let statement = format!(
+        "SELECT CAST(count(DISTINCT {GROUP_ACTOR}) AS INTEGER), CAST(total(x.views) AS REAL), \
+         CAST(count(*) AS INTEGER), CAST(total((s.end_ms - s.start_ms) / 1000) AS REAL), \
+         CAST(count({VERDICT}) AS INTEGER), CAST(total({VERDICT}) AS INTEGER) \
+         FROM (SELECT v.session_id AS sid, count(*) AS views, \
+         substr(min(printf('%015d', v.timestamp_ms) || hex(v.uuid) || v.distinct_id), 48) AS did \
+         FROM web_views v{} WHERE {} GROUP BY v.session_id) x{SESSION_BY_KEY}x.sid \
+         LEFT JOIN person_distinct_ids pd ON pd.project_id = ?1 AND pd.distinct_id = x.did WHERE {}",
+        views.joins,
+        views.conditions,
+        views.started()
+    );
+    Ok((views.sql.binds, statement))
+}
+
+/// Per breakdown value: visitors, views, sessions, sessions with a bounce verdict and bounces (both 0 unless
+/// `bounce`). `comparing` counts only the views of sessions that began in the period.
+fn table_statement(
+    project: uuid::Uuid,
+    query: &WebQuery,
+    name: &str,
+    span: (i64, i64),
+    comparing: bool,
+    bounce: bool,
+) -> Result<(Binds, String), QueryError> {
+    let (value, of_session, keep_missing) = breakdown(name)?;
+    let mut outer = Vec::new();
+    if !keep_missing {
+        outer.push(format!("{value} IS NOT NULL"));
+    }
+    if of_session {
+        let views = Views::new(project, query, span, false)?;
+        if comparing {
+            outer.push(views.started());
+        }
+        let verdicts = verdict_columns(&views.started(), "x.sid", bounce);
+        let statement = format!(
+            "SELECT CAST({value} AS TEXT), CAST(count(DISTINCT {GROUP_ACTOR}) AS INTEGER), \
+             CAST(total(x.views) AS INTEGER), CAST(count(DISTINCT x.sid) AS INTEGER){verdicts} \
+             FROM (SELECT v.session_id AS sid, v.distinct_id AS did, count(*) AS views \
+             FROM web_views v{} WHERE {} GROUP BY v.session_id, v.distinct_id) x{SESSION_BY_KEY}x.sid \
+             LEFT JOIN person_distinct_ids pd ON pd.project_id = ?1 AND pd.distinct_id = x.did \
+             WHERE {} GROUP BY 1",
+            views.joins,
+            views.conditions,
+            if outer.is_empty() {
+                "1".to_owned()
+            } else {
+                outer.join(" AND ")
+            }
+        );
+        return Ok((views.sql.binds, statement));
+    }
+    let views = Views::new(project, query, span, true)?;
+    let mut conditions = vec![views.conditions.clone()];
+    conditions.extend(outer);
+    let sessions = if comparing || bounce {
+        if comparing {
+            conditions.push(views.started());
+        }
+        format!("{SESSION_BY_KEY}v.session_id")
+    } else {
+        String::new()
+    };
+    let verdicts = verdict_columns(&views.started(), "v.session_id", bounce);
+    let statement = format!(
+        "SELECT CAST({value} AS TEXT), CAST(count(DISTINCT {VIEW_ACTOR}) AS INTEGER), CAST(count(*) AS INTEGER), \
+         CAST(count(DISTINCT v.session_id) AS INTEGER){verdicts} FROM web_views v{sessions}{} WHERE {} GROUP BY 1",
+        views.joins,
+        conditions.join(" AND ")
+    );
+    Ok((views.sql.binds, statement))
+}
+
+/// The two bounce columns: sessions of the cell that began in the period with a verdict, and those that bounced.
+fn verdict_columns(started: &str, session: &str, bounce: bool) -> String {
+    if !bounce {
+        return ", 0, 0".to_owned();
+    }
+    format!(
+        ", CAST(count(DISTINCT CASE WHEN {started} AND {VERDICT} IS NOT NULL THEN {session} END) AS INTEGER), \
+         CAST(count(DISTINCT CASE WHEN {started} AND {VERDICT} = 1 THEN {session} END) AS INTEGER)"
+    )
+}
+
+/// A page's bounce: of the sessions that began in the period, by entry path, whatever the filters.
+fn page_bounce_statement(project: uuid::Uuid, (from, to): (i64, i64)) -> (Binds, String) {
+    let mut binds = Binds::new(project);
+    let (from, to) = (binds.int(from), binds.int(to));
+    let statement = format!(
+        "SELECT CAST(s.entry_path AS TEXT), CAST(count(*) AS INTEGER), CAST(total({VERDICT}) AS INTEGER) \
+         FROM web_sessions s INDEXED BY index_web_sessions_by_project_id_and_start_ms \
+         WHERE s.project_id = ?1 AND s.start_ms >= {from} AND s.start_ms <= {to} AND s.pageviews > 0 GROUP BY 1"
+    );
+    (binds, statement)
 }
 
 /// Ranges for the current period and, when comparing, the previous one, with `excludeIncompletePeriods` applied.
@@ -299,8 +339,10 @@ pub(super) fn web_answer(
     }
 }
 
+/// The overview; `web`'s fill answers 503 for a valid query while it runs.
 pub async fn overview(
     db: &toasty::Db,
+    web: &crate::web::Fill,
     project: uuid::Uuid,
     query: &WebQuery,
     now: &ZonedDateTime,
@@ -311,11 +353,35 @@ pub async fn overview(
     let (range, previous) = periods(query, now)?;
     let mut spans = vec![bounds(&range)];
     spans.extend(previous.as_ref().map(bounds));
-    let window = fetch(db, project, query, &spans, None).await?;
-    let figures: Vec<[Option<f64>; 5]> = spans
+    let statements = spans
         .iter()
-        .map(|span| overview_figures(&window, *span))
-        .collect();
+        .map(|span| overview_statement(project, query, *span))
+        .collect::<Result<Vec<_>, _>>()?;
+    rebuilt(web)?;
+    let mut figures: Vec<[Option<f64>; 5]> = Vec::new();
+    for (binds, statement) in statements {
+        let types = [
+            Type::I64,
+            Type::F64,
+            Type::I64,
+            Type::F64,
+            Type::I64,
+            Type::I64,
+        ];
+        let rows = binds.query(db, &statement, &types).await?;
+        let Some(row) = rows.first() else {
+            return Err(QueryError::new("The overview answered no row.").into());
+        };
+        let sessions = row.int(2) as f64;
+        let (judged, bounced) = (row.int(4), row.int(5));
+        figures.push([
+            Some(row.int(0) as f64),
+            Some(row.float(1).unwrap_or(0.0)),
+            Some(sessions),
+            (sessions > 0.0).then(|| row.float(3).unwrap_or(0.0) / sessions),
+            (judged > 0).then(|| 100.0 * bounced as f64 / judged as f64),
+        ]);
+    }
     let keys = [
         ("visitors", "unit"),
         ("views", "unit"),
@@ -347,44 +413,12 @@ pub async fn overview(
     ))
 }
 
-/// Visitors, views, sessions, average duration and bounce rate (×100) of the sessions that began in `span`.
-fn overview_figures(window: &Window, (from, to): (i64, i64)) -> [Option<f64>; 5] {
-    let mut views: HashMap<&str, (&str, u64)> = HashMap::new();
-    for row in window
-        .rows
-        .iter()
-        .filter(|row| is_view(row) && row.matches && row.at >= from && row.at <= to)
-    {
-        views.entry(&row.session).or_insert((&row.actor, 0)).1 += 1;
+/// [`Failure::Rebuilding`] while stored events lack their web rows.
+fn rebuilt(web: &crate::web::Fill) -> Result<(), Failure> {
+    match web.rebuilding() {
+        Some(percent) => Err(Failure::Rebuilding(percent)),
+        None => Ok(()),
     }
-    let started: Vec<(&Session, &str, u64)> = views
-        .iter()
-        .filter_map(|(id, (actor, count))| {
-            let session = window.sessions.get(*id)?;
-            (session.start >= from && session.start <= to).then_some((session, *actor, *count))
-        })
-        .collect();
-    let visitors: HashSet<&str> = started.iter().map(|(_, actor, _)| *actor).collect();
-    let bounces: Vec<bool> = started
-        .iter()
-        .filter_map(|(session, _, _)| session.bounce())
-        .collect();
-    let sessions = started.len() as f64;
-    [
-        Some(visitors.len() as f64),
-        Some(started.iter().map(|(_, _, count)| *count as f64).sum()),
-        Some(sessions),
-        (!started.is_empty()).then(|| {
-            started
-                .iter()
-                .map(|(session, _, _)| session.duration() as f64)
-                .sum::<f64>()
-                / sessions
-        }),
-        (!bounces.is_empty()).then(|| {
-            100.0 * bounces.iter().filter(|bounce| **bounce).count() as f64 / bounces.len() as f64
-        }),
-    ]
 }
 
 /// `round(100 × (value − previous) / previous)`, rounding halves to even as Python does.
@@ -393,15 +427,27 @@ fn change(value: Option<f64>, previous: Option<f64>) -> Option<i64> {
     (previous != 0.0).then(|| (100.0 * (value - previous) / previous).round_ties_even() as i64)
 }
 
-#[derive(Default)]
+/// One breakdown value's figures in one period.
+#[derive(Clone, Copy, Default)]
 struct Cell {
-    visitors: HashSet<String>,
-    views: u64,
-    sessions: HashSet<String>,
+    visitors: f64,
+    views: f64,
+    sessions: f64,
+    /// Sessions with a bounce verdict, and of those the bounces.
+    judged: i64,
+    bounced: i64,
 }
 
+impl Cell {
+    fn bounce(&self) -> Option<f64> {
+        (self.judged > 0).then(|| self.bounced as f64 / self.judged as f64)
+    }
+}
+
+/// The table of one breakdown; `web`'s fill answers 503 for a valid query while it runs.
 pub async fn stats(
     db: &toasty::Db,
+    web: &crate::web::Fill,
     project: uuid::Uuid,
     query: &WebQuery,
     now: &ZonedDateTime,
@@ -413,92 +459,72 @@ pub async fn stats(
         .breakdown_by
         .as_deref()
         .ok_or_else(|| QueryError::new("A WebStatsTableQuery needs `breakdownBy`."))?;
-    let (source, property, keep_missing, is_path) = breakdown(name)?;
+    breakdown(name)?;
     let (range, previous) = periods(query, now)?;
     let comparing = previous.is_some();
     let mut spans = vec![bounds(&range)];
     spans.extend(previous.as_ref().map(bounds));
-    let window = fetch(db, project, query, &spans, Some((property, is_path))).await?;
-    let language = name == "Language";
-    let value_of = |row: &Row| -> Option<Option<String>> {
-        let value = match source {
-            Source::Event => row.value.clone(),
-            Source::Entry => window
-                .sessions
-                .get(&row.session)
-                .and_then(|session| session.entry.clone()),
-            Source::Exit => window
-                .sessions
-                .get(&row.session)
-                .and_then(|session| session.exit.clone()),
-        };
-        let value = if language {
-            value.map(|value| value.split('-').next().unwrap_or_default().to_owned())
-        } else {
-            value
-        };
-        match value {
-            Some(value) => Some(Some(value)),
-            None if keep_missing => Some(None),
-            None => None,
-        }
-    };
-
-    // Per period: cells by value.
-    let mut tables: Vec<BTreeMap<Option<String>, Cell>> = Vec::new();
-    for &(from, to) in &spans {
-        let mut cells: BTreeMap<Option<String>, Cell> = BTreeMap::new();
-        for row in window
-            .rows
-            .iter()
-            .filter(|row| is_view(row) && row.matches && row.at >= from && row.at <= to)
-        {
-            // Comparing splits by when each session began; otherwise every view in the period counts.
-            if comparing
-                && !window
-                    .sessions
-                    .get(&row.session)
-                    .is_some_and(|session| session.start >= from && session.start <= to)
-            {
-                continue;
-            }
-            let Some(value) = value_of(row) else {
-                continue;
-            };
-            let cell = cells.entry(value).or_default();
-            cell.visitors.insert(row.actor.clone());
-            cell.views += 1;
-            cell.sessions.insert(row.session.clone());
-        }
-        tables.push(cells);
-    }
-
-    // Bounce per value: of the sessions that began in the period, by entry page for pages.
-    let bounce = |span: (i64, i64), value: &Option<String>, cell: Option<&Cell>| -> Option<f64> {
-        let verdicts: Vec<bool> = if name == "Page" {
-            window
-                .sessions
-                .values()
-                .filter(|session| {
-                    session.start >= span.0 && session.start <= span.1 && &session.entry == value
-                })
-                .filter_map(Session::bounce)
-                .collect()
-        } else {
-            cell?
-                .sessions
-                .iter()
-                .filter_map(|id| window.sessions.get(id))
-                .filter(|session| session.start >= span.0 && session.start <= span.1)
-                .filter_map(Session::bounce)
-                .collect()
-        };
-        (!verdicts.is_empty()).then(|| {
-            verdicts.iter().filter(|bounce| **bounce).count() as f64 / verdicts.len() as f64
-        })
-    };
-
     let with_bounce = query.include_bounce_rate == Some(true);
+    let page = name == "Page";
+    let types = [
+        Type::String,
+        Type::I64,
+        Type::I64,
+        Type::I64,
+        Type::I64,
+        Type::I64,
+    ];
+
+    let statements = spans
+        .iter()
+        .map(|span| table_statement(project, query, name, *span, comparing, with_bounce && !page))
+        .collect::<Result<Vec<_>, _>>()?;
+    rebuilt(web)?;
+    let mut tables: Vec<BTreeMap<Option<String>, Cell>> = Vec::new();
+    // A page's bounce is that of the sessions entering on it.
+    let mut entries: Vec<BTreeMap<Option<String>, Cell>> = Vec::new();
+    for (span, (binds, statement)) in spans.iter().zip(statements) {
+        let rows = binds.query(db, &statement, &types).await?;
+        tables.push(
+            rows.iter()
+                .map(|row| {
+                    let cell = Cell {
+                        visitors: row.int(1) as f64,
+                        views: row.int(2) as f64,
+                        sessions: row.int(3) as f64,
+                        judged: row.int(4),
+                        bounced: row.int(5),
+                    };
+                    (row.optional_text(0), cell)
+                })
+                .collect(),
+        );
+        if with_bounce && page {
+            let (binds, statement) = page_bounce_statement(project, *span);
+            let types = [Type::String, Type::I64, Type::I64];
+            let rows = binds.query(db, &statement, &types).await?;
+            entries.push(
+                rows.iter()
+                    .map(|row| {
+                        let cell = Cell {
+                            judged: row.int(1),
+                            bounced: row.int(2),
+                            ..Cell::default()
+                        };
+                        (row.optional_text(0), cell)
+                    })
+                    .collect(),
+            );
+        }
+    }
+    let bounce = |period: usize, value: &Option<String>, cell: Option<&Cell>| -> Option<f64> {
+        if page {
+            entries.get(period)?.get(value)?.bounce()
+        } else {
+            cell?.bounce()
+        }
+    };
+
     let with_sessions = query.include_traffic_metrics == Some(true);
     let (order_field, ascending) = match query.order_by.as_deref() {
         Some([field, direction, ..]) => (field.as_str(), direction == "ASC"),
@@ -519,26 +545,17 @@ pub async fn stats(
             let before = tables.get(1).and_then(|table| table.get(value));
             Line {
                 value: value.clone(),
-                visitors: [
-                    cell.visitors.len() as f64,
-                    before.map_or(0.0, |cell| cell.visitors.len() as f64),
-                ],
-                views: [
-                    cell.views as f64,
-                    before.map_or(0.0, |cell| cell.views as f64),
-                ],
-                sessions: [
-                    cell.sessions.len() as f64,
-                    before.map_or(0.0, |cell| cell.sessions.len() as f64),
-                ],
+                visitors: [cell.visitors, before.map_or(0.0, |cell| cell.visitors)],
+                views: [cell.views, before.map_or(0.0, |cell| cell.views)],
+                sessions: [cell.sessions, before.map_or(0.0, |cell| cell.sessions)],
                 bounce: [
                     if with_bounce {
-                        bounce(spans[0], value, Some(cell))
+                        bounce(0, value, Some(cell))
                     } else {
                         None
                     },
                     if with_bounce && comparing {
-                        bounce(spans[1], value, before)
+                        bounce(1, value, before)
                     } else {
                         None
                     },
@@ -645,4 +662,87 @@ pub async fn stats(
         Value::Array(results),
         extra,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn query(properties: Value) -> WebQuery {
+        serde_json::from_value(json!({ "properties": properties })).unwrap()
+    }
+
+    /// Views are read by their time index and each session by its key, never by when it began; only a page's
+    /// bounce reads sessions by start.
+    #[tokio::test]
+    async fn views_reach_sessions_by_key() {
+        let db = crate::db::open("turso::memory:").await.unwrap();
+        let project = uuid::Uuid::now_v7();
+        let span = (0, 1);
+        let filters = [
+            json!([]),
+            json!([{ "key": "$browser", "value": "Chrome", "operator": "exact", "type": "event" }]),
+            json!([{ "key": "plan", "value": "pro", "operator": "exact", "type": "event" }]),
+            json!([{ "key": "plan", "value": "pro", "operator": "is_not", "type": "person" }]),
+        ];
+        let mut statements = Vec::new();
+        for filters in &filters {
+            let query = query(filters.clone());
+            statements.push(overview_statement(project, &query, span).unwrap());
+            for name in ["InitialPage", "ExitPage", "InitialReferringDomain"] {
+                for (comparing, bounce) in
+                    [(false, false), (true, false), (false, true), (true, true)]
+                {
+                    statements.push(
+                        table_statement(project, &query, name, span, comparing, bounce).unwrap(),
+                    );
+                }
+            }
+            for name in ["Page", "Browser", "Language"] {
+                for (comparing, bounce) in [(true, false), (false, true), (true, true)] {
+                    statements.push(
+                        table_statement(project, &query, name, span, comparing, bounce).unwrap(),
+                    );
+                }
+            }
+        }
+        for (binds, statement) in statements {
+            let plan = binds.plan(&db, &statement).await;
+            let steps = plan.join("\n");
+            assert!(
+                steps.contains("index_web_views_by_project_id_and_timestamp_ms"),
+                "{statement}\n{steps}"
+            );
+            assert!(
+                plan.iter()
+                    .any(|step| step.contains(" s USING") && step.contains("session_id=?")),
+                "{statement}\n{steps}"
+            );
+            assert!(
+                !steps.contains("index_web_sessions_by_project_id_and_start_ms"),
+                "{statement}\n{steps}"
+            );
+            assert!(
+                !steps.contains("SCAN e") && !steps.contains("SCAN s"),
+                "{statement}\n{steps}"
+            );
+        }
+
+        // Without comparing or bounce, an event-level table reads no session.
+        let (binds, statement) =
+            table_statement(project, &query(json!([])), "Page", span, false, false).unwrap();
+        assert!(!statement.contains("web_sessions"), "{statement}");
+        let steps = binds.plan(&db, &statement).await.join("\n");
+        assert!(
+            steps.contains("index_web_views_by_project_id_and_timestamp_ms"),
+            "{steps}"
+        );
+
+        let (binds, statement) = page_bounce_statement(project, span);
+        let steps = binds.plan(&db, &statement).await.join("\n");
+        assert!(
+            steps.contains("index_web_sessions_by_project_id_and_start_ms"),
+            "{steps}"
+        );
+    }
 }

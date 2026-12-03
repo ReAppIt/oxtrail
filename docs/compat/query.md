@@ -202,11 +202,24 @@ Taken from PostHog's retention runner (`…/hogql_queries/retention/`).
 Taken from PostHog's web analytics runners (`products/web_analytics/backend/hogql_queries/`) and its sessions table
 (`posthog/hogql/database/schema/sessions_v2.py`).
 
-- Sessions: PostHog keeps a sessions table; Oxtrail rebuilds each session from its events, by `$session_id`, reading a
-  day past each end of the range. Start and end are its first and last event of any kind; duration the whole seconds
-  between them. A session with no `$pageview` is neither a bounce nor not; otherwise it bounced unless it had more
-  than one `$pageview`, any `$autocapture`, or lasted 10 seconds. Its entry and exit values come from its first and
-  last event. A visitor is a person (or a distinct ID without one).
+- Sessions: like PostHog, Oxtrail keeps a sessions table, `web_sessions`, and a table of the `$pageview` and `$screen`
+  events, `web_views`, which the writer fills as it stores events. A session is every event with its `$session_id`
+  (one over 200 bytes counts as none). Start and end are its first and last event of any kind, the smaller uuid first
+  within a millisecond; duration the whole seconds between them. A session with no `$pageview` is neither a bounce nor
+  not; otherwise it bounced unless it had more than one `$pageview`, any `$autocapture`, or lasted 10 seconds. Its entry
+  and exit values come from its first and last event. A visitor is a person (or a distinct ID without one).
+- A session spans all its events wherever they fall: one that began more than a day before the range began then.
+  Versions before these tables read only a day past each end of the range, so they could count it as beginning later.
+- The tables keep text as filters read it, at most its first 2 KiB, which is also what they show; a path from
+  `$current_url` is cut after it is taken from the URL, so it is the same as that `$pathname`. Filters on
+  `$pathname`, `$host`, `$referring_domain`, `utm_source`, `utm_medium`, `utm_campaign`, `$browser`, `$os`,
+  `$device_type`, `$geoip_country_code`, `$browser_language` and `$screen_name` read the stored text; a path taken
+  from `$current_url` (or sent as `$pathname: ""`) counts as `$pathname` not set, though `Page` shows it.
+- The first start of a version with these tables fills them from the stored events (README, Operations), and so does
+  the writer, without a restart, once it stored events whose rows failed; a fill that fails is tried again every
+  minute. Until it is done both queries answer 503 (a query that isn't valid still answers its 400) with `code`
+  `web_analytics_rebuilding`, a `detail` saying what share of stored events is read, and `Retry-After: 10`;
+  everything else answers meanwhile, and the dashboard's web page says so and asks again.
 - Both take `properties` (applied to the `$pageview` and `$screen` events counted), `dateRange` (with
   `excludeIncompletePeriods`: the range ends with the last whole bucket, which PostHog's MCP server sets when
   comparing), `interval` (only rounds `date_to`) and `compareFilter`. `conversionGoal` answers 400.

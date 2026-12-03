@@ -1040,3 +1040,466 @@ async fn anonymous_visitors_count_one_each() {
         .await;
     assert_eq!(body["results"][0]["data"], json!([3]));
 }
+
+/// The overview's visitors, views and sessions under `properties`.
+async fn web_counts(setup: &Setup, project: &str, properties: Value) -> Vec<Value> {
+    let body = setup
+        .query(
+            project,
+            web("WebOverviewQuery", json!({ "properties": properties })),
+        )
+        .await;
+    body["results"].as_array().unwrap()[..3]
+        .iter()
+        .map(|item| item["value"].clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn web_analytics_filters_read_views_and_their_people() {
+    let setup = Setup::new().await;
+    let project = setup
+        .project(&[
+            (
+                "$pageview",
+                "pro",
+                json!({ "$session_id": "f1", "$pathname": "/x", "$browser": "Chrome", "tier": "gold",
+                        "$group_0": "acme", "$set": { "plan": "pro" } }),
+                "2026-11-24T10:00:00Z",
+            ),
+            // A path read from the URL is no `$pathname`.
+            (
+                "$pageview",
+                "pro",
+                json!({ "$session_id": "f1", "$current_url": "https://shop.example/x?ref=1" }),
+                "2026-11-24T10:00:20Z",
+            ),
+            (
+                "$pageview",
+                "free",
+                json!({ "$session_id": "f2", "$pathname": "/y", "$browser": "Safari", "$set": { "plan": "free" } }),
+                "2026-11-25T10:00:00Z",
+            ),
+            (
+                "$pageview",
+                "anon",
+                json!({ "$session_id": "f3", "$pathname": "/x", "$browser": "Chrome",
+                        "$process_person_profile": false }),
+                "2026-11-26T10:00:00Z",
+            ),
+            // Screens only: a session without a bounce verdict.
+            (
+                "$screen",
+                "app",
+                json!({ "$session_id": "f4", "$screen_name": "Home" }),
+                "2026-11-27T10:00:00Z",
+            ),
+        ])
+        .await;
+    let overview = setup
+        .query(&project, web("WebOverviewQuery", json!({})))
+        .await;
+    let values: Vec<Value> = overview["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["value"].clone())
+        .collect();
+    assert_eq!(values[..3], [json!(4.0), json!(5.0), json!(4.0)]);
+    let bounce = values[4].as_f64().unwrap();
+    assert!((bounce - 200.0 / 3.0).abs() < 1e-9, "{values:?}");
+
+    let filter = |key: &str, kind: &str, operator: &str, value: Value| json!([{ "key": key, "type": kind, "operator": operator, "value": value }]);
+    let cases = [
+        (
+            filter("$pathname", "event", "exact", json!("/x")),
+            [2, 2, 2],
+        ),
+        (
+            filter("$pathname", "event", "is_not_set", Value::Null),
+            [2, 2, 2],
+        ),
+        (
+            filter("$pathname", "event", "is_set", Value::Null),
+            [3, 3, 3],
+        ),
+        (
+            filter("$browser", "event", "exact", json!("Chrome")),
+            [2, 2, 2],
+        ),
+        (
+            filter("$browser", "event", "is_not", json!("Chrome")),
+            [3, 3, 3],
+        ),
+        (filter("tier", "event", "exact", json!("gold")), [1, 1, 1]),
+        (filter("plan", "person", "exact", json!("pro")), [1, 2, 1]),
+        (filter("plan", "person", "is_not", json!("pro")), [3, 3, 3]),
+        (
+            filter("plan", "person", "is_not_set", Value::Null),
+            [2, 2, 2],
+        ),
+        (
+            json!([{ "key": "$group_key", "type": "group", "group_type_index": 0, "operator": "exact", "value": "acme" }]),
+            [1, 1, 1],
+        ),
+    ];
+    for (properties, expected) in cases {
+        let counts = web_counts(&setup, &project, properties.clone()).await;
+        let expected: Vec<Value> = expected.iter().map(|count| json!(*count as f64)).collect();
+        assert_eq!(counts, expected, "{properties}");
+    }
+}
+
+#[tokio::test]
+async fn a_sessions_visitor_is_its_first_view_by_time_then_uuid() {
+    let setup = Setup::new().await;
+    // Sent in this order, so `zz`'s view in t1 has the smaller uuid.
+    let project = setup
+        .project(&[
+            (
+                "$pageview",
+                "zz",
+                json!({ "$session_id": "t1", "$pathname": "/" }),
+                "2026-11-24T10:00:00Z",
+            ),
+            (
+                "$pageview",
+                "aa",
+                json!({ "$session_id": "t1", "$pathname": "/" }),
+                "2026-11-24T10:00:00Z",
+            ),
+            (
+                "$pageview",
+                "zz",
+                json!({ "$session_id": "t2", "$pathname": "/" }),
+                "2026-11-25T10:00:00Z",
+            ),
+        ])
+        .await;
+    assert_eq!(
+        web_counts(&setup, &project, json!([])).await,
+        [json!(1.0), json!(3.0), json!(2.0)]
+    );
+}
+
+#[tokio::test]
+async fn an_empty_pathname_is_not_set() {
+    let setup = Setup::new().await;
+    let project = setup
+        .project(&[
+            (
+                "$pageview",
+                "a",
+                json!({ "$session_id": "e1", "$pathname": "" }),
+                "2026-11-24T10:00:00Z",
+            ),
+            (
+                "$pageview",
+                "b",
+                json!({ "$session_id": "e2", "$pathname": "/x" }),
+                "2026-11-24T11:00:00Z",
+            ),
+            (
+                "$pageview",
+                "c",
+                json!({ "$session_id": "e3", "$current_url": "https://shop.example/y" }),
+                "2026-11-24T12:00:00Z",
+            ),
+        ])
+        .await;
+    let filter = |operator: &str, value: Value| json!([{ "key": "$pathname", "type": "event", "operator": operator, "value": value }]);
+    let cases = [
+        (filter("exact", json!("")), 0),
+        (filter("is_not", json!("")), 3),
+        (filter("is_set", Value::Null), 1),
+        (filter("is_not_set", Value::Null), 2),
+        (filter("regex", json!("^$")), 0),
+        (filter("regex", json!("^/")), 1),
+        (filter("not_regex", json!("^$")), 3),
+    ];
+    for (properties, visitors) in cases {
+        let counts = web_counts(&setup, &project, properties.clone()).await;
+        let expected = json!(f64::from(visitors));
+        assert_eq!(
+            counts,
+            [expected.clone(), expected.clone(), expected],
+            "{properties}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_long_path_is_one_page_cut_once() {
+    let setup = Setup::new().await;
+    let path = format!("/{}", "a".repeat(3_000));
+    let project = setup
+        .project(&[
+            (
+                "$pageview",
+                "a",
+                json!({ "$session_id": "l1", "$pathname": path }),
+                "2026-11-24T10:00:00Z",
+            ),
+            (
+                "$pageview",
+                "b",
+                json!({ "$session_id": "l2", "$current_url": format!("https://shop.example{path}?q=1") }),
+                "2026-11-24T11:00:00Z",
+            ),
+        ])
+        .await;
+    let body = setup
+        .query(
+            &project,
+            web("WebStatsTableQuery", json!({ "breakdownBy": "Page" })),
+        )
+        .await;
+    let rows = body["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0].as_str().unwrap(), &path[..2048]);
+    assert_eq!(rows[0][2], json!([2.0, null]));
+}
+
+#[tokio::test]
+async fn web_tables_order_page_and_fill_over_every_line() {
+    let setup = Setup::new().await;
+    // Page n is seen n + 1 times in its own session; two more visitors bounce on /p14.
+    let mut owned: Vec<(String, String, Value, String)> = Vec::new();
+    for page in 0..15 {
+        for view in 0..=page {
+            owned.push((
+                format!("v{page}"),
+                format!("/p{page:02}"),
+                json!(format!("q{page}")),
+                format!("2026-11-25T10:{page:02}:{view:02}Z"),
+            ));
+        }
+    }
+    for visitor in ["w1", "w2"] {
+        owned.push((
+            visitor.to_owned(),
+            "/p14".to_owned(),
+            json!(format!("s-{visitor}")),
+            "2026-11-26T10:00:00Z".to_owned(),
+        ));
+    }
+    let fixtures: Vec<Fixture> = owned
+        .iter()
+        .map(|(visitor, path, session, at)| {
+            (
+                "$pageview",
+                visitor.as_str(),
+                json!({ "$pathname": path, "$session_id": session }),
+                at.as_str(),
+            )
+        })
+        .collect();
+    let project = setup.project(&fixtures).await;
+    let pages = |extra: Value| {
+        let mut query = json!({ "breakdownBy": "Page", "includeBounceRate": true });
+        query
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        web("WebStatsTableQuery", query)
+    };
+    let values = |body: &Value| -> Vec<String> {
+        body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row[0].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let tail = setup
+        .query(&project, pages(json!({ "limit": 4, "offset": 10 })))
+        .await;
+    assert_eq!(values(&tail), ["/p04", "/p03", "/p02", "/p01"]);
+    assert_eq!(tail["hasMore"], true);
+    assert_eq!(tail["offset"], 10);
+    // The fill is a share of every line's visitors, not only those shown.
+    assert_eq!(tail["results"][0][4], json!(1.0 / 17.0));
+    let last = setup
+        .query(&project, pages(json!({ "limit": 5, "offset": 10 })))
+        .await;
+    assert_eq!(values(&last), ["/p04", "/p03", "/p02", "/p01", "/p00"]);
+    assert_eq!(last["hasMore"], false);
+
+    let fewest = setup
+        .query(
+            &project,
+            pages(json!({ "limit": 3, "orderBy": ["Views", "ASC"] })),
+        )
+        .await;
+    assert_eq!(values(&fewest), ["/p00", "/p01", "/p02"]);
+    assert_eq!(fewest["results"][0][4], json!(1.0 / 122.0));
+
+    let bounciest = setup
+        .query(
+            &project,
+            pages(json!({ "limit": 3, "orderBy": ["BounceRate", "DESC"] })),
+        )
+        .await;
+    assert_eq!(values(&bounciest), ["/p00", "/p14", "/p13"]);
+    assert_eq!(bounciest["results"][0][3], json!([1.0, null]));
+    assert_eq!(bounciest["results"][1][4], json!(2.0 / 3.0));
+
+    // Nothing in the period before: its figures are numbers, its ratios none.
+    let overview = setup
+        .query(
+            &project,
+            web(
+                "WebOverviewQuery",
+                json!({ "compareFilter": { "compare": true } }),
+            ),
+        )
+        .await;
+    let previous: Vec<Value> = overview["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["previous"].clone())
+        .collect();
+    assert_eq!(
+        previous,
+        [json!(0.0), json!(0.0), json!(0.0), Value::Null, Value::Null]
+    );
+}
+
+#[tokio::test]
+async fn web_analytics_answers_rebuilding_until_its_tables_are_filled() {
+    let setup = Setup::new().await;
+    let project = setup
+        .project(&[
+            (
+                "$pageview",
+                "a",
+                json!({ "$session_id": "s1", "$pathname": "/" }),
+                "2026-11-24T10:00:00Z",
+            ),
+            (
+                "$pageview",
+                "b",
+                json!({ "$session_id": "s2", "$pathname": "/" }),
+                "2026-11-25T10:00:00Z",
+            ),
+        ])
+        .await;
+    let expected = setup
+        .query(&project, web("WebOverviewQuery", json!({})))
+        .await["results"]
+        .clone();
+
+    // As on the first start after the upgrade: events stored, web tables empty.
+    for statement in [
+        "DELETE FROM web_views",
+        "DELETE FROM web_sessions",
+        "DELETE FROM backfills WHERE name = 'web'",
+    ] {
+        toasty::sql::statement(statement)
+            .exec(&mut setup.db.clone())
+            .await
+            .unwrap();
+    }
+    let (events, _writer) = EventWriter::start(setup.db.clone(), 10);
+    oxtrail::web::check(&mut setup.db.clone(), events.web())
+        .await
+        .unwrap();
+    let started = Setup {
+        app: router(AppState::new(setup.db.clone(), events.clone())),
+        db: setup.db.clone(),
+        cookie: setup.cookie.clone(),
+    };
+    let request = Request::post(format!("/api/projects/{project}/query/"))
+        .header(header::COOKIE, &started.cookie)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "query": web("WebStatsTableQuery", json!({ "breakdownBy": "Page" })) })
+                .to_string(),
+        ))
+        .unwrap();
+    let response = started.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()[header::RETRY_AFTER], "10");
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["code"], "web_analytics_rebuilding");
+    assert_eq!(
+        body["detail"],
+        "Web analytics is being rebuilt: 0% of stored events read. It answers again when that is done."
+    );
+    // Inside an InsightVizNode too; an invalid web query still answers its 400.
+    let path = format!("/api/projects/{project}/query/");
+    let overview =
+        json!({ "kind": "InsightVizNode", "source": web("WebOverviewQuery", json!({})) });
+    let (status, body) = started.post(&path, json!({ "query": overview })).await;
+    assert_eq!(
+        (status, &body["code"]),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!("web_analytics_rebuilding")
+        )
+    );
+    let invalid = web("WebStatsTableQuery", json!({ "breakdownBy": "Nope" }));
+    for query in [
+        invalid.clone(),
+        json!({ "kind": "InsightVizNode", "source": invalid }),
+    ] {
+        let (status, body) = started.post(&path, json!({ "query": query })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["detail"],
+            "Breaking web analytics down by Nope isn't supported yet."
+        );
+    }
+    // A saved insight says so in its `query_status`.
+    let insights = format!("/api/projects/{project}/insights/");
+    let (_, saved) = started
+        .post(
+            &insights,
+            json!({ "name": "Visitors", "query": web("WebOverviewQuery", json!({})) }),
+        )
+        .await;
+    let (_, saved_invalid) = started
+        .post(
+            &insights,
+            json!({ "name": "Nope", "query": web("WebStatsTableQuery", json!({ "breakdownBy": "Nope" })) }),
+        )
+        .await;
+    for (insight, message) in [
+        (
+            &saved,
+            "Web analytics is being rebuilt: 0% of stored events read. It answers again when that is done.",
+        ),
+        (
+            &saved_invalid,
+            "Breaking web analytics down by Nope isn't supported yet.",
+        ),
+    ] {
+        let (_, computed) = started
+            .call(
+                Method::GET,
+                &format!("{insights}{}/?refresh=blocking", insight["id"]),
+                None,
+            )
+            .await;
+        assert_eq!(
+            computed["query_status"],
+            json!({ "insight_id": insight["id"], "error": true, "error_message": message })
+        );
+    }
+    // Everything else answers meanwhile.
+    started
+        .query(
+            &project,
+            json!({ "kind": "TrendsQuery", "series": [{ "kind": "EventsNode", "event": "$pageview" }] }),
+        )
+        .await;
+
+    assert_eq!(events.fill_web().await.unwrap(), 2);
+    let filled = started
+        .query(&project, web("WebOverviewQuery", json!({})))
+        .await;
+    assert_eq!(filled["results"], expected);
+}

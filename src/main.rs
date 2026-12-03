@@ -9,6 +9,10 @@ use tracing_subscriber::EnvFilter;
 /// Events waiting to be written before intake answers 503.
 const QUEUE_CAPACITY: usize = 100_000;
 
+/// Lets threads allocate at once; musl's own allocator makes them take turns.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Parser)]
 #[command(version, about = "Self-hosted backend for PostHog's official SDKs")]
 struct Cli {
@@ -87,12 +91,11 @@ async fn serve(config: Config, db: toasty::Db) -> anyhow::Result<()> {
         );
     }
     let (events, writer) = EventWriter::start_spooled(db.clone(), QUEUE_CAPACITY, &spool)?;
+    oxtrail::web::check(&mut db.clone(), events.web()).await?;
     let fill = tokio::spawn({
         let events = events.clone();
         async move {
-            if events.fill_definitions().await.is_err() {
-                tracing::error!("the definitions backfill stopped; it resumes at the next start");
-            }
+            let _ = tokio::join!(events.fill_web(), events.fill_definitions());
         }
     });
     let retention = retention::start(db.clone(), events.clone());

@@ -40,6 +40,7 @@ ruzstd = "0.9.1"
 sourcemap = "9.3.2"
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "logs", "with-serde"] }
 prost = "0.14.6"
+mimalloc = "0.1.52"
 
 [dev-dependencies]
 http-body-util = { version = "0.1.5", features = ["channel"] }

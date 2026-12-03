@@ -22,6 +22,8 @@ ryu.clarify = { license = "Apache-2.0 OR BSL-1.0", files = [{ path = "LICENSE-AP
 # Its license names its copyright holders "as shown by the AUTHORS file".
 sha1_smol.clarify = { license = "BSD-3-Clause", files = [{ path = "LICENSE", checksum = "282a21b0710441c364025461a447362daf18f5798a7b72ae2f801a2aa536da51" }, { path = "AUTHORS", checksum = "613ce6df827bdbab4f498700a141548396b6ff26488f263654159ada4b04f78e" }] }
 sync_wrapper.clarify = { license = "Apache-2.0", files = [{ path = "LICENSE", checksum = "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594" }] }
+# It builds the C library it vendors, whose own MIT notice names Microsoft and Daan Leijen.
+libmimalloc-sys.clarify = { license = "MIT", files = [{ path = "LICENSE.txt", checksum = "a08554fab028af3af047e8588d32d019662c1b1bf07959a195a2f75fe340726b" }, { path = "c_src/mimalloc/v3/LICENSE", checksum = "82ade5d7d9b029044b5fbbc326207fc47c2d44ee4dd71e8a559c36d728217de9" }] }
 
 # The license file at the root of the crate's repository, at the commit it was published from.
 aristo.clarify = { license = "MIT", git = [{ path = "LICENSE", checksum = "e581d9bf9d912c35c1c4c975edd5bb696ef232e0e193fdcd518257b9dff41e55" }] }

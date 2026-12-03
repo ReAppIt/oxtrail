@@ -63,6 +63,10 @@ pub struct Sql {
     pub no_events: Option<&'static str>,
     /// Group type indexes whose groups a filter or breakdown reads, joined as `g<index>`.
     pub groups: BTreeSet<i64>,
+    /// The stored-text column, if any, that holds an event property, so it is read there and not from `e`.
+    pub columns: Option<fn(&str) -> Option<&'static str>>,
+    /// A filter or breakdown reads `events e`.
+    pub events: bool,
 }
 
 impl Sql {
@@ -72,6 +76,8 @@ impl Sql {
             person: false,
             no_events: None,
             groups: BTreeSet::new(),
+            columns: None,
+            events: false,
         }
     }
 
@@ -95,7 +101,13 @@ impl Sql {
         let json = match kind {
             "event" => match self.no_events {
                 Some(why) => return Err(QueryError::new(why)),
-                None => "e.properties",
+                None => {
+                    if let Some(column) = self.columns.and_then(|columns| columns(key)) {
+                        return Ok(Property::stored(column));
+                    }
+                    self.events = true;
+                    "e.properties"
+                }
             },
             "person" => {
                 self.person = true;
@@ -125,6 +137,7 @@ impl Sql {
                     json: column.to_owned(),
                     path: String::new(),
                     column: true,
+                    stored: false,
                 });
             }
             // A recording's console lines (`recording_console_logs c`): PostHog's `log_entry` filters.
@@ -142,6 +155,7 @@ impl Sql {
                     json: column.to_owned(),
                     path: String::new(),
                     column: true,
+                    stored: false,
                 });
             }
             // Recordings (`recordings r`): PostHog's `type: "recording"` filters.
@@ -171,6 +185,7 @@ impl Sql {
                     json: column.to_owned(),
                     path: String::new(),
                     column: true,
+                    stored: false,
                 });
             }
             other => {
@@ -189,6 +204,7 @@ impl Sql {
             json: json.to_owned(),
             path,
             column: false,
+            stored: false,
         })
     }
 
@@ -203,11 +219,13 @@ impl Sql {
         if let Some(why) = self.no_events {
             return Err(QueryError::new(why));
         }
+        self.events = true;
         if key == "$group_key" {
             return Ok(Property {
                 json: group_key("e", index),
                 path: String::new(),
                 column: true,
+                stored: false,
             });
         }
         if key.contains('"') {
@@ -221,6 +239,7 @@ impl Sql {
             json: format!("g{index}.properties"),
             path,
             column: false,
+            stored: false,
         })
     }
 
@@ -421,10 +440,27 @@ pub struct Property {
     path: String,
     /// A plain text column (`json`), not a JSON path into one.
     column: bool,
+    /// A column holding `text()` of a JSON property, `''` included, so it reads as that property does.
+    stored: bool,
 }
 
 impl Property {
+    fn stored(column: &str) -> Self {
+        Self {
+            json: column.to_owned(),
+            path: String::new(),
+            column: true,
+            stored: true,
+        }
+    }
+
     pub fn json_type(&self) -> String {
+        if self.stored {
+            return format!(
+                "(CASE WHEN {} IS NULL THEN NULL ELSE 'text' END)",
+                self.json
+            );
+        }
         if self.column {
             return format!(
                 "(CASE WHEN NULLIF({}, '') IS NULL THEN NULL ELSE 'text' END)",
@@ -436,6 +472,9 @@ impl Property {
 
     /// The value as text, booleans as `true`/`false`; NULL when missing or JSON null.
     pub fn text(&self) -> String {
+        if self.stored {
+            return self.json.clone();
+        }
         if self.column {
             return format!("NULLIF({}, '')", self.json);
         }
@@ -474,6 +513,77 @@ impl Property {
     }
 }
 
+/// Properties read in two statements, parsing each JSON once: `inner` selects from the source rows, and
+/// `outer[i]` reads property `i` from `inner` as `u`: JSON text (`true`) or a column's [`Property::number`].
+pub struct ReadOnce {
+    pub inner: Vec<String>,
+    pub outer: Vec<(String, bool)>,
+}
+
+/// Reads `properties` as [`ReadOnce`] says; one property of a JSON column is read with `->`.
+pub fn read_once(properties: &[&Property]) -> ReadOnce {
+    let mut sources: Vec<(&str, Vec<&str>)> = Vec::new();
+    let mut picks = Vec::new();
+    let mut inner = Vec::new();
+    for (at, property) in properties.iter().enumerate() {
+        if property.column {
+            inner.push(format!("{} AS c{at}", property.number()));
+            picks.push(Err(at));
+            continue;
+        }
+        let source = match sources.iter().position(|(json, _)| *json == property.json) {
+            Some(source) => source,
+            None => {
+                sources.push((&property.json, Vec::new()));
+                sources.len() - 1
+            }
+        };
+        let paths = &mut sources[source].1;
+        let path = match paths.iter().position(|path| *path == property.path) {
+            Some(path) => path,
+            None => {
+                paths.push(&property.path);
+                paths.len() - 1
+            }
+        };
+        picks.push(Ok((source, path)));
+    }
+    // json_extract with several paths parses the JSON once and answers a JSON array of their values.
+    for (at, (json, paths)) in sources.iter().enumerate() {
+        inner.push(match paths.as_slice() {
+            [path] => format!("({json} -> {path}) AS r{at}"),
+            paths => format!("json_extract({json}, {}) AS r{at}", paths.join(", ")),
+        });
+    }
+    let outer = picks
+        .into_iter()
+        .map(|pick| match pick {
+            Ok((source, _)) if sources[source].1.len() == 1 => (format!("u.r{source}"), true),
+            Ok((source, path)) => (format!("(u.r{source} -> '$[{path}]')"), true),
+            Err(at) => (format!("u.c{at}"), false),
+        })
+        .collect();
+    ReadOnce { inner, outer }
+}
+
+/// [`Property::number`] of a value that [`read_once`] read as JSON text into `json`.
+pub fn number_of_json(json: &str) -> String {
+    let text = format!("trim(json_extract({json}, '$'))");
+    format!(
+        "(CASE WHEN {json} IS NULL OR {json} IN ('null', 'true', 'false') OR {json} GLOB '[[{{]*' THEN NULL \
+         WHEN {json} GLOB '\"*' THEN (CASE WHEN {text} <> '' AND {text} NOT GLOB '*[^0-9.eE+-]*' \
+         THEN CAST({text} AS REAL) END) ELSE CAST({json} AS REAL) END)"
+    )
+}
+
+/// [`Property::text`] of a value that [`read_once`] read as JSON text into `json`.
+pub fn text_of_json(json: &str) -> String {
+    format!(
+        "(CASE {json} WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' \
+         ELSE CAST(json_extract({json}, '$') AS TEXT) END)"
+    )
+}
+
 /// The person behind an event (`events e` joined to `person_distinct_ids d`), or its distinct ID without one.
 /// (`hex(NULL)` is `''`, not NULL, so the person is tested first.)
 pub const ACTOR: &str =
@@ -488,3 +598,88 @@ pub fn group_key(events: &str, index: i64) -> String {
 pub const NULL_VALUE: &str = "$$_posthog_breakdown_null_$$";
 /// PostHog's breakdown value for the values past `breakdown_limit`.
 pub const OTHER_VALUE: &str = "$$_posthog_breakdown_other_$$";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use toasty::stmt::Type;
+
+    /// Reading a value once as JSON text gives what `Property::number` and `Property::text` read.
+    #[tokio::test]
+    async fn a_number_read_once_is_the_same_number() {
+        let db = crate::db::open("turso::memory:").await.unwrap();
+        let values = [
+            "12",
+            "-7",
+            "1.5",
+            "1e3",
+            "-0.25E-2",
+            "12345678901234567890",
+            "-0.0",
+            "0",
+            "true",
+            "false",
+            "null",
+            r#""12""#,
+            r#"" 7.5 ""#,
+            r#""1e3""#,
+            r#""abc""#,
+            r#""""#,
+            r#""1-2""#,
+            r#""\u0031\u0032""#,
+            "{}",
+            r#"{"a": 1}"#,
+            "[1, 2]",
+            "[]",
+        ];
+        for value in values {
+            for json in [
+                format!(r#"{{"y": 1, "x": {value}}}"#),
+                r#"{"y": 1}"#.to_owned(),
+            ] {
+                for alone in [true, false] {
+                    let mut sql = Sql::new(uuid::Uuid::nil());
+                    let bound = sql.binds.text(&json);
+                    let property = |path: &str, sql: &mut Sql| Property {
+                        json: bound.clone(),
+                        path: sql.binds.text(path),
+                        column: false,
+                        stored: false,
+                    };
+                    let x = property("$.\"x\"", &mut sql);
+                    let read = if alone {
+                        read_once(&[&x])
+                    } else {
+                        read_once(&[&property("$.\"y\"", &mut sql), &x])
+                    };
+                    let (once, text) = (number_of_json("t.j"), text_of_json("t.j"));
+                    let statement = format!(
+                        "SELECT CAST({} AS REAL), CAST({once} AS REAL), CAST({} AS TEXT), CAST({text} AS TEXT) \
+                         FROM (SELECT {} AS j FROM (SELECT {}) u) t WHERE ?1 IS NOT NULL",
+                        x.number(),
+                        x.text(),
+                        read.outer.last().unwrap().0,
+                        read.inner.join(", ")
+                    );
+                    let types = [Type::F64, Type::F64, Type::String, Type::String];
+                    let rows = sql.binds.query(&db, &statement, &types).await.unwrap();
+                    assert_eq!(rows[0].float(0), rows[0].float(1), "{json} {alone}");
+                    assert_eq!(
+                        rows[0].optional_text(2),
+                        rows[0].optional_text(3),
+                        "{json} {alone}"
+                    );
+                    let expected = match value {
+                        "12" | r#""12""# | r#""\u0031\u0032""# => Some(12.0),
+                        r#"" 7.5 ""# => Some(7.5),
+                        "true" | "null" | r#""abc""# | "{}" => None,
+                        _ => rows[0].float(0),
+                    };
+                    if json.contains("\"x\"") {
+                        assert_eq!(rows[0].float(1), expected, "{json} {alone}");
+                    }
+                }
+            }
+        }
+    }
+}

@@ -79,3 +79,8 @@ snapshot_name = "0014_snapshot.toml"
 id = 2589123783304435641
 name = "0015_read_indexes.sql"
 snapshot_name = "0015_snapshot.toml"
+
+[[migrations]]
+id = 3132884434141224124
+name = "0016_web_tables.sql"
+snapshot_name = "0016_snapshot.toml"

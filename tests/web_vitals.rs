@@ -323,6 +323,24 @@ async fn the_path_breakdown_bands_paths_by_their_percentile() {
         })
     );
 
+    // Person filters join each event's person; nobody has a plan, personless events included.
+    let everyone = setup.path_breakdown(json!({})).await;
+    let body = setup
+        .path_breakdown(json!({ "properties": [
+            { "type": "person", "key": "plan", "operator": "is_not_set" },
+        ] }))
+        .await;
+    assert_eq!(body["results"], everyone["results"]);
+    let body = setup
+        .path_breakdown(json!({ "properties": [
+            { "type": "person", "key": "plan", "operator": "exact", "value": ["pro"] },
+        ] }))
+        .await;
+    assert_eq!(
+        body["results"][0],
+        json!({ "good": [], "needs_improvements": [], "poor": [] })
+    );
+
     let body = setup.path_breakdown(json!({ "minSamples": 2 })).await;
     assert_eq!(
         body["results"][0],
@@ -354,4 +372,70 @@ async fn the_path_breakdown_bands_paths_by_their_percentile() {
         }))
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// Quantile series over the same events are read in one statement; each must answer as it does alone, its
+/// breakdown ranked over its own values.
+#[tokio::test]
+async fn series_read_together_answer_as_each_alone() {
+    let setup = Setup::new().await;
+    let series = |metric: &str, math: &str, properties: Value| {
+        json!({ "kind": "EventsNode", "event": "$web_vitals", "math": math, "custom_name": format!("{metric} {math}"),
+                "math_property": format!("$web_vitals_{metric}_value"), "properties": properties })
+    };
+    let all = [
+        series("INP", "p90", json!([])),
+        series("LCP", "p90", json!([])),
+        series("INP", "p75", json!([])),
+        series(
+            "INP",
+            "p90",
+            json!([{ "key": "$browser", "value": "Safari", "operator": "exact" }]),
+        ),
+        series("CLS", "p90", json!([])),
+    ];
+    let fields = [
+        "data",
+        "days",
+        "count",
+        "breakdown_value",
+        "aggregated_value",
+        "custom_name",
+    ];
+    for display in ["ActionsLineGraph", "BoldNumber"] {
+        for breakdown in [
+            Value::Null,
+            json!({ "breakdown": "$pathname", "breakdown_limit": 2 }),
+        ] {
+            let query = |series: &[Value]| {
+                json!({
+                    "kind": "TrendsQuery",
+                    "dateRange": { "date_from": "2026-01-01", "date_to": "2026-01-07" },
+                    "interval": "day",
+                    "series": series,
+                    "trendsFilter": { "display": display },
+                    "breakdownFilter": breakdown,
+                })
+            };
+            let (status, together) = setup.query(query(&all)).await;
+            assert_eq!(status, StatusCode::OK, "{together}");
+            for (order, one) in all.iter().enumerate() {
+                let (status, alone) = setup.query(query(std::slice::from_ref(one))).await;
+                assert_eq!(status, StatusCode::OK, "{alone}");
+                let pick = |rows: &Value, order: Option<usize>| -> Vec<Value> {
+                    rows.as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|row| order.is_none_or(|order| row["order"] == json!(order)))
+                        .map(|row| json!(fields.map(|field| row[field].clone())))
+                        .collect()
+                };
+                assert_eq!(
+                    pick(&together["results"], Some(order)),
+                    pick(&alone["results"], None),
+                    "{display} {breakdown} {one}"
+                );
+            }
+        }
+    }
 }
