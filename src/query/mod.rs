@@ -165,7 +165,7 @@ pub async fn run(
     let now = ZonedDateTime::now().with_time_zone(jiff::tz::TimeZone::UTC);
     let kind = source.get("kind").and_then(Value::as_str);
     let answer = match kind {
-        Some("TrendsQuery") => trends::run(db, project, &parse(source)?, &now).await?,
+        Some("TrendsQuery") => trends::run(db, web_fill, project, &parse(source)?, &now).await?,
         Some("FunnelsQuery") => funnels::run(db, project, &parse(source)?, &now).await?,
         Some("RetentionQuery") => retention::run(db, project, &parse(source)?, &now).await?,
         Some("WebOverviewQuery") => {
@@ -183,7 +183,7 @@ pub async fn run(
                 .get("source")
                 .filter(|inner| inner.get("kind") == Some(&json!("TrendsQuery")))
                 .ok_or_else(|| QueryError::new("A WebVitalsQuery needs a TrendsQuery `source`."))?;
-            let answer = trends::run(db, project, &parse(trends)?, &now).await?;
+            let answer = trends::run(db, web_fill, project, &parse(trends)?, &now).await?;
             return Ok(envelope(project, trends, answer, &now));
         }
         Some("RecordingsQuery") => {

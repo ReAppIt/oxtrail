@@ -1390,6 +1390,19 @@ async fn web_analytics_answers_rebuilding_until_its_tables_are_filled() {
         .query(&project, web("WebOverviewQuery", json!({})))
         .await["results"]
         .clone();
+    let trends: Vec<Value> = ["total", "dau", "unique_session"]
+        .iter()
+        .map(|math| {
+            json!({ "kind": "TrendsQuery", "series": [{ "kind": "EventsNode", "event": "$pageview", "math": math }],
+                    "dateRange": { "date_from": "2026-11-20", "date_to": "2026-11-30" },
+                    "breakdownFilter": { "breakdown": "$pathname" } })
+        })
+        .collect();
+    let mut counted = Vec::new();
+    for query in &trends {
+        counted.push(setup.query(&project, query.clone()).await["results"].clone());
+    }
+    assert_eq!(counted[0][0]["count"], 2.0);
 
     // As on the first start after the upgrade: events stored, web tables empty.
     for statement in [
@@ -1489,17 +1502,19 @@ async fn web_analytics_answers_rebuilding_until_its_tables_are_filled() {
             json!({ "insight_id": insight["id"], "error": true, "error_message": message })
         );
     }
-    // Everything else answers meanwhile.
-    started
-        .query(
-            &project,
-            json!({ "kind": "TrendsQuery", "series": [{ "kind": "EventsNode", "event": "$pageview" }] }),
-        )
-        .await;
+    // Everything else answers meanwhile; trends that read `web_views` once it is filled read the events.
+    for (query, counted) in trends.iter().zip(&counted) {
+        let during = started.query(&project, query.clone()).await;
+        assert_eq!(&during["results"], counted, "{query}");
+    }
 
     assert_eq!(events.fill_web().await.unwrap(), 2);
     let filled = started
         .query(&project, web("WebOverviewQuery", json!({})))
         .await;
     assert_eq!(filled["results"], expected);
+    for (query, counted) in trends.iter().zip(&counted) {
+        let after = started.query(&project, query.clone()).await;
+        assert_eq!(&after["results"], counted, "{query}");
+    }
 }

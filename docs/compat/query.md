@@ -57,6 +57,13 @@ Everything is UTC: projects have no timezone setting yet. Weeks start on Sunday.
     empty buckets are 0. Without `math_property`: 400 `The sum math type needs a property.` Percentiles interpolate
     linearly between the closest ranks.
 - Query `properties` and the series' own are both applied.
+- A `$pageview` or `$screen` series with `total`, `dau`, `weekly_active`, `monthly_active` or `unique_session` (no
+  `math_group_type_index`) that reads event properties (`unique_session`, an event-property filter or breakdown) is
+  read from `web_views` (§9) when those filters and breakdowns are all on its columns, and gives the answer the
+  events give, with two exceptions: there a `$session_id` that is `""` or over 200 bytes is no session and one is its
+  text (`5` and `"5"` are one session), and a filter compares a value's first 2 KiB. `gt`, `gte`, `lt` and `lte`
+  filters, and filters on `$pathname` that tell `""` from not set, read the events. While a fill adds rows to
+  `web_views` (§9), every series reads the events.
 
 ## 4. Property filters
 
@@ -89,7 +96,9 @@ Oxtrail compiles it with Rust's `regex`, as Turso does, not RE2, so a few compil
 - `breakdownFilter.breakdowns: [{property, type}]` (up to 3; what the MCP server sends; `breakdown_value` is an array)
   or `breakdown` + `breakdown_type` (`breakdown_value` is a string). `type` is `event`, `person` or `group`, with the
   item's `group_type_index` or `breakdown_group_type_index` naming the group type.
-- A value is the property as text, cut to 400 characters; missing or empty is `$$_posthog_breakdown_null_$$`.
+- A value is the property as text, cut to 400 characters (PostHog's `BREAKDOWN_VALUE_MAX_LENGTH`, cut by
+  `leftUTF8`), so a series read from `web_views`, which keeps 2 KiB, shows the same; missing or empty is
+  `$$_posthog_breakdown_null_$$`.
 - A value gets a row only if it had events. Rows run by total, highest first, then by value; any null value after them.
   The first `breakdown_limit` (default 25) keep their own row; the rest add up (min, max or average for those maths)
   into one `$$_posthog_breakdown_other_$$` row, last. `hasMore` is true when that row exists, even when
