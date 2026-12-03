@@ -13,10 +13,12 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowLog
+import java.net.URI
+import java.time.Duration
 
 /**
- * Taps through the shop on the JVM (Robolectric, no emulator), sending to OXTRAIL_HOST with OXTRAIL_TOKEN,
- * and the failed checkout to Sentry's SDK with SENTRY_DSN when it is set.
+ * Taps through the shop on the JVM (Robolectric, no emulator) as maestro/shop.yaml does on a device, sending to
+ * OXTRAIL_HOST with OXTRAIL_TOKEN, tagged with RUN_ID, and the failed checkout to Sentry's SDK with SENTRY_DSN.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, sdk = [35])
@@ -30,18 +32,42 @@ class ShopRunner {
         val debug = System.getenv("POSTHOG_DEBUG") == "1"
         if (debug) ShadowLog.stream = System.err
 
-        Shop.start(ApplicationProvider.getApplicationContext(), host!!, token!!, System.getenv("SENTRY_DSN") ?: "", debug)
+        Shop.start(ApplicationProvider.getApplicationContext(), host!!, token!!, run, System.getenv("SENTRY_DSN") ?: "", debug)
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
-                activity.findViewById<Button>(R.id.add_to_cart).performClick()
-                activity.findViewById<Button>(R.id.check_out).performClick()
+                fun tap(id: Int) = activity.findViewById<Button>(id).performClick()
+                tap(R.id.add_to_cart)
+                tap(R.id.view_cart)
+                tap(R.id.check_out)
                 activity.findViewById<EditText>(R.id.email).setText("android-$run@example.com")
-                activity.findViewById<Button>(R.id.sign_in).performClick()
+                tap(R.id.sign_in)
+                tap(R.id.link_card)
+                tap(R.id.shop_for_company)
+                tap(R.id.add_to_cart)
+                tap(R.id.sign_out)
+                tap(R.id.add_to_cart)
             }
-            repeat(6) {
-                Shop.flush()
-                shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(1))
+            fun aSecond() {
+                shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1))
                 Thread.sleep(1_000)
+            }
+            // posthog-android says nothing when its queue is sent: the e2e proxy at OXTRAIL_DELIVERED says what Oxtrail accepted.
+            val delivered = System.getenv("OXTRAIL_DELIVERED")
+            if (delivered == null) {
+                // Nothing can confirm delivery without the proxy: flush for a few seconds.
+                repeat(5) {
+                    Shop.flush()
+                    aSecond()
+                }
+                return
+            }
+            val deadline = System.nanoTime() + Duration.ofMinutes(2).toNanos()
+            while (true) {
+                Shop.flush()
+                val report = runCatching { URI(delivered).toURL().readText() }.getOrElse { "no answer from $delivered: $it" }
+                if (report == "delivered") break
+                check(System.nanoTime() < deadline) { "posthog-android hasn't delivered the shop within 2 minutes: $report" }
+                aSecond()
             }
         }
     }

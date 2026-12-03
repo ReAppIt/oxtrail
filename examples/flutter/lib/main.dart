@@ -6,17 +6,18 @@ import 'package:sentry_flutter/sentry_flutter.dart';
 
 import 'shop.dart';
 
-// `flutter run --dart-define=OXTRAIL_HOST=… --dart-define=OXTRAIL_TOKEN=phc_… --dart-define=SENTRY_DSN=…` points the app at your server.
+// `flutter run --dart-define=OXTRAIL_HOST=… --dart-define=OXTRAIL_TOKEN=phc_… --dart-define=SENTRY_DSN=… --dart-define=RUN_ID=…` points the app at your server.
 const _host = String.fromEnvironment(
   'OXTRAIL_HOST',
   defaultValue: 'http://localhost:8000',
 );
 const _token = String.fromEnvironment('OXTRAIL_TOKEN');
 const _sentryDsn = String.fromEnvironment('SENTRY_DSN');
+const _run = String.fromEnvironment('RUN_ID', defaultValue: 'manual');
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await Shop.start(host: _host, token: _token, replay: true);
+  await Shop.start(host: _host, token: _token, run: _run, replay: true);
   await SentryFlutter.init(
     (options) => Shop.sentryOptions(options, _sentryDsn),
   );
@@ -47,7 +48,7 @@ class ShopPage extends StatefulWidget {
 class _ShopPageState extends State<ShopPage> {
   final _email = TextEditingController();
   var _cart = 0;
-  var _paymentFailed = false;
+  var _status = '';
   String? _user;
 
   @override
@@ -61,16 +62,45 @@ class _ShopPageState extends State<ShopPage> {
     unawaited(Shop.addToCart());
   }
 
+  void _viewCart() {
+    unawaited(Shop.viewCart());
+    setState(() => _status = 'Viewing your cart.');
+  }
+
   Future<void> _checkOut() async {
     await Shop.checkOut();
-    if (mounted) setState(() => _paymentFailed = true);
+    if (mounted) {
+      setState(() => _status = 'The payment failed: it was reported.');
+    }
   }
 
   void _signIn() {
     final email = _email.text.trim();
     if (email.isEmpty) return;
     unawaited(Shop.signIn(email));
+    FocusScope.of(context).unfocus();
     setState(() => _user = email);
+  }
+
+  void _linkLoyaltyCard(String email) {
+    unawaited(Shop.linkLoyaltyCard(email));
+    setState(() => _status = 'Loyalty card linked.');
+  }
+
+  void _shopForCompany() {
+    unawaited(Shop.shopForCompany());
+    setState(() => _status = 'Shopping for Oxtrail.');
+  }
+
+  Future<void> _signOut() async {
+    await Shop.signOut();
+    _email.clear();
+    if (mounted) {
+      setState(() {
+        _user = null;
+        _status = 'Signed out.';
+      });
+    }
   }
 
   @override
@@ -79,31 +109,33 @@ class _ShopPageState extends State<ShopPage> {
     return Scaffold(
       appBar: AppBar(title: const Text('Example shop')),
       body: SafeArea(
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.all(24),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             spacing: 12,
             children: [
               const Text('Oxtrail mug, 12 €'),
-              FilledButton(
-                onPressed: _addToCart,
-                child: const Text('Add to cart'),
-              ),
+              // Each id is the button's resource-id on Android, for the Maestro flow.
+              _button('add_to_cart', 'Add to cart', _addToCart),
               Text(_cart == 0 ? 'Your cart is empty.' : '$_cart in your cart.'),
-              Semantics(
-                identifier: 'check_out',
-                child: FilledButton(
-                  onPressed: _checkOut,
-                  child: const Text('Check out'),
+              _button('view_cart', 'View cart', _viewCart),
+              _button('check_out', 'Check out', _checkOut),
+              if (_status.isNotEmpty) Text(_status),
+              if (user != null) ...[
+                Text('Signed in as $user.'),
+                _button(
+                  'link_card',
+                  'Link loyalty card',
+                  () => _linkLoyaltyCard(user),
                 ),
-              ),
-              if (_paymentFailed)
-                const Text('The payment failed: it was reported.'),
-              if (user != null)
-                Text('Signed in as $user.')
-              else ...[
-                // The id is the field's resource-id on Android, for the Maestro flow.
+                _button(
+                  'shop_for_company',
+                  'Shop for a company',
+                  _shopForCompany,
+                ),
+                _button('sign_out', 'Sign out', _signOut),
+              ] else ...[
                 Semantics(
                   identifier: 'email',
                   child: TextField(
@@ -112,7 +144,7 @@ class _ShopPageState extends State<ShopPage> {
                     keyboardType: TextInputType.emailAddress,
                   ),
                 ),
-                FilledButton(onPressed: _signIn, child: const Text('Sign in')),
+                _button('sign_in', 'Sign in', _signIn),
               ],
             ],
           ),
@@ -120,4 +152,9 @@ class _ShopPageState extends State<ShopPage> {
       ),
     );
   }
+
+  Widget _button(String id, String label, VoidCallback onPressed) => Semantics(
+    identifier: id,
+    child: FilledButton(onPressed: onPressed, child: Text(label)),
+  );
 }

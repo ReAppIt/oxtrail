@@ -3,13 +3,16 @@ import 'package:sentry_flutter/sentry_flutter.dart';
 
 /// What the shop sends to Oxtrail, through posthog_flutter and sentry_flutter as any app would use them.
 class Shop {
-  /// With `replay`, the app records screenshots when the project's remote config asks it to
-  /// (Android and iOS only; the app must sit under a [PostHogWidget]).
+  static var _run = '';
+
+  /// Every event carries `shop_run` = [run]. With `replay`, the app records screenshots when the project's
+  /// remote config asks it to (Android and iOS only; the app must sit under a [PostHogWidget]).
   static Future<void> start({
     required String host,
     required String token,
+    required String run,
     bool replay = false,
-  }) {
+  }) async {
     final config = PostHogConfig(token)
       ..host = host
       ..flushAt = 1
@@ -19,7 +22,9 @@ class Shop {
     config.logsConfig
       ..serviceName = 'flutter-shop'
       ..flushAt = 1;
-    return Posthog().setup(config);
+    await Posthog().setup(config);
+    _run = run;
+    await Posthog().register('shop_run', run);
   }
 
   /// Sentry's options for the shop, errors only; an empty [dsn] leaves Sentry off.
@@ -32,17 +37,27 @@ class Shop {
       ..enableAppHangTracking = false;
   }
 
+  /// A property of every JSON type but null, which posthog_flutter's `Map<String, Object>` can't hold.
   /// The log goes out on Android and iOS; posthog_flutter's Dart client drops it.
   static Future<void> addToCart() async {
     await Posthog().capture(
       eventName: 'add_to_cart',
-      properties: {'product': 'Oxtrail mug', 'price': 12},
+      properties: {
+        'product': 'Oxtrail mug',
+        'price': 12,
+        'weight_kg': 0.5,
+        'in_stock': true,
+        'colours': ['orange', 'black'],
+        'size': {'height_cm': 9.5, 'handle': true},
+      },
     );
     await Posthog().captureLog(
       body: 'Added to cart',
       attributes: {'product': 'Oxtrail mug'},
     );
   }
+
+  static Future<void> viewCart() => Posthog().screen(screenName: 'Cart');
 
   /// Always fails, as the payment provider is down; completes once PostHog and Sentry have the error.
   static Future<void> checkOut() async {
@@ -52,12 +67,43 @@ class Shop {
       await Future.wait([
         Posthog().captureException(error: error, stackTrace: stackTrace),
         Sentry.captureException(error, stackTrace: stackTrace),
+        Posthog().captureLog(
+          body: 'Payment failed',
+          level: PostHogLogSeverity.error,
+          attributes: {'reason': '$error'},
+        ),
       ]);
     }
   }
 
   static Future<void> signIn(String email) async {
-    await Posthog().identify(userId: email, userProperties: {'email': email});
+    await Posthog().identify(
+      userId: email,
+      userProperties: {'email': email, 'plan': 'pro'},
+      userPropertiesSetOnce: {'signup_platform': 'flutter'},
+    );
+    await Posthog().register('signed_in', true);
+    await shareUser();
+  }
+
+  static Future<void> linkLoyaltyCard(String email) =>
+      Posthog().alias(alias: 'loyalty-$email');
+
+  static Future<void> shopForCompany() => Posthog().group(
+    groupType: 'company',
+    groupKey: 'oxtrail',
+    groupProperties: {'name': 'Oxtrail', 'plan': 'enterprise', 'seats': 12},
+  );
+
+  /// `reset` forgets the person, the group and the super properties: the run's tag goes back on.
+  static Future<void> signOut() async {
+    await Posthog().unregister('signed_in');
+    await Posthog().captureLog(
+      body: 'Signed out',
+      level: PostHogLogSeverity.warn,
+    );
+    await Posthog().reset();
+    await Posthog().register('shop_run', _run);
     await shareUser();
   }
 

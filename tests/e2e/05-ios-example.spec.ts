@@ -1,17 +1,16 @@
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { type Page, expect } from "@playwright/test";
 
-import { createProject, signIn, waitForEvent, waitForLog, test } from "./admin.ts";
+import { createProject, signIn, test } from "./admin.ts";
+import { expectShop, tab, unreachableAtFirst } from "./mobile-shop.ts";
 
 test.skip(process.platform !== "darwin", "posthog-ios runs on macOS: this runs in CI's macOS job");
 
 /** Opens the Errors tab's issue of the failed checkout whose latest report came from `library`. */
 async function openPaymentIssue(page: Page, library: string) {
-  await page
-    .getByRole("navigation", { name: "Project" })
-    .getByRole("link", { name: "Errors" })
-    .click();
+  await tab(page, "Errors").click();
   const issue = page
     .getByRole("row")
     .filter({ hasText: "Payment provider unreachable" })
@@ -21,10 +20,11 @@ async function openPaymentIssue(page: Page, library: string) {
     await expect(issue).toBeVisible({ timeout: 1_000 });
   }).toPass({ timeout: 30_000 });
   await expect(issue.getByRole("cell").first()).toHaveText("1");
+  await expect(issue.getByRole("cell").nth(1)).toHaveText("1");
   await issue.getByRole("link").click();
 }
 
-test("posthog-ios and sentry-cocoa: events, the identified person, a log and the failed checkout show in the dashboard", async ({
+test("posthog-ios and sentry-cocoa: the shop's events, person, group, screens, logs and the failed checkout show in the dashboard", async ({
   page,
   baseURL,
 }) => {
@@ -35,41 +35,46 @@ test("posthog-ios and sentry-cocoa: events, the identified person, a log and the
     (await page.getByRole("region", { name: "Sentry DSN" }).locator("code").textContent()) ?? "";
 
   const run = Date.now().toString(36);
-  execFileSync("swift", ["run", "--package-path", ".", "shop-runner"], {
-    cwd: fileURLToPath(new URL("../../examples/ios/", import.meta.url)),
-    env: {
-      ...process.env,
-      OXTRAIL_HOST: baseURL,
-      OXTRAIL_TOKEN: token,
-      SENTRY_DSN: dsn.trim(),
-      RUN_ID: run,
-    },
-    stdio: "pipe",
-    timeout: 540_000,
-  });
-  const email = `ios-${run}@example.com`;
-
-  await page.getByRole("link", { name: "Events" }).click();
-  await waitForEvent(page, "add_to_cart");
-  await waitForEvent(page, "$identify");
-  // add_to_cart came before identify, anonymously, and now belongs to the person.
-  await expect(page.getByRole("row", { name: /add_to_cart/ })).toContainText(email);
-  await page.getByRole("button", { name: "add_to_cart" }).click();
-  await expect(page.getByText("$lib", { exact: true })).toBeVisible();
-  await expect(page.getByText("posthog-ios", { exact: true })).toBeVisible();
-
-  await page.getByRole("link", { name: email }).first().click();
-  await expect(page.getByRole("heading", { name: email })).toBeVisible();
-  await expect(page.getByText("Identified")).toBeVisible();
-  // Sentry's user is PostHog's distinct ID: both reports of the failure are this person's.
-  await expect(async () => {
-    await page.reload();
-    await expect(page.getByRole("button", { name: "$exception", exact: true })).toHaveCount(2, {
-      timeout: 1_000,
+  const oxtrail = await unreachableAtFirst(baseURL ?? "");
+  try {
+    await promisify(execFile)("swift", ["run", "--package-path", ".", "shop-runner"], {
+      cwd: fileURLToPath(new URL("../../examples/ios/", import.meta.url)),
+      env: {
+        ...process.env,
+        OXTRAIL_HOST: oxtrail.url,
+        OXTRAIL_TOKEN: token,
+        SENTRY_DSN: dsn.trim(),
+        RUN_ID: run,
+        OXTRAIL_DELIVERED: oxtrail.delivered,
+      },
+      maxBuffer: 64 * 1024 * 1024,
+      timeout: 540_000,
     });
-  }).toPass({ timeout: 30_000 });
+  } finally {
+    await oxtrail.close();
+  }
+  expect(oxtrail.refused()).toBeGreaterThan(0);
 
-  await waitForLog(page, "Added to cart", "ios-shop");
+  await expectShop(page, {
+    platform: "ios",
+    run,
+    email: `ios-${run}@example.com`,
+    lib: "posthog-ios",
+    // shop-runner is posthog-ios built for macOS.
+    os: "macOS",
+    deviceProperties: [
+      "$lib_version",
+      "$os_version",
+      "$device_model",
+      "$device_type",
+      "$locale",
+      "$timezone",
+    ],
+    sendsNull: false,
+    screens: { Cart: 1 },
+    service: "ios-shop",
+    upAt: oxtrail.upAt(),
+  });
 
   // sentry-cocoa types the error by its domain and sends no exception frames; posthog-ios sends the call stack: two issues.
   await openPaymentIssue(page, "posthog-ios");

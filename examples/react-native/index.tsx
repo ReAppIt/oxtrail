@@ -7,7 +7,7 @@ import { connect, startSentry } from "./src/shop";
 const client = connect(
   process.env.EXPO_PUBLIC_OXTRAIL_HOST ?? "http://10.0.2.2:8000",
   process.env.EXPO_PUBLIC_OXTRAIL_TOKEN ?? "",
-  { replay: true },
+  { run: process.env.EXPO_PUBLIC_RUN_ID ?? "manual", replay: true },
 );
 
 void startSentry(process.env.EXPO_PUBLIC_SENTRY_DSN ?? "", client);

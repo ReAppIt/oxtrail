@@ -8,13 +8,16 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 
+/** The shop's one screen: its view ids are what maestro/shop.yaml and ShopRunner tap. */
 class MainActivity : Activity() {
     private var cart = 0
+    private var signedInAs = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -22,49 +25,77 @@ class MainActivity : Activity() {
             id = R.id.cart
             text = "Your cart is empty."
         }
+        val status = TextView(this).apply { id = R.id.status }
         val email = EditText(this).apply {
             id = R.id.email
             hint = "Email"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
         }
         val signedIn = TextView(this).apply { id = R.id.signed_in }
-        val paymentStatus = TextView(this).apply { id = R.id.payment_status }
-        val checkOut = Button(this).apply {
-            id = R.id.check_out
-            text = "Check out"
-            setOnClickListener {
-                Shop.checkOut()
-                paymentStatus.text = "The payment failed: it was reported."
-            }
+        val addToCart = button(R.id.add_to_cart, "Add to cart") {
+            Shop.addToCart()
+            cart += 1
+            cartStatus.text = "$cart in your cart."
         }
-        val addToCart = Button(this).apply {
-            id = R.id.add_to_cart
-            text = "Add to cart"
-            setOnClickListener {
-                Shop.addToCart()
-                cart += 1
-                cartStatus.text = "$cart in your cart."
-            }
+        val viewCart = button(R.id.view_cart, "View cart") {
+            Shop.viewCart()
+            status.text = "Viewing your cart."
         }
-        val signIn = Button(this).apply {
-            id = R.id.sign_in
-            text = "Sign in"
-            setOnClickListener {
-                val address = email.text.toString().trim()
-                if (address.isEmpty()) return@setOnClickListener
-                Shop.signIn(address)
-                signedIn.text = "Signed in as $address."
-            }
+        val checkOut = button(R.id.check_out, "Check out") {
+            Shop.checkOut()
+            status.text = "The payment failed: it was reported."
         }
+        val signIn = button(R.id.sign_in, "Sign in") {}
+        val linkCard = button(R.id.link_card, "Link loyalty card") {
+            Shop.linkLoyaltyCard(signedInAs)
+            status.text = "Loyalty card linked."
+        }
+        val shopForCompany = button(R.id.shop_for_company, "Shop for a company") {
+            Shop.shopForCompany()
+            status.text = "Shopping for Oxtrail."
+        }
+        val signOut = button(R.id.sign_out, "Sign out") {}
+        val signedOutViews = listOf(email, signIn)
+        val signedInViews = listOf(signedIn, linkCard, shopForCompany, signOut)
+        fun show(signedInNow: Boolean) {
+            signedOutViews.forEach { it.visibility = if (signedInNow) View.GONE else View.VISIBLE }
+            signedInViews.forEach { it.visibility = if (signedInNow) View.VISIBLE else View.GONE }
+        }
+        signIn.setOnClickListener {
+            val address = email.text.toString().trim()
+            if (address.isEmpty()) return@setOnClickListener
+            Shop.signIn(address)
+            signedInAs = address
+            getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(email.windowToken, 0)
+            signedIn.text = "Signed in as $address."
+            show(true)
+        }
+        signOut.setOnClickListener {
+            Shop.signOut()
+            email.text.clear()
+            status.text = "Signed out."
+            show(false)
+        }
+        show(false)
+
         val screen = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            listOf(addToCart, cartStatus, checkOut, paymentStatus, email, signIn, signedIn).forEach {
-                addView(it, MATCH_PARENT, WRAP_CONTENT)
-            }
+            listOf(addToCart, cartStatus, viewCart, checkOut, status, email, signIn, signedIn, linkCard, shopForCompany, signOut)
+                .forEach { addView(it, MATCH_PARENT, WRAP_CONTENT) }
         }
         // From Android 15 the app draws under the system bars: keep the shop clear of them.
         screen.setOnApplyWindowInsetsListener { view, insets -> pad(view, insets) }
         setContentView(screen)
+    }
+
+    private fun button(
+        id: Int,
+        label: String,
+        onClick: () -> Unit,
+    ) = Button(this).apply {
+        this.id = id
+        text = label
+        setOnClickListener { onClick() }
     }
 
     private fun pad(view: View, insets: WindowInsets): WindowInsets {

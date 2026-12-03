@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -8,9 +9,9 @@ import 'package:posthog_flutter/posthog_flutter.dart';
 import 'package:posthog_flutter/posthog_flutter_dart.dart';
 import 'package:sentry_flutter/sentry_flutter.dart';
 
-/// Taps through the shop headless (`flutter test`, no device), sending to OXTRAIL_HOST with
-/// OXTRAIL_TOKEN through the Dart client posthog_flutter runs on Linux and Windows, and to
-/// SENTRY_DSN through the Dart SDK sentry_flutter is built on.
+/// Taps through the shop headless (`flutter test`, no device) as maestro/shop.yaml does on a device,
+/// sending to OXTRAIL_HOST with OXTRAIL_TOKEN, tagged with RUN_ID, through the Dart client posthog_flutter
+/// runs on Linux and Windows, and to SENTRY_DSN through the Dart SDK sentry_flutter is built on.
 void main() {
   final env = Platform.environment;
   final host = env['OXTRAIL_HOST'] ?? '';
@@ -28,36 +29,86 @@ void main() {
   });
 
   testWidgets('the shop, tapped through', (tester) async {
+    // Tall enough for every button without scrolling, as on a phone.
+    tester.view.physicalSize = const Size(1200, 2400);
+    tester.view.devicePixelRatio = 2;
+    addTearDown(tester.view.reset);
     await tester.runAsync(() async {
-      await Shop.start(host: host, token: token);
+      await Shop.start(host: host, token: token, run: run);
       // SentryFlutter.init needs Sentry's native SDK, which flutter_test doesn't load.
       await Sentry.init((options) => options.dsn = dsn);
       await Shop.shareUser();
     });
     await tester.pumpWidget(const ShopApp());
-    await tester.enterText(find.widgetWithText(TextField, 'Email'), email);
 
-    // Taps in the real zone too, so the buttons call the SDKs as they would in the app.
-    await tester.runAsync(() async {
-      await tester.tap(find.text('Add to cart'));
-      await tester.tap(find.text('Check out'));
-    });
-    final failed = find.text('The payment failed: it was reported.');
-    for (var i = 0; i < 100 && failed.evaluate().isEmpty; i++) {
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 100)),
-      );
+    // Taps in the real zone, so the buttons call the SDKs as they would in the app, a person's pace apart.
+    Future<void> tap(String label) async {
+      await tester.runAsync(() async {
+        await tester.tap(find.text(label));
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+      });
       await tester.pump();
     }
-    expect(failed, findsOneWidget);
+
+    Future<void> waitFor(String text) async {
+      final found = find.text(text);
+      for (var i = 0; i < 100 && found.evaluate().isEmpty; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 100)),
+        );
+        await tester.pump();
+      }
+      expect(found, findsOneWidget);
+    }
+
+    await tap('Add to cart');
+    await tap('View cart');
+    await tap('Check out');
+    await waitFor('The payment failed: it was reported.');
+    await tester.enterText(find.widgetWithText(TextField, 'Email'), email);
+    await tap('Sign in');
+    await waitFor('Signed in as $email.');
+    await tap('Link loyalty card');
+    await tap('Shop for a company');
+    await tap('Add to cart');
+    await tap('Sign out');
+    await waitFor('Signed out.');
+    await tap('Add to cart');
+    await waitFor('3 in your cart.');
 
     await tester.runAsync(() async {
-      await tester.tap(find.text('Sign in'));
-      await Shop.flush();
+      // posthog_flutter says nothing when its queue is sent: the e2e proxy at OXTRAIL_DELIVERED says what Oxtrail accepted.
+      final delivered = env['OXTRAIL_DELIVERED'];
+      final deadline = DateTime.now().add(const Duration(minutes: 2));
+      // Without the proxy nothing can confirm delivery: five flushes, a second apart.
+      for (var i = 0; delivered != null || i < 5; i++) {
+        await Shop.flush();
+        if (delivered != null) {
+          final report = await _ask(Uri.parse(delivered));
+          if (report == 'delivered') break;
+          if (DateTime.now().isAfter(deadline)) {
+            fail(
+              'posthog_flutter hasn\'t delivered the shop within 2 minutes: $report',
+            );
+          }
+        }
+        await Future<void>.delayed(const Duration(seconds: 1));
+      }
       await Posthog().close();
       await Sentry.close();
     });
-    await tester.pump();
-    expect(find.text('Signed in as $email.'), findsOneWidget);
   }, skip: host.isEmpty || token.isEmpty);
+}
+
+/// The body [url] answers, or why there is none.
+Future<String> _ask(Uri url) async {
+  final client = HttpClient();
+  try {
+    final response = await (await client.getUrl(url)).close();
+    return await response.transform(utf8.decoder).join();
+  } catch (error) {
+    return 'no answer from $url: $error';
+  } finally {
+    client.close();
+  }
 }

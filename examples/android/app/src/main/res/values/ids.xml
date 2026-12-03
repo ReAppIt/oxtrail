@@ -2,9 +2,13 @@
 <resources>
     <item name="add_to_cart" type="id" />
     <item name="cart" type="id" />
+    <item name="view_cart" type="id" />
     <item name="check_out" type="id" />
-    <item name="payment_status" type="id" />
+    <item name="status" type="id" />
     <item name="email" type="id" />
     <item name="sign_in" type="id" />
     <item name="signed_in" type="id" />
+    <item name="link_card" type="id" />
+    <item name="shop_for_company" type="id" />
+    <item name="sign_out" type="id" />
 </resources>

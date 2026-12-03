@@ -1,11 +1,15 @@
 # The shop on a device, tapped through as a person would: CI's devices workflow runs it.
+# ShopRunner taps the same buttons in the same order without a device.
 appId: com.oxtrail.shop
 ---
 - launchApp:
     clearState: true
-- tapOn: "Add to cart"
-- tapOn: "Add to cart"
-- assertVisible: "2 in your cart."
+- tapOn:
+    id: "add_to_cart"
+- assertVisible: "1 in your cart."
+- tapOn:
+    id: "view_cart"
+- assertVisible: "Viewing your cart."
 # The payment provider is down: posthog-android and Sentry's Android SDK report it.
 - tapOn:
     id: "check_out"
@@ -16,5 +20,20 @@ appId: com.oxtrail.shop
 - tapOn:
     id: "sign_in"
 - assertVisible: "Signed in as android-device@example.com."
+- tapOn:
+    id: "link_card"
+- assertVisible: "Loyalty card linked."
+- tapOn:
+    id: "shop_for_company"
+- assertVisible: "Shopping for Oxtrail."
+- tapOn:
+    id: "add_to_cart"
+- assertVisible: "2 in your cart."
+- tapOn:
+    id: "sign_out"
+- assertVisible: "Signed out."
+- tapOn:
+    id: "add_to_cart"
+- assertVisible: "3 in your cart."
 # In the background, posthog-android sends what it has queued.
 - pressKey: Home

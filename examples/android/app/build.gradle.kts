@@ -12,13 +12,15 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "1.0"
-        // `./gradlew installDebug -PoxtrailHost=… -PoxtrailToken=phc_… -PsentryDsn=…` points the app at your server.
+        // `./gradlew installDebug -PoxtrailHost=… -PoxtrailToken=phc_… -PsentryDsn=… -PrunId=…` points the app at your server.
         val host = providers.gradleProperty("oxtrailHost").getOrElse("http://10.0.2.2:8000")
         val token = providers.gradleProperty("oxtrailToken").getOrElse("")
         val sentryDsn = providers.gradleProperty("sentryDsn").getOrElse("")
+        val runId = providers.gradleProperty("runId").getOrElse("manual")
         buildConfigField("String", "OXTRAIL_HOST", "\"$host\"")
         buildConfigField("String", "OXTRAIL_TOKEN", "\"$token\"")
         buildConfigField("String", "SENTRY_DSN", "\"$sentryDsn\"")
+        buildConfigField("String", "RUN_ID", "\"$runId\"")
     }
 
     buildFeatures {
@@ -37,7 +39,16 @@ android {
             test.outputs.upToDateWhen { false }
             // Robolectric fetches its Android from Maven Central at run time; the mirror is kinder to CI.
             test.systemProperty("robolectric.dependency.repo.url", "https://maven-central.storage-download.googleapis.com/maven2/")
-            test.testLogging { events("failed"); showStandardStreams = true }
+            test.testLogging {
+                events("failed")
+                showStandardStreams = true
+                exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+                // Also under --quiet, as the e2e spec runs it: a failed runner says why.
+                quiet {
+                    events("failed")
+                    exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+                }
+            }
         }
     }
 }

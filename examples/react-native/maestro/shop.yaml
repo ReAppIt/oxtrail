@@ -1,4 +1,5 @@
 # The React Native shop on a device, tapped through as a person would: CI's devices workflow runs it.
+# __tests__/shop-runner.test.tsx taps the same buttons in the same order without a device.
 appId: com.oxtrail.shop.rn
 ---
 - launchApp:
@@ -12,8 +13,8 @@ appId: com.oxtrail.shop.rn
     id: "add-to-cart"
 - assertVisible: "1 in your cart."
 - tapOn:
-    id: "add-to-cart"
-- assertVisible: "2 in your cart."
+    id: "view-cart"
+- assertVisible: "Viewing your cart."
 # The payment always fails: posthog-react-native and Sentry's React Native SDK both report it.
 - tapOn:
     id: "check-out"
@@ -24,5 +25,20 @@ appId: com.oxtrail.shop.rn
 - tapOn:
     id: "sign-in"
 - assertVisible: "Signed in as react-native-device@example.com."
+- tapOn:
+    id: "link-card"
+- assertVisible: "Loyalty card linked."
+- tapOn:
+    id: "shop-for-company"
+- assertVisible: "Shopping for Oxtrail."
+- tapOn:
+    id: "add-to-cart"
+- assertVisible: "2 in your cart."
+- tapOn:
+    id: "sign-out"
+- assertVisible: "Signed out."
+- tapOn:
+    id: "add-to-cart"
+- assertVisible: "3 in your cart."
 # In the background, posthog-react-native and posthog-android send what they have queued.
 - pressKey: Home

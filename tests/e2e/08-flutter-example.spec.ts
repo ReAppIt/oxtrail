@@ -1,17 +1,16 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { type Page, expect } from "@playwright/test";
 
-import { createProject, signIn, waitForEvent, test } from "./admin.ts";
+import { createProject, signIn, test } from "./admin.ts";
+import { expectShop, tab, unreachableAtFirst } from "./mobile-shop.ts";
 
 test.skip(!!spawnSync("flutter", ["--version"]).error, "needs Flutter on the PATH");
 
 /** Opens the Errors tab's issue of the failed checkout whose latest report came from `library`. */
 async function openPaymentIssue(page: Page, library: string) {
-  await page
-    .getByRole("navigation", { name: "Project" })
-    .getByRole("link", { name: "Errors" })
-    .click();
+  await tab(page, "Errors").click();
   const issue = page
     .getByRole("row")
     .filter({ hasText: "Payment provider unreachable" })
@@ -21,51 +20,61 @@ async function openPaymentIssue(page: Page, library: string) {
     await expect(issue).toBeVisible({ timeout: 1_000 });
   }).toPass({ timeout: 30_000 });
   await expect(issue.getByRole("cell").first()).toHaveText("1");
+  await expect(issue.getByRole("cell").nth(1)).toHaveText("1");
   await issue.getByRole("link").click();
 }
 
-test("posthog_flutter and sentry_flutter: events, the identified person and the failed checkout show in the dashboard", async ({
+test("posthog_flutter and sentry_flutter: the shop's events, person, group, screens and the failed checkout show in the dashboard", async ({
   page,
   baseURL,
 }) => {
-  test.setTimeout(300_000); // the first run fetches packages and compiles the test
+  test.setTimeout(420_000); // the first run fetches packages and compiles the test
   await signIn(page);
   const token = await createProject(page, "Flutter example");
   const dsn =
     (await page.getByRole("region", { name: "Sentry DSN" }).locator("code").textContent()) ?? "";
 
   const run = Date.now().toString(36);
-  execFileSync("flutter", ["test", "test/shop_runner_test.dart"], {
-    cwd: fileURLToPath(new URL("../../examples/flutter/", import.meta.url)),
-    env: {
-      ...process.env,
-      OXTRAIL_HOST: baseURL,
-      OXTRAIL_TOKEN: token,
-      SENTRY_DSN: dsn.trim(),
-      RUN_ID: run,
-    },
-    stdio: "pipe",
-    timeout: 240_000,
-  });
-  const email = `flutter-${run}@example.com`;
-
-  await page.getByRole("link", { name: "Events" }).click();
-  await waitForEvent(page, "add_to_cart");
-  await waitForEvent(page, "$identify");
-  await expect(page.getByRole("row", { name: /add_to_cart/ })).toContainText(email);
-  await page.getByRole("button", { name: "add_to_cart" }).click();
-  await expect(page.getByText("posthog-flutter", { exact: true })).toBeVisible();
-
-  await page.getByRole("link", { name: email }).first().click();
-  await expect(page.getByRole("heading", { name: email })).toBeVisible();
-  await expect(page.getByText("Identified")).toBeVisible();
-  // Sentry's user is PostHog's distinct ID: both reports of the failure are this person's.
-  await expect(async () => {
-    await page.reload();
-    await expect(page.getByRole("button", { name: "$exception", exact: true })).toHaveCount(2, {
-      timeout: 1_000,
+  const oxtrail = await unreachableAtFirst(baseURL ?? "", { logs: false });
+  try {
+    await promisify(execFile)("flutter", ["test", "test/shop_runner_test.dart"], {
+      cwd: fileURLToPath(new URL("../../examples/flutter/", import.meta.url)),
+      env: {
+        ...process.env,
+        OXTRAIL_HOST: oxtrail.url,
+        OXTRAIL_TOKEN: token,
+        SENTRY_DSN: dsn.trim(),
+        RUN_ID: run,
+        OXTRAIL_DELIVERED: oxtrail.delivered,
+      },
+      maxBuffer: 64 * 1024 * 1024,
+      timeout: 360_000,
     });
-  }).toPass({ timeout: 30_000 });
+  } finally {
+    await oxtrail.close();
+  }
+  expect(oxtrail.refused()).toBeGreaterThan(0);
+
+  // posthog_flutter's Dart client, which flutter test runs, says Linux and sends no logs.
+  await expectShop(page, {
+    platform: "flutter",
+    run,
+    email: `flutter-${run}@example.com`,
+    lib: "posthog-flutter",
+    os: "Linux",
+    deviceProperties: [
+      "$lib_version",
+      "$os_version",
+      "$device_type",
+      "$screen_width",
+      "$screen_height",
+      "$locale",
+      "$timezone",
+    ],
+    sendsNull: false,
+    screens: { Cart: 1 },
+    upAt: oxtrail.upAt(),
+  });
 
   // Under flutter_test posthog_flutter reads test_api's Chain.capture chain, Sentry the bare trace: two issues.
   for (const library of ["posthog-flutter", "sentry.dart"]) {

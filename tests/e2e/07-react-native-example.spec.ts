@@ -1,52 +1,71 @@
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { expect } from "@playwright/test";
 
-import { createProject, signIn, waitForEvent, waitForLog, test } from "./admin.ts";
+import { createProject, signIn, test } from "./admin.ts";
+import { expectShop, tab, unreachableAtFirst } from "./mobile-shop.ts";
 
-test("posthog-react-native and Sentry's React Native SDK: events, the person, a log and one error issue show in the dashboard", async ({
+test("posthog-react-native and Sentry's React Native SDK: the shop's events, person, group, screens, logs and one error issue show in the dashboard", async ({
   page,
   baseURL,
 }) => {
-  test.setTimeout(180_000); // a cold run compiles React Native, Expo and both SDKs for Jest
+  test.setTimeout(300_000); // a cold run compiles React Native, Expo and both SDKs for Jest
   await signIn(page);
   const token = await createProject(page, "React Native example");
   const dsn =
     (await page.getByRole("region", { name: "Sentry DSN" }).locator("code").textContent()) ?? "";
 
   const run = Date.now().toString(36);
-  execFileSync(process.execPath, ["node_modules/jest/bin/jest.js", "--runInBand", "--ci"], {
-    cwd: fileURLToPath(new URL("../../examples/react-native/", import.meta.url)),
-    env: {
-      ...process.env,
-      OXTRAIL_HOST: baseURL,
-      OXTRAIL_TOKEN: token,
-      SENTRY_DSN: dsn.trim(),
-      RUN_ID: run,
-    },
-    stdio: "pipe",
-    timeout: 150_000,
+  const oxtrail = await unreachableAtFirst(baseURL ?? "");
+  try {
+    await promisify(execFile)(
+      process.execPath,
+      ["node_modules/jest/bin/jest.js", "--runInBand", "--ci"],
+      {
+        cwd: fileURLToPath(new URL("../../examples/react-native/", import.meta.url)),
+        env: {
+          ...process.env,
+          OXTRAIL_HOST: oxtrail.url,
+          OXTRAIL_TOKEN: token,
+          SENTRY_DSN: dsn.trim(),
+          RUN_ID: run,
+        },
+        maxBuffer: 64 * 1024 * 1024,
+        timeout: 240_000,
+      },
+    );
+  } finally {
+    await oxtrail.close();
+  }
+  expect(oxtrail.refused()).toBeGreaterThan(0);
+
+  await expectShop(page, {
+    platform: "react-native",
+    run,
+    email: `react-native-${run}@example.com`,
+    lib: "posthog-react-native",
+    // Jest runs on jest-expo's mocks of expo-device and expo-application.
+    os: "mock",
+    deviceProperties: [
+      "$lib_version",
+      "$app_version",
+      "$app_build",
+      "$os_version",
+      "$device_type",
+      "$screen_width",
+      "$screen_height",
+      "$locale",
+      "$timezone",
+    ],
+    sendsNull: true,
+    screens: { Cart: 1 },
+    service: "react-native-shop",
+    upAt: oxtrail.upAt(),
   });
-  const email = `react-native-${run}@example.com`;
-
-  await page.getByRole("link", { name: "Events" }).click();
-  await waitForEvent(page, "add_to_cart");
-  await waitForEvent(page, "$identify");
-  await expect(page.getByRole("row", { name: /add_to_cart/ })).toContainText(email);
-  await page.getByRole("button", { name: "add_to_cart" }).click();
-  await expect(page.getByText("posthog-react-native", { exact: true })).toBeVisible();
-
-  await page.getByRole("link", { name: email }).first().click();
-  await expect(page.getByRole("heading", { name: email })).toBeVisible();
-  await expect(page.getByText("Identified")).toBeVisible();
-
-  await waitForLog(page, "Added to cart", "react-native-shop");
 
   // The same error.stack, parsed alike, and Sentry's user is PostHog's distinct ID: one issue, one user.
-  await page
-    .getByRole("navigation", { name: "Project" })
-    .getByRole("link", { name: "Errors" })
-    .click();
+  await tab(page, "Errors").click();
   const issue = page.getByRole("row", { name: /Payment provider unreachable/ });
   await expect(async () => {
     await page.reload();

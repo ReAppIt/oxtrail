@@ -1,4 +1,4 @@
-// Runs the shop's features against Oxtrail: OXTRAIL_HOST, OXTRAIL_TOKEN, SENTRY_DSN, and RUN_ID to tell runs apart.
+// Taps through the shop as maestro/shop.yaml does, against OXTRAIL_HOST, OXTRAIL_TOKEN and SENTRY_DSN; RUN_ID tags the run.
 import Foundation
 import ShopFeatures
 
@@ -7,16 +7,39 @@ guard let host = environment["OXTRAIL_HOST"], let token = environment["OXTRAIL_T
     FileHandle.standardError.write(Data("Set OXTRAIL_HOST to Oxtrail's address and OXTRAIL_TOKEN to a project token.\n".utf8))
     exit(1)
 }
-let email = "ios-\(environment["RUN_ID"] ?? "manual")@example.com"
+let run = environment["RUN_ID"] ?? "manual"
+let email = "ios-\(run)@example.com"
 
-Shop.start(host: host, token: token, sentryDsn: environment["SENTRY_DSN"], debug: environment["POSTHOG_DEBUG"] == "1")
+Shop.start(host: host, token: token, run: run, sentryDsn: environment["SENTRY_DSN"], debug: environment["POSTHOG_DEBUG"] == "1")
 Shop.addToCart()
+Shop.viewCart()
 Shop.checkOut()
 Shop.signIn(email: email)
-// posthog-ios sends one batch at a time from its own queue, with no completion callback:
-// keep flushing for a few seconds before exiting.
-for _ in 0 ..< 6 {
+Shop.linkLoyaltyCard(email: email)
+Shop.shopForCompany()
+Shop.addToCart()
+Shop.signOut()
+Shop.addToCart()
+// posthog-ios says nothing when its queue is sent: the e2e proxy at OXTRAIL_DELIVERED says what Oxtrail accepted.
+guard let delivered = environment["OXTRAIL_DELIVERED"].flatMap(URL.init(string:)) else {
+    // Nothing can confirm delivery without the proxy: flush for a few seconds.
+    for _ in 0 ..< 5 {
+        Shop.flush()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 1))
+    }
+    print("sent as \(email), delivery unconfirmed")
+    exit(0)
+}
+let deadline = Date(timeIntervalSinceNow: 120)
+while true {
     Shop.flush()
-    Thread.sleep(forTimeInterval: 1)
+    let report = (try? String(contentsOf: delivered, encoding: .utf8)) ?? "no answer from \(delivered)"
+    if report == "delivered" { break }
+    if Date() > deadline {
+        FileHandle.standardError.write(Data("posthog-ios hasn't delivered the shop within 2 minutes: \(report)\n".utf8))
+        exit(1)
+    }
+    // The main run loop also runs posthog-ios's own flush timer, as in an app.
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 1))
 }
 print("sent as \(email)")
