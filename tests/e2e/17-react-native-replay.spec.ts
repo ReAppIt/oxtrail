@@ -102,11 +102,11 @@ test("posthog-react-native and Sentry's React Native SDK on an emulator: the sho
   await expectLifecycle(page);
 
   // posthog-android records; @posthog/react-native-plugin names posthog-react-native as the sender.
-  // React Native writes console.error to logcat, which posthog-android records as console lines.
+  // A release build logs console.error as ReactNativeJS, then once more with its stack as ReactNative: two lines.
   await expectRecording(page, {
     email,
     sentBy: "posthog-react-native",
-    consoleLine: "Payment failed: Payment provider unreachable",
+    consoleLine: "ReactNativeJS: Payment failed: Payment provider unreachable",
   });
 
   // Same parser on the same error.stack, Sentry's frames folded at intake.

@@ -1,5 +1,6 @@
 import { createServer, request } from "node:http";
 import type { AddressInfo } from "node:net";
+import { gunzipSync } from "node:zlib";
 import { type Locator, type Page, expect } from "@playwright/test";
 
 /** One run of a mobile example's shop: its headless runner and its maestro/shop.yaml tap the same buttons. */
@@ -225,23 +226,83 @@ export async function expectLogs(page: Page, service: string) {
   await expect(added.first().locator('dt:text-is("service.name") + dd')).toHaveText(service);
 }
 
-/** The SDK's own app lifecycle events of one launch on a device, then the Home button. */
-export async function expectLifecycle(page: Page) {
-  for (const event of ["Application Installed", "Application Opened", "Application Backgrounded"]) {
-    await eventRows(page, event, 1);
-  }
+/** The SDK's own app lifecycle events of one launch on a device, the Home button and, if `resumed`, the return. */
+export async function expectLifecycle(page: Page, { resumed = false } = {}) {
+  await eventRows(page, "Application Installed", 1);
+  await eventRows(page, "Application Backgrounded", 1);
+  const opened = await eventRows(page, "Application Opened", resumed ? 2 : 1);
+  if (!resumed) return;
+  // Newest first: back from the background, then the launch.
+  const back = await openProperties(opened.nth(0));
+  await expect(back("from_background")).toHaveText("true");
+  const launch = await openProperties(opened.nth(1));
+  await expect(launch("from_background")).toHaveText("false");
 }
 
+/** What one headless run sends through PostHog's SDK at least: events by name, log lines by body. */
+const SHOP_DELIVERY = {
+  events: { ...SHOP_EVENTS, $screen: 1, $exception: 1 },
+  logs: { "Added to cart": 3, "Payment failed": 1, "Signed out": 1 },
+};
+
+/** A capture batch (V1 or `/batch`) or an OTLP/JSON log request, as far as delivery counts them. */
+type Sent = {
+  batch?: { uuid?: string; event?: string }[];
+  resourceLogs?: { scopeLogs?: { logRecords?: { body?: { stringValue?: string } }[] }[] }[];
+};
+
 /**
- * Oxtrail at `target` behind a proxy that answers every event batch 503 for `outageMs` from the first one,
- * as a server that can't be reached would; everything else, and every batch after, goes through.
+ * Oxtrail at `target` behind a proxy that answers every event batch 503 for `outageMs` from the first one, as a
+ * server that can't be reached would. Its `delivered` URL answers "delivered" once Oxtrail has accepted a whole
+ * run (`logs`: the SDK sends logs), else what it still waits for: the runner polls it before exiting.
  */
-export async function unreachableAtFirst(target: string, outageMs = 5_000) {
+export async function unreachableAtFirst(
+  target: string,
+  { logs = true, outageMs = 5_000 }: { logs?: boolean; outageMs?: number } = {},
+) {
   const upstream = new URL(target);
   let downAt: number | undefined;
   let refused = 0;
+  const events = new Map<string, string>();
+  const lines: string[] = [];
+  const accepted = (path: string, encoding: string | undefined, body: Buffer) => {
+    let sent: Sent;
+    try {
+      sent = JSON.parse((encoding === "gzip" ? gunzipSync(body) : body).toString()) as Sent;
+    } catch {
+      return;
+    }
+    for (const { uuid, event } of sent.batch ?? []) if (uuid && event) events.set(uuid, event);
+    if (!path.startsWith("/i/v1/logs")) return;
+    for (const resource of sent.resourceLogs ?? []) {
+      for (const scope of resource.scopeLogs ?? []) {
+        for (const record of scope.logRecords ?? []) lines.push(record.body?.stringValue ?? "");
+      }
+    }
+  };
+  const waitingFor = () => {
+    const names = [...events.values()];
+    const expected = [
+      ...Object.entries(SHOP_DELIVERY.events).map(([name, count]) => [name, names, count] as const),
+      ...(logs ? Object.entries(SHOP_DELIVERY.logs) : []).map(
+        ([body, count]) => [body, lines, count] as const,
+      ),
+    ];
+    return expected
+      .map(([what, seen, count]) => [what, seen.filter((one) => one === what).length, count])
+      .filter(([, got, count]) => got < count)
+      .map(([what, got, count]) => `${what} ${got}/${count}`)
+      .join(", ");
+  };
   const server = createServer((incoming, answer) => {
-    const batch = /^\/(i\/v1\/analytics\/events|batch|e|capture)\b/.test(incoming.url ?? "");
+    const path = incoming.url ?? "";
+    if (path === "/e2e/delivered") {
+      const waiting = waitingFor();
+      answer.writeHead(200, { "Content-Type": "text/plain" });
+      answer.end(waiting ? `Oxtrail has accepted ${waiting}` : "delivered");
+      return;
+    }
+    const batch = /^\/(i\/v1\/analytics\/events|batch|e|capture)\b/.test(path);
     if (batch && (downAt === undefined || Date.now() - downAt < outageMs)) {
       downAt ??= Date.now();
       refused += 1;
@@ -250,25 +311,34 @@ export async function unreachableAtFirst(target: string, outageMs = 5_000) {
       answer.end("transient error, please retry");
       return;
     }
-    const forwarded = request(
-      {
-        host: upstream.hostname,
-        port: upstream.port,
-        method: incoming.method,
-        path: incoming.url,
-        headers: { ...incoming.headers, host: upstream.host },
-      },
-      (response) => {
-        answer.writeHead(response.statusCode ?? 502, response.headers);
-        response.pipe(answer);
-      },
-    );
-    forwarded.on("error", () => answer.destroy());
-    incoming.pipe(forwarded);
+    const body: Buffer[] = [];
+    incoming.on("data", (chunk: Buffer) => body.push(chunk));
+    incoming.on("end", () => {
+      const sent = Buffer.concat(body);
+      const forwarded = request(
+        {
+          host: upstream.hostname,
+          port: upstream.port,
+          method: incoming.method,
+          path,
+          headers: { ...incoming.headers, host: upstream.host },
+        },
+        (response) => {
+          const status = response.statusCode ?? 502;
+          if (status < 300) accepted(path, incoming.headers["content-encoding"], sent);
+          answer.writeHead(status, response.headers);
+          response.pipe(answer);
+        },
+      );
+      forwarded.on("error", () => answer.destroy());
+      forwarded.end(sent);
+    });
   });
   await new Promise<void>((listening) => server.listen(0, "127.0.0.1", listening));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   return {
-    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    url,
+    delivered: `${url}/e2e/delivered`,
     /** When batches began to go through again, once one was refused. */
     upAt: () => (downAt === undefined ? undefined : downAt + outageMs),
     refused: () => refused,
@@ -305,7 +375,7 @@ export async function expectRecording(
     const line = page
       .getByRole("list", { name: "Console logs" })
       .getByRole("listitem")
-      .filter({ hasText: shop.consoleLine });
+      .filter({ has: page.getByText(shop.consoleLine, { exact: true }) });
     await expect(line).toHaveCount(1);
     await expect(line).toContainText("error");
   }

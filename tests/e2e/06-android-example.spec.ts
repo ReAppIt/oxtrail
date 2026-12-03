@@ -38,6 +38,7 @@ test("posthog-android and Sentry's Android SDK: the shop's events, person, group
           OXTRAIL_TOKEN: token,
           SENTRY_DSN: dsn.trim(),
           RUN_ID: run,
+          OXTRAIL_DELIVERED: oxtrail.delivered,
         },
         maxBuffer: 64 * 1024 * 1024,
         timeout: 840_000,

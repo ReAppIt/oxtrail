@@ -101,7 +101,8 @@ test("posthog-ios and sentry-cocoa on a simulator: the shop's data, the app's li
     screens: { Cart: 1 },
     service: "ios-shop",
   });
-  await expectLifecycle(page);
+  // The flow brings the app back after Home, which sends the Application Backgrounded iOS held.
+  await expectLifecycle(page, { resumed: true });
 
   await expectRecording(page, { email, sentBy: "posthog-ios" });
 

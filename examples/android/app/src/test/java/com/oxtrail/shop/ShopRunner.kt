@@ -13,6 +13,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowLog
+import java.net.URI
+import java.time.Duration
 
 /**
  * Taps through the shop on the JVM (Robolectric, no emulator) as maestro/shop.yaml does on a device, sending to
@@ -45,11 +47,27 @@ class ShopRunner {
                 tap(R.id.sign_out)
                 tap(R.id.add_to_cart)
             }
-            // Long enough for a send refused while Oxtrail is unreachable to be retried.
-            repeat(10) {
-                Shop.flush()
-                shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(1))
+            fun aSecond() {
+                shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1))
                 Thread.sleep(1_000)
+            }
+            // posthog-android says nothing when its queue is sent: the e2e proxy at OXTRAIL_DELIVERED says what Oxtrail accepted.
+            val delivered = System.getenv("OXTRAIL_DELIVERED")
+            if (delivered == null) {
+                // Nothing can confirm delivery without the proxy: flush for a few seconds.
+                repeat(5) {
+                    Shop.flush()
+                    aSecond()
+                }
+                return
+            }
+            val deadline = System.nanoTime() + Duration.ofMinutes(2).toNanos()
+            while (true) {
+                Shop.flush()
+                val report = runCatching { URI(delivered).toURL().readText() }.getOrElse { "no answer from $delivered: $it" }
+                if (report == "delivered") break
+                check(System.nanoTime() < deadline) { "posthog-android hasn't delivered the shop within 2 minutes: $report" }
+                aSecond()
             }
         }
     }

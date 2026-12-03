@@ -28,14 +28,14 @@ test("posthog_flutter and sentry_flutter: the shop's events, person, group, scre
   page,
   baseURL,
 }) => {
-  test.setTimeout(300_000); // the first run fetches packages and compiles the test
+  test.setTimeout(420_000); // the first run fetches packages and compiles the test
   await signIn(page);
   const token = await createProject(page, "Flutter example");
   const dsn =
     (await page.getByRole("region", { name: "Sentry DSN" }).locator("code").textContent()) ?? "";
 
   const run = Date.now().toString(36);
-  const oxtrail = await unreachableAtFirst(baseURL ?? "");
+  const oxtrail = await unreachableAtFirst(baseURL ?? "", { logs: false });
   try {
     await promisify(execFile)("flutter", ["test", "test/shop_runner_test.dart"], {
       cwd: fileURLToPath(new URL("../../examples/flutter/", import.meta.url)),
@@ -45,9 +45,10 @@ test("posthog_flutter and sentry_flutter: the shop's events, person, group, scre
         OXTRAIL_TOKEN: token,
         SENTRY_DSN: dsn.trim(),
         RUN_ID: run,
+        OXTRAIL_DELIVERED: oxtrail.delivered,
       },
       maxBuffer: 64 * 1024 * 1024,
-      timeout: 240_000,
+      timeout: 360_000,
     });
   } finally {
     await oxtrail.close();

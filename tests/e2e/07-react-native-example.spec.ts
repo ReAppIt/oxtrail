@@ -10,7 +10,7 @@ test("posthog-react-native and Sentry's React Native SDK: the shop's events, per
   page,
   baseURL,
 }) => {
-  test.setTimeout(180_000); // a cold run compiles React Native, Expo and both SDKs for Jest
+  test.setTimeout(300_000); // a cold run compiles React Native, Expo and both SDKs for Jest
   await signIn(page);
   const token = await createProject(page, "React Native example");
   const dsn =
@@ -32,7 +32,7 @@ test("posthog-react-native and Sentry's React Native SDK: the shop's events, per
           RUN_ID: run,
         },
         maxBuffer: 64 * 1024 * 1024,
-        timeout: 150_000,
+        timeout: 240_000,
       },
     );
   } finally {

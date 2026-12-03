@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -76,13 +77,38 @@ void main() {
     await waitFor('3 in your cart.');
 
     await tester.runAsync(() async {
-      // Long enough for a send refused while Oxtrail is unreachable to be retried.
-      for (var i = 0; i < 10; i++) {
+      // posthog_flutter says nothing when its queue is sent: the e2e proxy at OXTRAIL_DELIVERED says what Oxtrail accepted.
+      final delivered = env['OXTRAIL_DELIVERED'];
+      final deadline = DateTime.now().add(const Duration(minutes: 2));
+      // Without the proxy nothing can confirm delivery: five flushes, a second apart.
+      for (var i = 0; delivered != null || i < 5; i++) {
         await Shop.flush();
+        if (delivered != null) {
+          final report = await _ask(Uri.parse(delivered));
+          if (report == 'delivered') break;
+          if (DateTime.now().isAfter(deadline)) {
+            fail(
+              'posthog_flutter hasn\'t delivered the shop within 2 minutes: $report',
+            );
+          }
+        }
         await Future<void>.delayed(const Duration(seconds: 1));
       }
       await Posthog().close();
       await Sentry.close();
     });
   }, skip: host.isEmpty || token.isEmpty);
+}
+
+/// The body [url] answers, or why there is none.
+Future<String> _ask(Uri url) async {
+  final client = HttpClient();
+  try {
+    final response = await (await client.getUrl(url)).close();
+    return await response.transform(utf8.decoder).join();
+  } catch (error) {
+    return 'no answer from $url: $error';
+  } finally {
+    client.close();
+  }
 }

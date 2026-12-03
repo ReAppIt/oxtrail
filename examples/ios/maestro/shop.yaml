@@ -45,5 +45,8 @@ appId: com.oxtrail.shop
 - tapOn:
     id: "add_to_cart"
 - assertVisible: "3 in your cart."
-# In the background, posthog-ios sends what it has queued.
+# posthog-ios captures Application Backgrounded, but iOS suspends the app before it is sent: it goes out on the return.
 - pressKey: Home
+- launchApp:
+    stopApp: false
+- assertVisible: "3 in your cart."

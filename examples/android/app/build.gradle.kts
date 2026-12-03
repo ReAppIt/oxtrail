@@ -39,7 +39,16 @@ android {
             test.outputs.upToDateWhen { false }
             // Robolectric fetches its Android from Maven Central at run time; the mirror is kinder to CI.
             test.systemProperty("robolectric.dependency.repo.url", "https://maven-central.storage-download.googleapis.com/maven2/")
-            test.testLogging { events("failed"); showStandardStreams = true }
+            test.testLogging {
+                events("failed")
+                showStandardStreams = true
+                exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+                // Also under --quiet, as the e2e spec runs it: a failed runner says why.
+                quiet {
+                    events("failed")
+                    exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+                }
+            }
         }
     }
 }

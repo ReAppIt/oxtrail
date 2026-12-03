@@ -45,6 +45,7 @@ test("posthog-ios and sentry-cocoa: the shop's events, person, group, screens, l
         OXTRAIL_TOKEN: token,
         SENTRY_DSN: dsn.trim(),
         RUN_ID: run,
+        OXTRAIL_DELIVERED: oxtrail.delivered,
       },
       maxBuffer: 64 * 1024 * 1024,
       timeout: 540_000,
