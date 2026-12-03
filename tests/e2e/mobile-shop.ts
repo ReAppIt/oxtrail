@@ -350,13 +350,22 @@ export async function unreachableAtFirst(
   };
 }
 
-/** The recording of the shop's first session, which identify made the person's; opens its player. */
+/**
+ * The recording of the shop's first session, which identify made the person's; opens its player. Its taps
+ * count there, or with `tapsAfterSignOut` in the anonymous recording after sign-out, whose player it ends on.
+ */
 export async function expectRecording(
   page: Page,
-  shop: { email: string; sentBy: string | RegExp; consoleLine?: string },
+  shop: {
+    email: string;
+    sentBy: string | RegExp;
+    consoleLine?: string;
+    tapsAfterSignOut?: boolean;
+  },
 ) {
   await tab(page, "Replays").click();
-  const row = page.getByRole("row").filter({ hasText: shop.email }).first();
+  const recordings = page.getByRole("row").filter({ has: page.getByRole("link") });
+  const row = recordings.filter({ hasText: shop.email }).first();
   await expect(async () => {
     await page.reload();
     await expect(row).toBeVisible({ timeout: 1_000 });
@@ -364,13 +373,6 @@ export async function expectRecording(
   await row.getByRole("link").click();
   await expect(page.locator("dt:text-is('Sent by') + dd")).toHaveText(shop.sentBy);
   await expect(page.frameLocator(".replay-screen iframe").locator("img").first()).toBeVisible();
-  // Maestro's taps are touches the SDK records.
-  const touches = page.locator("dt:text-is('Clicks and keypresses') + dd");
-  await expect(async () => {
-    await page.reload();
-    await expect(touches).toHaveText(/^[1-9]\d* clicks/, { timeout: 1_000 });
-  }).toPass({ timeout: 60_000 });
-  console.log(`recording: ${await touches.textContent()}`);
   if (shop.consoleLine) {
     const line = page
       .getByRole("list", { name: "Console logs" })
@@ -379,6 +381,24 @@ export async function expectRecording(
     await expect(line).toHaveCount(1);
     await expect(line).toContainText("error");
   }
+  if (shop.tapsAfterSignOut) {
+    // The anonymous session after sign-out: the newest recording without the shopper's email.
+    await page.getByRole("link", { name: "All recordings" }).click();
+    const anonymous = recordings.filter({ hasNotText: shop.email }).first();
+    await expect(async () => {
+      await page.reload();
+      await expect(anonymous).toBeVisible({ timeout: 1_000 });
+    }).toPass({ timeout: 60_000 });
+    await anonymous.getByRole("link").click();
+    await expect(page.locator("dt:text-is('Sent by') + dd")).toHaveText(shop.sentBy);
+  }
+  // Maestro's taps are touches the SDK records.
+  const touches = page.locator("dt:text-is('Clicks and keypresses') + dd");
+  await expect(async () => {
+    await page.reload();
+    await expect(touches).toHaveText(/^[1-9]\d* clicks/, { timeout: 1_000 });
+  }).toPass({ timeout: 60_000 });
+  console.log(`recording: ${await touches.textContent()}`);
 }
 
 /** Both reports of the failed checkout, in one issue or two, each issue one user; opens the first issue. */

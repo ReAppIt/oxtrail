@@ -10,6 +10,9 @@ appId: com.oxtrail.shop
       oxtrailToken: ${OXTRAIL_TOKEN}
       sentryDsn: ${SENTRY_DSN}
       runId: ${RUN_ID}
+      # The SDKs' debug logs, kept in the app's Library/Caches/shop-stdout.log: CI uploads it.
+      posthogDebug: "YES"
+      stdoutFile: shop-stdout.log
 # The first launch on a fresh simulator is slow.
 - extendedWaitUntil:
     visible: "Your cart is empty."

@@ -5,6 +5,30 @@ import Sentry
 /// What the example shop does through posthog-ios and sentry-cocoa; the app's buttons and shop-runner share it.
 public enum Shop {
     nonisolated(unsafe) private static var run = ""
+    nonisolated(unsafe) private static var output: Pipe?
+
+    /// Appends stdout and stderr to `name` in the app's Caches folder, each line stamped with the UTC time: an app
+    /// Maestro launches on a simulator has no console, and posthog-ios's debug log is `print`.
+    public static func keepOutput(in name: String) {
+        let url = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent(name)
+        if !FileManager.default.fileExists(atPath: url.path) {
+            FileManager.default.createFile(atPath: url.path, contents: nil)
+        }
+        guard let file = try? FileHandle(forWritingTo: url) else { return }
+        _ = try? file.seekToEnd()
+        let pipe = Pipe()
+        output = pipe
+        // Line by line, as on a console: stdio holds a pipe's output until a full buffer otherwise.
+        setvbuf(stdout, nil, _IOLBF, 0)
+        dup2(pipe.fileHandleForWriting.fileDescriptor, STDOUT_FILENO)
+        dup2(pipe.fileHandleForWriting.fileDescriptor, STDERR_FILENO)
+        pipe.fileHandleForReading.readabilityHandler = { output in
+            let time = Date().formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true))
+            let text = String(decoding: output.availableData, as: UTF8.self)
+            let lines = text.split(separator: "\n").map { "\(time) \($0)\n" }.joined()
+            try? file.write(contentsOf: Data(lines.utf8))
+        }
+    }
 
     /// Every event carries `shop_run` = `run`. With `replay` (iOS only), posthog-ios records screenshots once the
     /// project's remote config asks it to. Without a `sentryDsn`, Sentry stays off.
