@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use toasty::Executor;
 use toasty::stmt::Type;
+use toasty_core::schema::db::Type as Db;
 
 use super::releases::release_json;
 use super::symbol_sets::invalid;
@@ -22,6 +23,8 @@ use crate::models::ErrorRelease;
 
 /// Most frames one `batch_get` asks for, as PostHog takes.
 const MAX_RAW_IDS: usize = 1_000;
+/// Records one `INSERT` writes.
+const ROWS: usize = 100;
 
 /// A resolved frame for the writer to keep.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -41,30 +44,54 @@ impl FrameRecord {
     }
 }
 
-/// Inserts or replaces `records` of `project`, in the writer's transaction.
+/// Inserts or replaces `records` of `project`, [`ROWS`] an `INSERT`, each raw id at most once.
 pub async fn store(
     db: &mut dyn Executor,
     project: uuid::Uuid,
-    records: &[FrameRecord],
+    records: &[&FrameRecord],
     now_ms: i64,
 ) -> toasty::Result<()> {
-    for record in records {
-        toasty::sql::statement(
+    use toasty_core::stmt::Value as Bound;
+    for chunk in records.chunks(ROWS) {
+        let rows: Vec<String> = (0..chunk.len())
+            .map(|row| {
+                let at = row * 7;
+                format!(
+                    "(?{}, ?{}, ?{}, ?{}, ?{}, ?{}, ?{})",
+                    at + 1,
+                    at + 2,
+                    at + 3,
+                    at + 4,
+                    at + 5,
+                    at + 6,
+                    at + 7
+                )
+            })
+            .collect();
+        let mut statement = toasty::sql::statement(format!(
             "INSERT INTO error_stack_frames \
              (project_id, raw_id, symbol_set_id, contents, resolved, context, created_at_ms) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             VALUES {} \
              ON CONFLICT (project_id, raw_id) DO UPDATE SET symbol_set_id = excluded.symbol_set_id, \
              contents = excluded.contents, resolved = excluded.resolved, context = excluded.context",
-        )
-        .bind(project.as_bytes().to_vec())
-        .bind(record.raw_id.clone())
-        .bind(record.symbol_set_id.map(|id| id.as_bytes().to_vec()))
-        .bind(record.contents.clone())
-        .bind(i64::from(record.resolved))
-        .bind(record.context.clone())
-        .bind(now_ms)
-        .exec(db)
-        .await?;
+            rows.join(", ")
+        ));
+        for record in chunk {
+            // Typed, since Toasty can't infer the type of a NULL.
+            let set = record
+                .symbol_set_id
+                .map_or(Bound::Null, |id| id.as_bytes().to_vec().into());
+            let context = record.context.clone().map_or(Bound::Null, Into::into);
+            statement = statement
+                .bind(project.as_bytes().to_vec())
+                .bind(record.raw_id.clone())
+                .bind_typed(set, Db::Blob)
+                .bind(record.contents.clone())
+                .bind(i64::from(record.resolved))
+                .bind_typed(context, Db::Text)
+                .bind(now_ms);
+        }
+        statement.exec(db).await?;
     }
     Ok(())
 }

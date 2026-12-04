@@ -12,9 +12,11 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use toasty::stmt::Type;
 
+use super::apple::{self, Images};
 use super::frames::FrameRecord;
+use super::native::Index;
 use super::releases::{self, Hints};
-use super::{Frame, container};
+use super::{Frame, container, dsym, ids};
 use crate::api::rows::Binds;
 use crate::clock::now_ms;
 use crate::models::ErrorRelease;
@@ -59,6 +61,8 @@ struct Inner {
     missing: Mutex<HashMap<(uuid::Uuid, String), Instant>>,
     recorded: Mutex<HashMap<(uuid::Uuid, String), (u64, Instant)>>,
     downloads: Mutex<HashMap<String, (uuid::Uuid, uuid::Uuid, i64)>>,
+    native: Arc<NativeShared>,
+    builder: OnceLock<mpsc::SyncSender<Build>>,
 }
 
 /// What the parser thread and the resolving threads share.
@@ -109,6 +113,8 @@ impl Symbols {
             missing: Mutex::default(),
             recorded: Mutex::default(),
             downloads: Mutex::default(),
+            native: Arc::default(),
+            builder: OnceLock::new(),
         }))
     }
 
@@ -155,8 +161,14 @@ impl Symbols {
         Ok(dir.join(format!("{set}.{}.part", uuid::Uuid::new_v4().simple())))
     }
 
-    /// Forgets what is known of a set: its parsed map, and that its chunk id had none.
+    /// A set's native index, built from its dSYM.
+    pub fn index_path(&self, project: uuid::Uuid, set: uuid::Uuid) -> PathBuf {
+        self.project_dir(project).join(format!("{set}.index"))
+    }
+
+    /// Forgets what is known of a set: its parsed map or index, and that its chunk id had none.
     pub fn forget(&self, project: uuid::Uuid, set: uuid::Uuid, reference: &str) {
+        lock(&self.0.native.cache).retain(|key, _| key.0 != set);
         let mut cache = lock(&self.0.shared.cache);
         let stale: Vec<Key> = cache
             .entries
@@ -391,7 +403,9 @@ impl Symbols {
                 while let Ok(job) = receiver.recv() {
                     let parsed = std::panic::catch_unwind(|| parse(&job.path))
                         .unwrap_or_else(|_| Err("The parser failed on this map".to_owned()));
-                    if let (Err(reason), Some(handle)) = (&parsed, &handle) {
+                    let source_map =
+                        container::kind_of(&job.path) == Some(container::SOURCE_AND_MAP);
+                    if let (Err(reason), Some(handle), true) = (&parsed, &handle, source_map) {
                         handle.spawn(record_failure(db.clone(), job.key.0, reason.clone()));
                     }
                     let outcome = parsed.map(Arc::new);
@@ -512,6 +526,519 @@ async fn record_failure(mut db: toasty::Db, set: uuid::Uuid, reason: String) {
             .await;
     if let Err(error) = written {
         tracing::warn!(%error, "noting a broken symbol set failed");
+    }
+}
+
+/// Apple frames one event may resolve; the rest keep cymbal's failure frame.
+pub const MAX_NATIVE_FRAMES: usize = 1_000;
+/// dSYMs waiting for the index builder.
+const BUILDS: usize = 64;
+/// Opened indexes kept.
+const INDEXES: usize = 256;
+
+type NativeOutcome = Result<Arc<Index>, String>;
+
+/// Opened indexes, and the builds being waited for.
+#[derive(Default)]
+struct NativeShared {
+    cache: Mutex<HashMap<Key, (NativeOutcome, u64)>>,
+    tick: std::sync::atomic::AtomicU64,
+    loading: Mutex<HashMap<Key, Arc<NativeSlot>>>,
+}
+
+#[derive(Default)]
+struct NativeSlot {
+    result: Mutex<Option<NativeOutcome>>,
+    done: Condvar,
+    slow: std::sync::atomic::AtomicBool,
+}
+
+struct Build {
+    key: Key,
+    project: uuid::Uuid,
+    reference: String,
+}
+
+impl NativeShared {
+    fn get(&self, key: &Key) -> Option<NativeOutcome> {
+        let tick = self.tick.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut cache = lock(&self.cache);
+        let (outcome, used) = cache.get_mut(key)?;
+        *used = tick;
+        Some(outcome.clone())
+    }
+
+    fn insert(&self, key: Key, outcome: NativeOutcome) {
+        let tick = self.tick.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut cache = lock(&self.cache);
+        cache.insert(key, (outcome, tick));
+        while cache.len() > INDEXES {
+            let oldest = cache
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(key, _)| *key);
+            match oldest {
+                Some(oldest) => cache.remove(&oldest),
+                None => break,
+            };
+        }
+    }
+}
+
+impl Symbols {
+    /// Queues the index of a finished dSYM set; events that need it before it is built wait for it.
+    pub fn queue_index(
+        &self,
+        project: uuid::Uuid,
+        set: uuid::Uuid,
+        uploaded_at_ms: i64,
+        reference: &str,
+    ) {
+        let _ = self.load_index(project, (set, uploaded_at_ms), reference);
+    }
+
+    /// The slot a build of `key` completes, queued unless one already is; `None` when the queue is full.
+    fn load_index(
+        &self,
+        project: uuid::Uuid,
+        key: Key,
+        reference: &str,
+    ) -> Option<Arc<NativeSlot>> {
+        let mut loading = lock(&self.0.native.loading);
+        if let Some(slot) = loading.get(&key) {
+            return Some(slot.clone());
+        }
+        let sender = self.0.builder.get_or_init(|| self.start_builder());
+        let slot = Arc::new(NativeSlot::default());
+        let job = Build {
+            key,
+            project,
+            reference: reference.to_owned(),
+        };
+        match sender.try_send(job) {
+            Ok(()) => {
+                loading.insert(key, slot.clone());
+                Some(slot)
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// One thread builds indexes, one at a time: a burst of uploads can't multiply their memory.
+    fn start_builder(&self) -> mpsc::SyncSender<Build> {
+        let (sender, receiver) = mpsc::sync_channel::<Build>(BUILDS);
+        let native = self.0.native.clone();
+        let db = self.0.db.clone();
+        let dir = self.0.dir.clone();
+        let max_total_bytes = self.0.max_total_bytes;
+        let handle = tokio::runtime::Handle::try_current().ok();
+        let spawned = std::thread::Builder::new()
+            .name("oxtrail-dsym".to_owned())
+            .spawn(move || {
+                while let Ok(job) = receiver.recv() {
+                    let project_dir = dir.join(job.project.to_string());
+                    let set = project_dir.join(job.key.0.to_string());
+                    let index = project_dir.join(format!("{}.index", job.key.0));
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        build_index(&set, &index, &job, &db, handle.as_ref(), max_total_bytes)
+                    }))
+                    .unwrap_or_else(|_| {
+                        Err(Unbuilt::Failed("the reader failed on this file".to_owned()))
+                    });
+                    let outcome = match outcome {
+                        Ok(index) => Ok(Arc::new(index)),
+                        Err(Unbuilt::Failed(reason)) => {
+                            let reason = format!("Invalid debug file: {reason}");
+                            if let Some(handle) = &handle {
+                                handle.spawn(record_failure(db.clone(), job.key.0, reason.clone()));
+                            }
+                            Err(reason)
+                        }
+                        Err(Unbuilt::Skipped(reason)) => Err(reason),
+                    };
+                    native.insert(job.key, outcome.clone());
+                    let slot = lock(&native.loading).remove(&job.key);
+                    if let Some(slot) = slot {
+                        *lock(&slot.result) = Some(outcome);
+                        slot.done.notify_all();
+                    }
+                }
+            });
+        if let Err(error) = spawned {
+            tracing::error!(%error, "the dSYM index builder didn't start");
+        }
+        sender
+    }
+
+    /// Indexes of the dSYM sets found, each waited for until `deadline`.
+    fn indexes(
+        &self,
+        project: uuid::Uuid,
+        found: &Found,
+        deadline: Instant,
+    ) -> HashMap<uuid::Uuid, NativeOutcome> {
+        let mut waiting = Vec::new();
+        let mut indexes = HashMap::new();
+        for (reference, set) in &found.sets {
+            if let Some(reason) = &set.failure_reason {
+                indexes.insert(set.id, Err(reason.clone()));
+                continue;
+            }
+            let Some(uploaded) = set.uploaded_at_ms.filter(|_| set.ready()) else {
+                continue;
+            };
+            let key = (set.id, uploaded);
+            if let Some(outcome) = self.0.native.get(&key) {
+                indexes.insert(set.id, outcome);
+                continue;
+            }
+            if let Some(slot) = self.load_index(project, key, reference) {
+                waiting.push((set.id, slot));
+            }
+        }
+        for (set, slot) in waiting {
+            let result = lock(&slot.result);
+            let timeout = match slot.slow.load(std::sync::atomic::Ordering::Relaxed) {
+                true => Duration::ZERO,
+                false => deadline.saturating_duration_since(Instant::now()),
+            };
+            let (result, waited) = slot
+                .done
+                .wait_timeout_while(result, timeout, |result| result.is_none())
+                .unwrap_or_else(PoisonError::into_inner);
+            match result.clone() {
+                Some(outcome) => {
+                    indexes.insert(set, outcome);
+                }
+                None if waited.timed_out() => {
+                    slot.slow.store(true, std::sync::atomic::Ordering::Relaxed)
+                }
+                None => {}
+            }
+        }
+        indexes
+    }
+
+    /// Resolves the `apple` frames of the raw stacks in `$exception_list` against the project's dSYMs,
+    /// within the budget that began at `started`; returns the frame records to keep.
+    pub fn resolve_native(
+        &self,
+        project: uuid::Uuid,
+        properties: &mut Map<String, Value>,
+        started: Instant,
+    ) -> Vec<FrameRecord> {
+        let deadline = started + BUDGET;
+        let apple = |item: &Value| {
+            item.pointer("/stacktrace/type").and_then(Value::as_str) != Some("resolved")
+                && item
+                    .pointer("/stacktrace/frames")
+                    .and_then(Value::as_array)
+                    .is_some_and(|frames| frames.iter().any(is_apple))
+        };
+        let has_apple = properties
+            .get("$exception_list")
+            .and_then(Value::as_array)
+            .is_some_and(|items| items.iter().any(apple));
+        if !has_apple {
+            return Vec::new();
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return Vec::new();
+        };
+        let images = Images::read(properties);
+        let mut wanted = Vec::new();
+        {
+            let mut seen = HashSet::new();
+            let mut missing = lock(&self.0.missing);
+            missing.retain(|_, since| since.elapsed() < MISSING_FOR);
+            let frames = properties
+                .get("$exception_list")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|item| apple(item))
+                .filter_map(|item| item.pointer("/stacktrace/frames").and_then(Value::as_array))
+                .flatten()
+                .filter(|frame| is_apple(frame))
+                .take(MAX_NATIVE_FRAMES);
+            for frame in frames {
+                if let Some((image, _)) = images.relative(frame) {
+                    let id = image.debug_id.to_uppercase();
+                    if wanted.len() < MAX_REFS
+                        && !missing.contains_key(&(project, id.clone()))
+                        && seen.insert(id.clone())
+                    {
+                        wanted.push(id);
+                    }
+                }
+            }
+        }
+        let found = match wanted.is_empty() {
+            true => Found::default(),
+            false => {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                match handle.block_on(async {
+                    tokio::time::timeout(
+                        wait,
+                        lookup(&self.0.db, project, &wanted, &Hints::default()),
+                    )
+                    .await
+                }) {
+                    Ok(Ok(found)) => found,
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "looking up dSYMs failed; frames stay unresolved");
+                        Found::default()
+                    }
+                    Err(_) => {
+                        tracing::warn!("looking up dSYMs took too long; frames stay unresolved");
+                        Found::default()
+                    }
+                }
+            }
+        };
+        {
+            let mut missing = lock(&self.0.missing);
+            if missing.len() > 10_000 {
+                missing.clear();
+            }
+            for reference in wanted
+                .iter()
+                .filter(|reference| !found.sets.contains_key(*reference))
+            {
+                missing.insert((project, reference.clone()), Instant::now());
+            }
+        }
+        let indexes = self.indexes(project, &found, deadline);
+        let raw = properties.get("$exception_list").cloned();
+        let mut resolver = Native {
+            images: &images,
+            found: &found,
+            indexes: &indexes,
+            deadline,
+            left: MAX_NATIVE_FRAMES,
+            records: Vec::new(),
+            used: HashSet::new(),
+        };
+        if let Some(Value::Array(items)) = properties.get_mut("$exception_list") {
+            for item in items.iter_mut().filter(|item| apple(item)) {
+                let Some(stack) = item.get_mut("stacktrace") else {
+                    continue;
+                };
+                let frames: Vec<Value> = stack
+                    .get("frames")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|raw| resolver.frame(raw))
+                    .collect();
+                *stack = json!({ "type": "resolved", "frames": frames });
+            }
+        }
+        let Native {
+            mut records,
+            mut used,
+            ..
+        } = resolver;
+        if let Some(raw) = raw
+            && serde_json::to_vec(&*properties).map_or(0, |bytes| bytes.len()) > MAX_RESOLVED_BYTES
+        {
+            properties.insert("$exception_list".into(), raw);
+            records.clear();
+            used.clear();
+        }
+        if !properties.contains_key("$exception_release")
+            && let Some(release) = found
+                .sets
+                .values()
+                .filter(|set| used.contains(&set.id))
+                .filter_map(|set| set.release_id.and_then(|id| found.set_releases.get(&id)))
+                .max_by_key(|release| (release.created_at_ms, release.id))
+        {
+            releases::apply(properties, release);
+        }
+        self.touch(
+            &handle,
+            found.sets.values().filter(|set| used.contains(&set.id)),
+        );
+        self.new_records(project, records)
+    }
+}
+
+/// Why no index came of a build: the set is broken (and marked so), or it isn't a dSYM.
+enum Unbuilt {
+    Failed(String),
+    Skipped(String),
+}
+
+/// Opens the set's index, building it first when it is missing or for an earlier upload.
+fn build_index(
+    set: &std::path::Path,
+    index: &std::path::Path,
+    job: &Build,
+    db: &toasty::Db,
+    handle: Option<&tokio::runtime::Handle>,
+    max_total_bytes: u64,
+) -> Result<Index, Unbuilt> {
+    let uploaded = job.key.1;
+    if let Some(opened) = Index::open(index, uploaded) {
+        return Ok(opened);
+    }
+    match container::kind_of(set) {
+        Some(container::APPLE_DSYM) => {}
+        Some(kind) => {
+            return Err(Unbuilt::Skipped(format!(
+                "Symbol set type {kind} isn't a dSYM"
+            )));
+        }
+        None => {
+            return Err(Unbuilt::Skipped(
+                "The symbol set's file can't be read".to_owned(),
+            ));
+        }
+    }
+    let bytes = dsym::build(
+        set,
+        index,
+        uploaded,
+        &job.reference,
+        dsym::Limits::default(),
+    )
+    .map_err(Unbuilt::Failed)?;
+    if let Some(handle) = handle {
+        let stored = handle
+            .block_on(super::symbol_sets::stored_bytes_in(db))
+            .unwrap_or(0);
+        if stored.saturating_add(bytes) > max_total_bytes {
+            let _ = std::fs::remove_file(index);
+            return Err(Unbuilt::Failed(format!(
+                "its index of {bytes} bytes would take symbol sets past OXTRAIL_SYMBOL_SETS_MAX_GB"
+            )));
+        }
+        let mut db = db.clone();
+        let written = handle.block_on(
+            toasty::sql::statement(
+                "UPDATE error_symbol_sets SET index_size = ?1 WHERE id = ?2 AND uploaded_at_ms = ?3",
+            )
+            .bind(i64::try_from(bytes).unwrap_or(i64::MAX))
+            .bind(job.key.0.as_bytes().to_vec())
+            .bind(uploaded)
+            .exec(&mut db),
+        );
+        if let Err(error) = written {
+            tracing::warn!(%error, "noting a symbol index's size failed");
+        }
+    }
+    Index::open(index, uploaded)
+        .ok_or_else(|| Unbuilt::Skipped("The index can't be read".to_owned()))
+}
+
+fn is_apple(frame: &Value) -> bool {
+    frame.get("platform").and_then(Value::as_str) == Some("apple")
+}
+
+/// One event's Apple frames, resolved in order against the indexes found.
+struct Native<'a> {
+    images: &'a Images,
+    found: &'a Found,
+    indexes: &'a HashMap<uuid::Uuid, NativeOutcome>,
+    deadline: Instant,
+    left: usize,
+    records: Vec<FrameRecord>,
+    used: HashSet<uuid::Uuid>,
+}
+
+impl Native<'_> {
+    /// The frames a raw frame resolves to: one per inline level, outermost first.
+    fn frame(&mut self, raw: &Value) -> Vec<Value> {
+        if !is_apple(raw) {
+            return vec![super::frame(raw).to_json(raw, ids::raw_id(raw, self.images, 0))];
+        }
+        let failed = |reason: String| {
+            vec![apple::failure(raw, Some(reason)).to_json(raw, ids::raw_id(raw, self.images, 0))]
+        };
+        if self.left == 0 {
+            return failed(format!(
+                "Frames past the first {MAX_NATIVE_FRAMES} of an event aren't resolved"
+            ));
+        }
+        self.left -= 1;
+        let text = |key: &str| raw.get(key).and_then(Value::as_str);
+        let Some(instruction) = text("instruction_addr").and_then(apple::address) else {
+            return failed("Invalid address format: missing instruction_addr".to_owned());
+        };
+        let frame_image = text("image_addr").and_then(apple::address);
+        let Some(image) = self.images.find(instruction, frame_image) else {
+            return failed("No matching debug image found for frame".to_owned());
+        };
+        let Some(relative) = instruction.checked_sub(image.image_addr) else {
+            return failed(format!(
+                "Invalid address format: instruction_addr {instruction:#x} < image_addr {:#x}",
+                image.image_addr
+            ));
+        };
+        let address = relative.saturating_sub(1);
+        let Some(set) = self.found.sets.get(&image.debug_id.to_uppercase()) else {
+            return failed(format!("No dSYM uploaded for debug_id: {}", image.debug_id));
+        };
+        let index = match self.indexes.get(&set.id) {
+            Some(Ok(index)) => index,
+            Some(Err(reason)) => return failed(format!("Failed to parse dSYM: {reason}")),
+            None => {
+                return failed(format!(
+                    "The dSYM for debug_id {} is still being read",
+                    image.debug_id
+                ));
+            }
+        };
+        if Instant::now() > self.deadline {
+            return failed("Resolution ran out of time".to_owned());
+        }
+        let levels = match index.lookup(address) {
+            Ok(levels) if levels.is_empty() => {
+                return failed(format!("Symbol not found at address: {address:#x}"));
+            }
+            Ok(levels) => levels,
+            Err(reason) => return failed(format!("Failed to parse dSYM: {reason}")),
+        };
+        self.used.insert(set.id);
+        let client = raw.get("in_app").and_then(Value::as_bool).unwrap_or(true);
+        let module = text("module").map(str::to_owned);
+        levels
+            .into_iter()
+            .rev()
+            .enumerate()
+            .map(|(part, level)| {
+                let source = level
+                    .path
+                    .as_deref()
+                    .map(|path| path.rsplit('/').next().unwrap_or(path).to_owned());
+                let frame = Frame {
+                    in_app: apple::in_app(
+                        client,
+                        module.as_deref(),
+                        level.path.as_deref().or(source.as_deref()),
+                    ),
+                    lang: apple::lang(source.as_deref()).to_owned(),
+                    source,
+                    module: module.clone(),
+                    mangled_name: level.mangled.unwrap_or_else(|| level.name.clone()),
+                    resolved_name: Some(sanitize(&level.name)),
+                    line: (level.line > 0).then_some(u64::from(level.line)),
+                    resolved: true,
+                    ..Frame::default()
+                };
+                let raw_id = ids::raw_id(raw, self.images, part);
+                let json = frame.to_json(raw, raw_id.clone());
+                self.records.push(FrameRecord {
+                    raw_id,
+                    symbol_set_id: Some(set.id),
+                    contents: json.to_string(),
+                    resolved: true,
+                    context: None,
+                });
+                json
+            })
+            .collect()
     }
 }
 
@@ -680,7 +1207,7 @@ fn resolve_frame(
     let plain = super::frame(raw);
     let (Some(reference), Some(line), Some(column)) = (chunk_ref(raw), plain.line, plain.column)
     else {
-        return (plain.to_json(raw), None);
+        return (plain.to_json(raw, js_id(raw)), None);
     };
     let set = found.sets.get(reference);
     let outcome = set.and_then(|set| maps.get(&set.id));
@@ -691,7 +1218,7 @@ fn resolve_frame(
             frame.resolved = false;
         }
         frame.resolve_failure = Some(reason);
-        frame.to_json(raw)
+        frame.to_json(raw, js_id(raw))
     };
     match (set, outcome) {
         (Some(set), Some(Ok(parsed))) => match parsed.lookup(line, column, &plain.mangled_name) {
@@ -709,7 +1236,7 @@ fn resolve_frame(
                     ..plain.clone()
                 };
                 (
-                    frame.to_json(raw),
+                    frame.to_json(raw, js_id(raw)),
                     Some((set.id, found.context.map(|context| context.to_string()))),
                 )
             }
@@ -735,6 +1262,11 @@ fn resolve_frame(
             None,
         ),
     }
+}
+
+/// The raw id of a JavaScript frame, which has no debug image.
+fn js_id(raw: &Value) -> String {
+    ids::raw_id(raw, &Images::default(), 0)
 }
 
 /// cymbal's: frames of `node_modules` and Kotlin Compose aren't the app's.

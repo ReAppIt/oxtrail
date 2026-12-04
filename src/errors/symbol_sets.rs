@@ -229,6 +229,7 @@ fn set_from_row(project: uuid::Uuid, row: &Row) -> ErrorSymbolSet {
         failure_reason: row.optional_text(6),
         created_at_ms: row.int(7),
         last_used_ms: row.optional_int(8),
+        index_size: None,
     }
 }
 
@@ -463,6 +464,7 @@ pub(crate) async fn delete_sets(state: &AppState, sets: Vec<ErrorSymbolSet>) -> 
         for path in [
             state.symbols.stored(project, id),
             state.symbols.pending(project, id),
+            state.symbols.index_path(project, id),
         ] {
             if let Err(error) = tokio::fs::remove_file(&path).await
                 && error.kind() != std::io::ErrorKind::NotFound
@@ -1163,13 +1165,19 @@ async fn bind_release(
     .map(|_| ())
 }
 
-/// Bytes the sets take on disk and their pending uploads may add.
+/// Bytes the sets and their indexes take on disk and their pending uploads may add.
 async fn stored_bytes(state: &AppState) -> toasty::Result<u64> {
+    stored_bytes_in(&state.db).await
+}
+
+/// [`stored_bytes`] of the database `db`.
+pub(crate) async fn stored_bytes_in(db: &toasty::Db) -> toasty::Result<u64> {
     let rows = toasty::sql::query(
-        "SELECT CAST(coalesce(sum(size), 0) + coalesce(sum(upload_length), 0) AS INTEGER) FROM error_symbol_sets",
+        "SELECT CAST(coalesce(sum(size), 0) + coalesce(sum(upload_length), 0) + coalesce(sum(index_size), 0) \
+         AS INTEGER) FROM error_symbol_sets",
     )
     .column_types([Type::I64])
-    .exec(&mut state.db.clone())
+    .exec(&mut db.clone())
     .await?;
     Ok(match rows.first() {
         Some(toasty::stmt::Value::Record(record)) => match record.fields.first() {
@@ -1238,17 +1246,20 @@ async fn finish(
             }
             return invalid("file_too_large", &detail);
         }
-        if let Err(reason) = header_of(&pending).await {
-            let _ = tokio::fs::remove_file(&pending).await;
-            return invalid(
-                "invalid_file",
-                &format!("Symbol set {} isn't PostHog symbol data: {reason}", set.id),
-            );
-        }
-        ready.push((set, hash, length));
+        let kind = match header_of(&pending).await {
+            Ok(kind) => kind,
+            Err(reason) => {
+                let _ = tokio::fs::remove_file(&pending).await;
+                return invalid(
+                    "invalid_file",
+                    &format!("Symbol set {} isn't PostHog symbol data: {reason}", set.id),
+                );
+            }
+        };
+        ready.push((set, hash, length, kind));
     }
     let mut db = state.db.clone();
-    for (set, hash, length) in ready {
+    for (set, hash, length, kind) in ready {
         let (project_id, id, reference) = (set.project_id, set.id, set.reference.clone());
         if let Err(error) = tokio::fs::rename(
             state.symbols.pending(project_id, id),
@@ -1258,11 +1269,14 @@ async fn finish(
         {
             return unavailable(error);
         }
+        let _ = tokio::fs::remove_file(state.symbols.index_path(project_id, id)).await;
+        let uploaded_at_ms = now_ms();
         let mut set = set;
         let updated = toasty::update!(set {
             content_hash: Some(hash),
             size: i64::try_from(length).ok(),
-            uploaded_at_ms: Some(now_ms()),
+            uploaded_at_ms: Some(uploaded_at_ms),
+            index_size: None,
             upload_length: None,
             upload_token_hash: None,
             upload_expires_ms: None,
@@ -1274,12 +1288,17 @@ async fn finish(
             return unavailable(error);
         }
         state.symbols.forget(project_id, id, &reference);
+        if kind == container::APPLE_DSYM {
+            state
+                .symbols
+                .queue_index(project_id, id, uploaded_at_ms, &reference);
+        }
     }
     (StatusCode::CREATED, Json(json!({ "success": true }))).into_response()
 }
 
-/// Checks a file starts as PostHog's symbol data does.
-async fn header_of(path: &std::path::Path) -> Result<(), String> {
+/// Checks a file starts as PostHog's symbol data does; returns its type.
+async fn header_of(path: &std::path::Path) -> Result<u32, String> {
     let mut file = tokio::fs::File::open(path)
         .await
         .map_err(|error| error.to_string())?;
@@ -1293,5 +1312,6 @@ async fn header_of(path: &std::path::Path) -> Result<(), String> {
         }
     }
     head.truncate(read);
-    container::check_header(&head)
+    container::check_header(&head)?;
+    container::kind_of(path).ok_or_else(|| "Its header can't be read".to_owned())
 }

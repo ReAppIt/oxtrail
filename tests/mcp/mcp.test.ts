@@ -1,4 +1,6 @@
-import { writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
+import { crc32, deflateRawSync } from "node:zlib";
 import type { Client } from "@modelcontextprotocol/client";
 import { afterAll, beforeAll, describe, expect, test } from "vite-plus/test";
 import { connect, type Exchange, type Harness, startHarness } from "./harness.ts";
@@ -565,6 +567,127 @@ describe("error tracking", () => {
     });
     const { url } = oxtrailSaid(answer, /\/download\/$/);
     expect((await fetch(url)).ok).toBe(true);
+  });
+});
+
+describe("Apple dSYMs", () => {
+  const uuid = "CC0BB073-860F-37F7-8D88-5CA66DD237DA";
+  const broken = "0D5E1A7C-3B2F-4E6D-9A8B-7C6D5E4F3A2B";
+  const image = 0x1_0400_0000;
+  const sets: Record<string, string> = {};
+  const api = (path: string, body?: object) =>
+    fetch(`${harness.oxtrail}/api/projects/${harness.seed.project}/error_tracking/${path}`, {
+      method: body ? "POST" : "GET",
+      headers: { authorization: `Bearer ${harness.seed.key}`, "content-type": "application/json" },
+      body: body && JSON.stringify(body),
+    }).then((response) => response.json());
+
+  /** A dSYM as PostHog's CLI uploads one: its DWARF file deflated in a ZIP, in symbol data of type 5. */
+  function dsym(dwarf: Buffer): Buffer {
+    const deflated = deflateRawSync(dwarf);
+    const head = Buffer.alloc(30);
+    head.write("PK\x03\x04", 0, "latin1");
+    head.writeUInt16LE(20, 4);
+    head.writeUInt16LE(8, 8);
+    head.writeUInt32LE(crc32(dwarf), 14);
+    head.writeUInt32LE(deflated.length, 18);
+    head.writeUInt32LE(dwarf.length, 22);
+    head.writeUInt16LE(5, 26);
+    const header = Buffer.alloc(31);
+    header.write("posthog_error_tracking", 0, "ascii");
+    header.writeUInt32LE(2, 22);
+    header.writeUInt32LE(5, 26);
+    return Buffer.concat([header, head, Buffer.from("dwarf"), deflated]);
+  }
+
+  beforeAll(async () => {
+    const project = await fetch(`${harness.oxtrail}/api/projects/${harness.seed.project}/`, {
+      headers: { authorization: `Bearer ${harness.seed.key}` },
+    }).then((response) => response.json());
+    const dwarf = readFileSync(new URL("../fixtures/dsym/shop.dwarf", import.meta.url));
+    const files = { [uuid]: dsym(dwarf), [broken]: dsym(Buffer.from("not a debug file")) };
+    const started = await api("symbol_sets/bulk_start_upload", {
+      symbol_sets: Object.entries(files).map(([chunk_id, bytes]) => ({
+        chunk_id,
+        content_hash: chunk_id,
+        content_length: bytes.length,
+      })),
+    });
+    for (const [ref, bytes] of Object.entries(files)) {
+      const target = started.id_map[ref];
+      await fetch(target.presigned_put_url, { method: "PUT", body: new Uint8Array(bytes) });
+      sets[ref] = target.symbol_set_id;
+    }
+    await api("symbol_sets/bulk_finish_upload", {
+      content_hashes: Object.fromEntries(Object.entries(sets).map(([ref, id]) => [id, ref])),
+    });
+    // posthog-ios's failed checkout, sent until its frames resolve: the index is built after the upload.
+    const frame = (module: string, offset: number) => ({
+      platform: "apple",
+      module,
+      image_addr: `0x${image.toString(16)}`,
+      instruction_addr: `0x${(image + offset).toString(16)}`,
+    });
+    const deadline = Date.now() + 60_000;
+    for (;;) {
+      await fetch(`${harness.oxtrail}/batch/`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          api_key: project.api_token,
+          batch: [
+            {
+              event: "$exception",
+              distinct_id: "alice",
+              uuid: randomUUID(),
+              properties: {
+                $lib: "posthog-ios",
+                $debug_images: [
+                  { debug_id: uuid, image_addr: `0x${image.toString(16)}`, type: "macho" },
+                ],
+                $exception_list: [
+                  {
+                    type: "DsymCheckError",
+                    value: "Payment provider unreachable",
+                    stacktrace: {
+                      type: "raw",
+                      frames: [frame("shop", 0x760), frame("shop", 0x90c)],
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      });
+      const records = await api("stack_frames/batch_get/", { symbol_set: uuid });
+      const failed = await api(`symbol_sets/${sets[broken]}/`);
+      if (records.results?.length && failed.failure_reason) break;
+      if (Date.now() > deadline) throw new Error("the dSYMs weren't read within 60 s");
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+  });
+
+  test("error-tracking-symbol-sets-list finds a dSYM by its debug id", () =>
+    answers("error-tracking-symbol-sets-list", { ref: uuid }, sets[uuid]));
+  test("error-tracking-symbol-sets-retrieve says why a dSYM can't be read", () =>
+    answers(
+      "error-tracking-symbol-sets-retrieve",
+      { id: sets[broken] },
+      broken,
+      "Invalid debug file",
+    ));
+  test("query-error-tracking-issue-events shows the frames the dSYM resolved", async () => {
+    const { results } = await api("query/issues/", {
+      status: "all",
+      searchQuery: "DsymCheckError",
+    });
+    await answers(
+      "query-error-tracking-issue-events",
+      { issueId: results[0].id },
+      "Shop.checkOut(_:)",
+      "Shop.swift",
+    );
   });
 });
 

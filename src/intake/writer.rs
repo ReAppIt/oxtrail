@@ -709,7 +709,7 @@ async fn write_events(
             "a batch is stored before its spool lines are synced"
         );
     }
-    let (mut rest, mut web_failed) = (batch, false);
+    let (mut rest, mut web_failed, mut recorded) = (batch, false, Vec::new());
     while !rest.is_empty() {
         let mut bytes = 0;
         let size = rest
@@ -721,9 +721,10 @@ async fn write_events(
             .count()
             .max(1);
         let (transaction, after) = rest.split_at(size);
-        web_failed |= write_with_retries(db, transaction, known, shared).await;
+        web_failed |= write_with_retries(db, transaction, known, shared, &mut recorded).await;
         rest = after;
     }
+    store_records(db, &recorded).await;
     if let Some(spool) = spool {
         let finished = {
             let mut spool = lock(spool);
@@ -807,12 +808,14 @@ async fn write_step(
 /// Tries of a whole batch before it's written event by event.
 const ATTEMPTS: u32 = 10;
 
-/// Writes `batch`; true when some of its events were stored without their web rows.
-async fn write_with_retries(
+/// Writes `batch`, adding its stored events with frame records to `recorded`; true when some of its events were
+/// stored without their web rows.
+async fn write_with_retries<'a>(
     db: &mut toasty::Db,
-    batch: &[Queued],
+    batch: &'a [Queued],
     known: &mut Known,
     shared: Shared<'_>,
+    recorded: &mut Vec<&'a Queued>,
 ) -> bool {
     let (mut rest, mut web_failed) = (batch, false);
     let mut delay = Duration::from_millis(100);
@@ -820,6 +823,7 @@ async fn write_with_retries(
     while !rest.is_empty() && attempt <= ATTEMPTS {
         match write(db, rest, known, shared).await {
             Ok(written) => {
+                recorded.extend(written.records.iter().map(|&index| &rest[index]));
                 rest = &rest[written.events..];
                 web_failed |= written.web_failed;
             }
@@ -833,7 +837,10 @@ async fn write_with_retries(
     }
     for queued in rest {
         match write(db, std::slice::from_ref(queued), known, shared).await {
-            Ok(written) => web_failed |= written.web_failed,
+            Ok(written) => {
+                recorded.extend(written.records.iter().map(|_| queued));
+                web_failed |= written.web_failed;
+            }
             Err(error) => {
                 tracing::error!(%error, uuid = %queued.event.uuid, "event lost: it can't be written");
             }
@@ -850,12 +857,62 @@ async fn write_all(
     web: &crate::web::Fill,
     surveys: &crate::surveys::Cache,
 ) -> toasty::Result<()> {
-    let mut rest = batch;
+    let (mut rest, mut recorded) = (batch, Vec::new());
     while !rest.is_empty() {
         let written = write(db, rest, known, (web, surveys)).await?;
+        recorded.extend(written.records.iter().map(|&index| &rest[index]));
         rest = &rest[written.events..];
     }
+    store_records(db, &recorded).await;
     Ok(())
+}
+
+/// Frame records one transaction of [`store_records`] writes.
+const RECORDS_PER_TRANSACTION: usize = 1_000;
+
+/// Writes the frame records of `events`, which are stored, in transactions of their own: each (project, raw id)
+/// once, the last event's kept, in key order. Records that fail [`JOB_ATTEMPTS`] times are dropped and logged.
+async fn store_records(db: &mut toasty::Db, events: &[&Queued]) {
+    let mut records = std::collections::BTreeMap::new();
+    for queued in events {
+        let project = queued.event.project_id;
+        for record in queued.event.exception.iter().flat_map(|step| &step.frames) {
+            records.insert((project, record.raw_id.as_str()), record);
+        }
+    }
+    let records: Vec<_> = records.into_iter().collect();
+    for chunk in records.chunks(RECORDS_PER_TRANSACTION) {
+        let mut delay = Duration::from_millis(100);
+        for attempt in 1..=JOB_ATTEMPTS {
+            match store_record_chunk(db, chunk).await {
+                Ok(()) => break,
+                Err(error) if attempt < JOB_ATTEMPTS => {
+                    tracing::warn!(%error, attempt, "storing resolved frames failed; retrying");
+                    tokio::time::sleep(delay).await;
+                    delay *= 2;
+                }
+                Err(error) => {
+                    tracing::error!(%error, lost = chunk.len(), "resolved frames lost: they can't be written");
+                }
+            }
+        }
+    }
+}
+
+type RecordKey<'a> = (uuid::Uuid, &'a str);
+
+async fn store_record_chunk(
+    db: &mut toasty::Db,
+    chunk: &[(RecordKey<'_>, &crate::errors::frames::FrameRecord)],
+) -> toasty::Result<()> {
+    let mut tx = db.transaction().await?;
+    let now = crate::clock::now_ms();
+    for project_records in chunk.chunk_by(|((left, _), _), ((right, _), _)| left == right) {
+        let project = project_records[0].0.0;
+        let records: Vec<_> = project_records.iter().map(|(_, record)| *record).collect();
+        crate::errors::frames::store(&mut tx, project, &records, now).await?;
+    }
+    tx.commit().await
 }
 
 /// How many uuids one lookup of [`Repeats`] asks for.
@@ -908,6 +965,8 @@ struct Written {
     events: usize,
     /// Its web rows failed, so the events were stored without them.
     web_failed: bool,
+    /// The positions of the events it stored that carry frame records.
+    records: Vec<usize>,
 }
 
 /// Writes the first events of `batch` and what they add to the definitions in one transaction, which ends
@@ -929,6 +988,7 @@ async fn write(
     let mut bytes = 0;
     let mut written = 0;
     let mut repeats = Repeats::default();
+    let mut records = Vec::new();
     for (index, Queued { event, .. }) in batch.iter().enumerate() {
         if written > 0 && bytes + groups.bytes() > MAX_BATCH_BYTES {
             break;
@@ -970,31 +1030,29 @@ async fn write(
                 }
             }
         }
-        if let Some(step) = event
-            .exception
-            .as_ref()
-            .filter(|step| !step.frames.is_empty())
-        {
-            // A savepoint, so failed frame records never cost the event.
-            let mut savepoint = tx.transaction().await?;
-            let now = crate::clock::now_ms();
-            match crate::errors::frames::store(&mut savepoint, event.project_id, &step.frames, now)
-                .await
-            {
-                Ok(()) => savepoint.commit().await?,
-                Err(error) => {
-                    tracing::error!(%error, uuid = %event.uuid, "storing resolved frames failed");
-                    savepoint.rollback().await?;
-                }
-            }
-        }
         if let Some(step) = &event.exception {
             let mut savepoint = tx.transaction().await?;
             let now = crate::clock::now_ms();
-            match crate::errors::store::link(
+            let earlier = match crate::errors::formulas::choose(
                 &mut savepoint,
                 event.project_id,
                 step,
+            )
+            .await
+            {
+                Ok(earlier) => earlier,
+                Err(error) => {
+                    tracing::warn!(%error, uuid = %event.uuid, "looking up earlier fingerprints failed");
+                    None
+                }
+            };
+            let chosen = earlier
+                .as_deref()
+                .map(|earlier| step.with_fingerprint(earlier));
+            match crate::errors::store::link(
+                &mut savepoint,
+                event.project_id,
+                chosen.as_ref().unwrap_or(step),
                 event.timestamp_ms,
                 now,
             )
@@ -1006,7 +1064,7 @@ async fn write(
                 }
                 Ok(Linked::Issue(issue)) => {
                     savepoint.commit().await?;
-                    properties = std::borrow::Cow::Owned(with_issue(&properties, issue));
+                    properties = std::borrow::Cow::Owned(with_issue(&properties, issue, earlier));
                 }
                 Err(error) => {
                     tracing::error!(%error, uuid = %event.uuid, "linking an exception to its issue failed");
@@ -1029,6 +1087,13 @@ async fn write(
         if stored.is_some() {
             repeats.uuids.insert(event.uuid);
             inserted = true;
+            if event
+                .exception
+                .as_ref()
+                .is_some_and(|step| !step.frames.is_empty())
+            {
+                records.push(index);
+            }
             if let Some(facts) = crate::web::WebEvent::read(
                 event.project_id,
                 event.uuid,
@@ -1129,6 +1194,7 @@ async fn write(
     Ok(Written {
         events: written,
         web_failed,
+        records,
     })
 }
 
@@ -1162,14 +1228,21 @@ async fn group_step(
     }
 }
 
-/// The event's properties with `$exception_issue_id` set, as cymbal writes it back.
-fn with_issue(properties: &str, issue: uuid::Uuid) -> String {
+/// The event's properties with `$exception_issue_id` set, as cymbal writes it back, and the earlier
+/// formula's fingerprint when that is what found the issue.
+fn with_issue(properties: &str, issue: uuid::Uuid, fingerprint: Option<String>) -> String {
     let mut object: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(properties).unwrap_or_default();
     object.insert(
         "$exception_issue_id".into(),
         serde_json::Value::String(issue.to_string()),
     );
+    if let Some(fingerprint) = fingerprint {
+        object.insert(
+            "$exception_fingerprint".into(),
+            serde_json::Value::String(fingerprint),
+        );
+    }
     serde_json::Value::Object(object).to_string()
 }
 
@@ -1497,6 +1570,110 @@ mod tests {
         transactions(&mut db, &[set("team", person), group("team", company)]).await;
         assert_eq!(plans(&mut db).await, ("free".into(), "free".into()));
         assert_eq!(count(&db, "events").await, 2);
+    }
+
+    /// Frame records follow only the events stored: never a repeated uuid's, a suppressed issue's or a dropped
+    /// person's; each raw id once, the last event's kept, past one transaction of them; recovery writes them too.
+    #[tokio::test]
+    async fn frame_records_follow_only_the_events_stored() {
+        use crate::errors::frames::FrameRecord;
+        let mut db = crate::db::open("turso::memory:").await.unwrap();
+        let record = |raw_id: String, contents: &str| FrameRecord {
+            raw_id,
+            symbol_set_id: None,
+            contents: contents.into(),
+            resolved: true,
+            context: None,
+        };
+        let exception = |fingerprint: &str, records: Vec<FrameRecord>| {
+            let mut queued = queued("$exception", "d", serde_json::json!({}));
+            queued.event.exception = Some(ExceptionStep {
+                fingerprint: fingerprint.into(),
+                name: "Error".into(),
+                description: String::new(),
+                severity: None,
+                release: None,
+                frames: records,
+                earlier: Vec::new(),
+            });
+            queued
+        };
+        let one = |fingerprint: &str, raw_id: &str, contents: &str| {
+            exception(fingerprint, vec![record(raw_id.into(), contents)])
+        };
+        let suppressed = exception("fp-suppressed", Vec::new());
+        transactions(&mut db, std::slice::from_ref(&suppressed)).await;
+        sql(&db, "UPDATE error_issues SET status = 'suppressed'").await;
+
+        let first = one("fp-a", "r-1", "a");
+        let mut repeated = exception(
+            "fp-a",
+            vec![record("r-2".into(), "b"), record("r-1".into(), "b")],
+        );
+        repeated.event.uuid = first.event.uuid;
+        let mut dropped = one("fp-a", "r-4", "d");
+        dropped.event.person = PersonStep::Drop;
+        let many = exception(
+            "fp-b",
+            (0..1_100)
+                .map(|at| record(format!("s-{at:04}"), "e"))
+                .collect(),
+        );
+        let batch = [
+            first,
+            repeated,
+            one("fp-suppressed", "r-3", "c"),
+            dropped,
+            many,
+            one("fp-c", "s-0007", "f"),
+        ];
+        let shared = (
+            &crate::web::Fill::default(),
+            &crate::surveys::Cache::default(),
+        );
+        assert!(!write_events(&mut db, &batch, None, &mut Known::default(), shared).await);
+        let kept = async |db: &toasty::Db| {
+            let rows = toasty::sql::query(
+                "SELECT raw_id, contents FROM error_stack_frames ORDER BY raw_id",
+            )
+            .column_types([toasty::stmt::Type::String, toasty::stmt::Type::String])
+            .exec(&mut db.clone())
+            .await
+            .unwrap();
+            rows.into_iter()
+                .filter_map(|row| match row {
+                    toasty::stmt::Value::Record(record) => match record.fields.as_slice() {
+                        [
+                            toasty::stmt::Value::String(id),
+                            toasty::stmt::Value::String(contents),
+                        ] => Some((id.clone(), contents.clone())),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let rows = kept(&db).await;
+        assert_eq!(rows.len(), 1_101);
+        assert_eq!(rows[0], ("r-1".to_owned(), "a".to_owned()));
+        assert_eq!(rows[8], ("s-0007".to_owned(), "f".to_owned()));
+        assert_eq!(count(&db, "events").await, 4);
+
+        let mut again = one("fp-a", "r-5", "g");
+        again.event.uuid = batch[0].event.uuid;
+        let recovered = one("fp-d", "r-6", "h");
+        write_all(
+            &mut db,
+            &[again, recovered],
+            &mut Known::default(),
+            shared.0,
+            shared.1,
+        )
+        .await
+        .unwrap();
+        let ids: Vec<String> = kept(&db).await.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids.len(), 1_102);
+        assert!(ids.contains(&"r-6".to_owned()) && !ids.contains(&"r-5".to_owned()));
     }
 
     #[tokio::test]

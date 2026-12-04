@@ -8,7 +8,9 @@ const V1_HEADER: usize = MAGIC.len() + 8;
 const V2_HEADER: usize = V1_HEADER + 1;
 /// The kinds PostHog's CLI uploads: source and map, Hermes map, ProGuard mapping, dSYM, ELF.
 const KNOWN_TYPES: std::ops::RangeInclusive<u32> = 2..=6;
-const SOURCE_AND_MAP: u32 = 2;
+pub const SOURCE_AND_MAP: u32 = 2;
+/// The type of a dSYM.
+pub const APPLE_DSYM: u32 = 5;
 
 /// A minified script and its source map, as PostHog's CLI uploads them.
 #[derive(Debug, PartialEq, Eq)]
@@ -72,6 +74,36 @@ pub fn source_and_map(mut data: impl Read, max_bytes: usize) -> Result<SourceAnd
         ));
     }
     split(&payload)
+}
+
+/// The type the header of a stored container names.
+pub fn kind_of(path: &std::path::Path) -> Option<u32> {
+    let mut head = [0u8; V1_HEADER];
+    std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
+    version(&head).ok()?;
+    Some(kind(&head))
+}
+
+/// A container's type and its payload, decompressed as it is read.
+pub fn payload<'a>(mut data: impl Read + 'a) -> Result<(u32, Box<dyn Read + 'a>), String> {
+    let mut head = [0u8; V1_HEADER];
+    data.read_exact(&mut head)
+        .map_err(|_| too_short(V1_HEADER, 0))?;
+    let version = version(&head)?;
+    let kind = kind(&head);
+    let mut zstd = false;
+    if version == 2 {
+        let mut byte = [0u8; 1];
+        data.read_exact(&mut byte)
+            .map_err(|_| too_short(V2_HEADER, V1_HEADER))?;
+        zstd = compression(byte[0])?;
+    }
+    if !zstd {
+        return Ok((kind, Box::new(data)));
+    }
+    let decoder = ruzstd::decoding::StreamingDecoder::new(data)
+        .map_err(|error| format!("Compression error: {error}"))?;
+    Ok((kind, Box::new(decoder)))
 }
 
 /// `u64 LE length, source, u64 LE length, map`, exactly.

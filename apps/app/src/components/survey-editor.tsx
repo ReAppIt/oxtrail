@@ -8,6 +8,7 @@ import { CircleAlert, Lock } from "lucide-react";
 import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 
+import { FieldError, Labelled } from "@/components/field";
 import { ApiError, type QuestionType, type Survey, type SurveyQuestion, api } from "@/lib/api";
 import {
   DEVICE_TYPES,
@@ -30,50 +31,6 @@ import {
 
 /** What the server keeps as it is: a running survey's display, an answered survey's questions. */
 export type Locks = { running: boolean; answered: boolean };
-
-type Described = { "aria-describedby"?: string; "aria-invalid"?: true };
-
-/** A label, then its hint and error, which describe the control `children` draws. */
-function Labelled({
-  id,
-  label,
-  hint,
-  error,
-  children,
-}: {
-  id: string;
-  label: ReactNode;
-  hint?: ReactNode;
-  error?: string;
-  children: (described: Described) => ReactNode;
-}) {
-  const ids = [hint ? `${id}-hint` : "", error ? `${id}-error` : ""].filter(Boolean).join(" ");
-  return (
-    <div className="grid content-start gap-1">
-      <Label htmlFor={id}>{label}</Label>
-      {hint ? (
-        <p id={`${id}-hint`} className="text-xs text-muted-foreground">
-          {hint}
-        </p>
-      ) : null}
-      <FieldError id={`${id}-error`} message={error} />
-      {children({
-        "aria-describedby": ids || undefined,
-        "aria-invalid": error ? true : undefined,
-      })}
-    </div>
-  );
-}
-
-function FieldError({ id, message }: { id: string; message?: string }) {
-  if (!message) return null;
-  return (
-    <p id={id} className="flex items-center gap-1 text-xs text-destructive">
-      <CircleAlert aria-hidden className="size-3.5 shrink-0" />
-      {message}
-    </p>
-  );
-}
 
 function LockNote({ id, children }: { id: string; children: ReactNode }) {
   return (

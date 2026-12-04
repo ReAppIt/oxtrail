@@ -3,10 +3,15 @@
 //! without symbol files, the V2 fingerprint, and the properties written back on the event.
 
 pub mod api;
+pub(crate) mod apple;
 pub mod container;
 mod cycles;
+pub mod dsym;
+pub mod formulas;
 pub mod frames;
+mod ids;
 pub mod issues;
+pub mod native;
 pub mod releases;
 pub mod sentry;
 pub mod store;
@@ -34,12 +39,28 @@ pub struct ExceptionStep {
     /// The id and creation time (Unix ms) of the event's `$exception_release`, which reopens or keeps the issue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<(uuid::Uuid, i64)>,
+    /// Fingerprints of earlier formulas that differ from `fingerprint`, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<String>,
 }
 
 impl ExceptionStep {
     /// Bytes its frame records take while queued.
     pub fn weight(&self) -> usize {
         self.frames.iter().map(frames::FrameRecord::weight).sum()
+    }
+
+    /// The same issue fields under another fingerprint, without frames.
+    pub fn with_fingerprint(&self, fingerprint: &str) -> Self {
+        Self {
+            fingerprint: fingerprint.to_owned(),
+            name: self.name.clone(),
+            description: self.description.clone(),
+            severity: self.severity.clone(),
+            release: self.release,
+            frames: Vec::new(),
+            earlier: Vec::new(),
+        }
     }
 }
 
@@ -70,13 +91,15 @@ pub(crate) struct Frame {
     pub resolved: bool,
     pub resolve_failure: Option<String>,
     pub suspicious: bool,
+    /// An unresolved Apple frame of Apple's own code, hashed without its function (§2 (e)).
+    pub system: bool,
 }
 
 impl Frame {
-    /// cymbal's resolved frame, keeping `raw` in its `junk_drawer`.
-    pub fn to_json(&self, raw: &Value) -> Value {
+    /// cymbal's resolved frame under `raw_id`, keeping `raw` in its `junk_drawer`.
+    pub fn to_json(&self, raw: &Value, raw_id: String) -> Value {
         let mut out = Map::new();
-        out.insert("raw_id".into(), json!(raw_id(raw)));
+        out.insert("raw_id".into(), json!(raw_id));
         out.insert("mangled_name".into(), json!(self.mangled_name));
         for (key, value) in [("line", self.line), ("column", self.column)] {
             if let Some(value) = value {
@@ -105,27 +128,6 @@ impl Frame {
     }
 }
 
-/// cymbal's frame id: SHA-512 hex of the function, line, column and file name, then the part (0).
-pub(crate) fn raw_id(raw: &Value) -> String {
-    let text = |key: &str| raw.get(key).and_then(Value::as_str).unwrap_or_default();
-    let mut hasher = Sha512::new();
-    hasher.update(
-        raw.get("function")
-            .and_then(Value::as_str)
-            .unwrap_or("?")
-            .as_bytes(),
-    );
-    if let (Some(line), Some(column)) = (
-        raw.get("lineno").and_then(Value::as_u64),
-        raw.get("colno").and_then(Value::as_u64),
-    ) {
-        hasher.update(line.to_string().as_bytes());
-        hasher.update(column.to_string().as_bytes());
-    }
-    hasher.update(text("filename").as_bytes());
-    format!("{}/0", hex(&hasher.finalize()))
-}
-
 /// One exception of the list: its type, message and resolved frames (`None` without a stack trace).
 struct Exception {
     kind: String,
@@ -146,20 +148,47 @@ pub fn prepare_with(
     properties: &mut Map<String, Value>,
     symbols: Option<(&symbols::Symbols, uuid::Uuid)>,
 ) -> Option<ExceptionStep> {
+    prepare_full(event, properties, symbols, None)
+}
+
+/// [`prepare_with`]; `previous` is the `$exception_list` the previous version made of a Sentry event.
+pub(crate) fn prepare_full(
+    event: &str,
+    properties: &mut Map<String, Value>,
+    symbols: Option<(&symbols::Symbols, uuid::Uuid)>,
+    previous: Option<Value>,
+) -> Option<ExceptionStep> {
     if event != "$exception" {
         return None;
     }
     for key in SERVER_ONLY {
         properties.remove(*key);
     }
-    let records = symbols
+    let started = std::time::Instant::now();
+    let mut records = symbols
         .map(|(symbols, project)| symbols.resolve(project, properties))
         .unwrap_or_default();
+    let own = !matches!(
+        properties.get("$exception_fingerprint"),
+        Some(Value::Null) | None
+    );
+    let earlier = (!own)
+        .then(|| formulas::previous(properties, previous.as_ref()))
+        .flatten();
+    if let Some((symbols, project)) = symbols {
+        records.extend(symbols.resolve_native(project, properties, started));
+    }
+    if properties.get("$lib").and_then(Value::as_str) == Some("sentry.cocoa") {
+        apple::cut_sentry_frames(properties);
+    }
     let items = properties.get("$exception_list")?.as_array()?;
     if items.is_empty() {
         return None;
     }
-    let exceptions: Vec<Exception> = items.iter().map(exception).collect::<Option<_>>()?;
+    let exceptions: Vec<Exception> = items
+        .iter()
+        .map(|item| exception_with(item, frame))
+        .collect::<Option<_>>()?;
     let first_handled = items[0]
         .pointer("/mechanism/handled")
         .and_then(Value::as_bool);
@@ -234,6 +263,10 @@ pub fn prepare_with(
                 first_handled,
             )
         });
+    let earlier = earlier
+        .filter(|earlier| *earlier != fingerprint)
+        .into_iter()
+        .collect();
     Some(ExceptionStep {
         fingerprint,
         name: proposed("$issue_name").unwrap_or_else(|| cut_chars(&exceptions[0].kind, 255)),
@@ -242,6 +275,7 @@ pub fn prepare_with(
         severity,
         release: release_of(properties),
         frames: records,
+        earlier,
     })
 }
 
@@ -281,8 +315,9 @@ fn manual(value: &Value) -> String {
     }
 }
 
-/// One `$exception_list` item, or `None` when it has no `type` (cymbal refuses the event then).
-fn exception(item: &Value) -> Option<Exception> {
+/// One `$exception_list` item, its raw frames read by `raw`, or `None` when it has no `type`
+/// (cymbal refuses the event then).
+fn exception_with(item: &Value, raw: fn(&Value) -> Frame) -> Option<Exception> {
     let kind = item.get("type")?.as_str()?;
     let value = item
         .get("value")
@@ -294,7 +329,7 @@ fn exception(item: &Value) -> Option<Exception> {
         .map(|stack| {
             let read = match stack.get("type").and_then(Value::as_str) {
                 Some("resolved") => resolved_frame,
-                _ => frame,
+                _ => raw,
             };
             stack
                 .get("frames")
@@ -312,6 +347,12 @@ fn exception(item: &Value) -> Option<Exception> {
 /// A frame of a stack trace that resolution already wrote, as cymbal stores it.
 fn resolved_frame(stored: &Value) -> Frame {
     let text = |key: &str| stored.get(key).and_then(Value::as_str).map(str::to_owned);
+    let resolved = stored.get("resolved").and_then(Value::as_bool) != Some(false);
+    let raw = stored.pointer("/junk_drawer/raw_frame");
+    let apple = raw
+        .and_then(|raw| raw.get("platform"))
+        .and_then(Value::as_str)
+        == Some("apple");
     Frame {
         source: text("source"),
         module: text("module"),
@@ -322,6 +363,7 @@ fn resolved_frame(stored: &Value) -> Frame {
             .get("in_app")
             .and_then(Value::as_bool)
             .unwrap_or(true),
+        system: !resolved && apple && raw.is_some_and(apple::is_system),
         ..Frame::default()
     }
 }
@@ -347,7 +389,7 @@ pub(crate) fn frame(raw: &Value) -> Frame {
         ..Frame::default()
     };
     match platform.as_str() {
-        "web:javascript" | "javascript" | "hermes" => {
+        "web:javascript" | "javascript" => {
             let filename = text("filename");
             let url_path = filename.as_deref().and_then(url_path);
             let in_app = in_app && filename.as_deref() != Some("<anonymous>");
@@ -373,11 +415,20 @@ pub(crate) fn frame(raw: &Value) -> Frame {
                 ..resolved(filename, "javascript", text("module"))
             }
         }
+        "hermes" => Frame {
+            source: Some(text("filename").unwrap_or_default()),
+            resolved_name: None,
+            lang: "javascript".to_owned(),
+            line: Some(1),
+            resolved: false,
+            ..resolved(None, "javascript", None)
+        },
         "java" => Frame {
             resolved_name: None,
-            resolved: false,
-            ..resolved(None, "java", text("module"))
+            column: None,
+            ..resolved(text("filename"), "java", text("module"))
         },
+        "apple" => apple::failure(raw, None),
         "dart" => resolved(text("abs_path"), "dart", None),
         "custom" => {
             let lang = text("lang").unwrap_or_else(|| "custom".to_owned());
@@ -388,7 +439,7 @@ pub(crate) fn frame(raw: &Value) -> Frame {
             }
             frame
         }
-        "apple" | "native" | "rust" => resolved(text("filename"), &platform, text("module")),
+        "native" | "rust" => resolved(text("filename"), &platform, text("module")),
         other => resolved(text("filename").or_else(|| text("abs_path")), other, None),
     }
 }
@@ -416,7 +467,7 @@ static HEX_ID: LazyLock<Regex> = LazyLock::new(|| {
 static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+(\.\d+)?").expect("valid regex"));
 
 /// PostHog's V2 fingerprint: SHA-512 over every exception's type (its message when it has no stack)
-/// and every frame's file name, module and function.
+/// and every frame's file name, module and function (none for an unresolved Apple system frame).
 fn fingerprint_v2(exceptions: &[Exception]) -> String {
     let mut hasher = Sha512::new();
     for exception in exceptions {
@@ -435,6 +486,9 @@ fn fingerprint_v2(exceptions: &[Exception]) -> String {
             }
             if let Some(module) = &frame.module {
                 hasher.update(module.split('?').next().unwrap_or_default().as_bytes());
+            }
+            if frame.system {
+                continue;
             }
             match &frame.resolved_name {
                 Some(name) => hasher.update(name.as_bytes()),
@@ -616,6 +670,162 @@ mod tests {
                 &mut properties(json!({ "$exception_list": [] }))
             )
             .is_none()
+        );
+    }
+
+    fn sha512(parts: &[&str]) -> String {
+        let mut hasher = Sha512::new();
+        for part in parts {
+            hasher.update(part.as_bytes());
+        }
+        hex(&hasher.finalize())
+    }
+
+    fn one(kind: &str, frames: Value) -> Map<String, Value> {
+        properties(
+            json!({ "$exception_list": [{ "type": kind, "value": "failed",
+            "stacktrace": { "type": "raw", "frames": frames } }] }),
+        )
+    }
+
+    /// posthog-android's frame: the file and module count, the function hashes with its language.
+    #[test]
+    fn java_frames_read_as_cymbal_reads_them() {
+        let mut props = one(
+            "PaymentError",
+            json!([{ "platform": "java", "filename": "Shop.kt", "function": "checkOut",
+                "module": "com.shop.Shop", "lineno": 97, "in_app": true }]),
+        );
+        let step = prepare("$exception", &mut props).unwrap();
+        assert_eq!(
+            step.fingerprint,
+            sha512(&[
+                "PaymentError",
+                "Shop.kt",
+                "com.shop.Shop",
+                "checkOut",
+                "java"
+            ])
+        );
+        assert_eq!(
+            step.earlier,
+            [sha512(&[
+                "PaymentError",
+                "com.shop.Shop",
+                "checkOut",
+                "java"
+            ])]
+        );
+        assert_eq!(props["$exception_sources"], json!(["Shop.kt"]));
+        assert_eq!(props["$exception_functions"], json!([]));
+    }
+
+    /// posthog-react-native's frame on Hermes, without a map: the bundle's name, then the function.
+    #[test]
+    fn hermes_frames_read_as_cymbal_reads_them() {
+        let mut props = one(
+            "Error",
+            json!([{ "platform": "hermes", "filename": "app:///index.android.bundle",
+                "function": "chargeCard", "lineno": 1, "colno": 1234, "in_app": true }]),
+        );
+        let step = prepare("$exception", &mut props).unwrap();
+        assert_eq!(
+            step.fingerprint,
+            sha512(&["Error", "index.android.bundle", "chargeCard", "javascript"])
+        );
+        assert_eq!(step.earlier, [sha512(&["Error", "chargeCard"])]);
+        assert_eq!(
+            props["$exception_sources"],
+            json!(["app:///index.android.bundle"])
+        );
+    }
+
+    /// posthog-ios's frames with no symbol set: the image and its load address (as `*`) stand for the
+    /// file, and Apple's own frame counts without its function (§2 (e)).
+    #[test]
+    fn apple_frames_without_symbols_read_as_cymbal_failure_frames() {
+        let dyld = json!({ "platform": "apple", "module": "dyld", "package": "/usr/lib/dyld",
+            "function": "start", "image_addr": "0x000000018e523000",
+            "instruction_addr": "0x000000018e554d7c", "in_app": false });
+        let main = |image: &str| {
+            json!({ "platform": "apple", "module": "shop-runner",
+            "package": "/private/tmp/shop-runner", "function": "main", "image_addr": image,
+            "instruction_addr": "0x00000001042d21c4", "in_app": true })
+        };
+        let fingerprint =
+            |frames: Value| prepare("$exception", &mut one("PaymentError", frames)).unwrap();
+        let step = fingerprint(json!([dyld, main("0x00000001042d0000")]));
+        assert_eq!(
+            step.fingerprint,
+            sha512(&[
+                "PaymentError",
+                "dyld +*",
+                "dyld",
+                "shop-runner +*",
+                "shop-runner",
+                "main"
+            ])
+        );
+        assert_eq!(
+            step.earlier,
+            [sha512(&[
+                "PaymentError",
+                "dyld",
+                "start",
+                "shop-runner",
+                "main"
+            ])]
+        );
+        let elsewhere = fingerprint(json!([dyld, main("0x0000000100ac0000")]));
+        assert_eq!(
+            elsewhere.fingerprint, step.fingerprint,
+            "ASLR moves the image"
+        );
+        let mut renamed = dyld.clone();
+        renamed["function"] = json!("start_wrapper");
+        let renamed = fingerprint(json!([renamed, main("0x00000001042d0000")]));
+        assert_eq!(
+            renamed.fingerprint, step.fingerprint,
+            "a system frame's function doesn't count"
+        );
+
+        let mut props = one("PaymentError", json!([dyld, main("0x00000001042d0000")]));
+        prepare("$exception", &mut props).unwrap();
+        assert_eq!(
+            props["$exception_sources"],
+            json!(["shop-runner +0x00000001042d0000"])
+        );
+        assert_eq!(props["$exception_functions"], json!(["main"]));
+    }
+
+    #[test]
+    fn earlier_formulas_only_where_the_reading_changed() {
+        let step = prepare("$exception", &mut type_error()).unwrap();
+        assert!(step.earlier.is_empty());
+        let mut own = one(
+            "Error",
+            json!([{ "platform": "java", "function": "f", "module": "m" }]),
+        );
+        own.insert("$exception_fingerprint".into(), json!("mine"));
+        assert!(prepare("$exception", &mut own).unwrap().earlier.is_empty());
+        let mut same = one(
+            "Error",
+            json!([{ "platform": "java", "function": "f", "module": "m" }]),
+        );
+        let step = prepare("$exception", &mut same).unwrap();
+        assert!(
+            step.earlier.is_empty(),
+            "a Java frame without a file hashes alike in both"
+        );
+        let mut unchanged = one(
+            "Error",
+            json!([{ "platform": "custom", "lang": "go", "function": "f" }]),
+        );
+        assert!(
+            prepare("$exception", &mut unchanged)
+                .unwrap()
+                .earlier
+                .is_empty()
         );
     }
 }

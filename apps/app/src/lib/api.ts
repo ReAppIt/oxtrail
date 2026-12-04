@@ -31,12 +31,14 @@ async function request<T>(
     const problem = (await response.json().catch(() => ({}))) as {
       code?: string;
       detail?: string;
+      /** PostHog's `{"success": false, "error"}` answers, such as a deleted flag's actions. */
+      error?: string;
       attr?: string | null;
     };
     throw new ApiError(
       response.status,
       problem.code ?? "unknown",
-      problem.detail ?? "Something went wrong. Try again.",
+      problem.detail ?? problem.error ?? "Something went wrong. Try again.",
       problem.attr ?? undefined,
     );
   }
@@ -439,6 +441,79 @@ export type SurveyResponse = {
 
 export type SurveyResponsePage = { results: SurveyResponse[]; has_more: boolean };
 
+/** One filter of a condition set: a person or group property, or another flag by its id. */
+export type FlagProperty = {
+  key: string;
+  type: "person" | "group" | "flag" | "cohort";
+  operator?: string | null;
+  value?: unknown;
+  group_type_index?: number | null;
+  [key: string]: unknown;
+};
+
+/** A condition set; fields the portal doesn't edit, such as `sort_key`, are kept as they are. */
+export type FlagCondition = {
+  properties?: FlagProperty[] | null;
+  rollout_percentage?: number | null;
+  /** Every match gets this variant instead of the split. */
+  variant?: string | null;
+  aggregation_group_type_index?: number | null;
+  description?: string | null;
+  [key: string]: unknown;
+};
+
+export type FlagVariant = {
+  key: string;
+  name?: string | null;
+  rollout_percentage: number;
+  [key: string]: unknown;
+};
+
+/** PostHog's v1 `filters`; payloads are JSON text by variant key, or by `"true"`. */
+export type FlagFilters = {
+  groups?: FlagCondition[];
+  multivariate?: { variants: FlagVariant[]; [key: string]: unknown } | null;
+  aggregation_group_type_index?: number | null;
+  payloads?: Record<string, string>;
+  [key: string]: unknown;
+};
+
+export type EvaluationRuntime = "all" | "client" | "server";
+
+/** A flag as PostHog's `FeatureFlagSerializer` answers it, the fields the portal reads. */
+export type FeatureFlag = {
+  id: number;
+  key: string;
+  /** Its description. */
+  name: string;
+  filters: FlagFilters;
+  active: boolean;
+  archived: boolean;
+  deleted: boolean;
+  /** One more on every change; a change sends the one it started from. */
+  version: number;
+  created_at: string;
+  updated_at: string;
+  created_by: UserBasic;
+  last_modified_by: UserBasic;
+  ensure_experience_continuity: boolean;
+  is_remote_configuration: boolean;
+  evaluation_runtime: EvaluationRuntime;
+  bucketing_identifier: string | null;
+  tags: string[];
+  last_called_at: string | null;
+};
+
+export type FlagListFilters = {
+  search?: string;
+  active?: "true" | "false";
+  archived?: "true";
+  deleted?: "true";
+  type?: "boolean" | "multivariant" | "remote_config";
+  limit?: string;
+  offset?: string;
+};
+
 /** The `OXTRAIL_GEOIP_DB` file in use. */
 export type GeoipDatabase = {
   database_type: string;
@@ -537,6 +612,57 @@ export const api = {
       "GET",
       `/api/projects/${project}/surveys/${id}/responses/${query(filters)}`,
     ),
+  /** Newest first; survey flags never show, archived ones only with `archived`. */
+  featureFlags: (project: string, filters: FlagListFilters) =>
+    request<CountedPage<FeatureFlag>>(
+      "GET",
+      `/api/projects/${project}/feature_flags/${query(filters)}`,
+    ),
+  /** The flag, deleted ones too. */
+  featureFlag: (project: string, id: string | number) =>
+    request<FeatureFlag>("GET", `/api/projects/${project}/feature_flags/${id}/`),
+  createFeatureFlag: (project: string, body: Record<string, unknown>) =>
+    request<FeatureFlag>("POST", `/api/projects/${project}/feature_flags/`, body),
+  /** With `version` and `original_flag`, a field someone else changed meanwhile answers 409. */
+  updateFeatureFlag: (project: string, id: number, body: Record<string, unknown>) =>
+    request<FeatureFlag>("PATCH", `/api/projects/${project}/feature_flags/${id}/`, body),
+  /** `enable` and `disable` answer 409 when `version` isn't the stored one. */
+  flagAction: (
+    project: string,
+    id: number,
+    action: "enable" | "disable" | "archive" | "unarchive",
+    version: number,
+  ) =>
+    request<FeatureFlag>("POST", `/api/projects/${project}/feature_flags/${id}/${action}/`, {
+      version,
+    }),
+  setConditionRollout: (
+    project: string,
+    id: number,
+    body: { condition_index: number; rollout_percentage: number | string; version: number },
+  ) =>
+    request<FeatureFlag>(
+      "POST",
+      `/api/projects/${project}/feature_flags/${id}/set_release_condition_rollout/`,
+      body,
+    ),
+  /** `variant_key` names the variant everyone gets; a boolean flag sends none. */
+  rollOutToEveryone: (
+    project: string,
+    id: number,
+    body: { version: number; variant_key?: string },
+  ) =>
+    request<FeatureFlag>(
+      "POST",
+      `/api/projects/${project}/feature_flags/${id}/roll_out_to_everyone/`,
+      body,
+    ),
+  /** The active flags whose conditions read this one. */
+  dependentFlags: (project: string, id: number) =>
+    request<{ id: number; key: string; name: string }[]>(
+      "GET",
+      `/api/projects/${project}/feature_flags/${id}/dependent_flags/`,
+    ),
   /** `events` and `console_log_filters` are JSON lists, as PostHog's list takes them. */
   recordings: (
     project: string,
@@ -602,10 +728,15 @@ export const api = {
       "GET",
       `/api/projects/${project}/event_definitions/${query({ limit: "500", exclude_hidden: "true" })}`,
     ),
-  propertyDefinitions: (project: string, type: "event" | "person") =>
+  /** A `group` type names its group type by `groupTypeIndex`. */
+  propertyDefinitions: (
+    project: string,
+    type: "event" | "person" | "group",
+    groupTypeIndex?: number,
+  ) =>
     request<OffsetPage<Definition>>(
       "GET",
-      `/api/projects/${project}/property_definitions/${query({ type, limit: "500", exclude_hidden: "true" })}`,
+      `/api/projects/${project}/property_definitions/${query({ type, group_type_index: groupTypeIndex?.toString(), limit: "500", exclude_hidden: "true" })}`,
     ),
   /** Runs one of PostHog's typed queries, such as a `TrendsQuery`. */
   query: <T>(project: string, body: Record<string, unknown>) =>

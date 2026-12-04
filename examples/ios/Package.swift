@@ -16,7 +16,7 @@ let package = Package(
             name: "ShopFeatures",
             dependencies: [
                 .product(name: "PostHog", package: "posthog-ios"),
-                .product(name: "Sentry", package: "sentry-cocoa"),
+                .product(name: "Sentry-Dynamic", package: "sentry-cocoa"),
             ]
         ),
         .executableTarget(name: "shop-runner", dependencies: ["ShopFeatures"]),

@@ -9,7 +9,7 @@ PostHog's MCP server or Convex's PostHog log streams at Oxtrail's address,
 and they work unchanged.
 
 > **Status:** early development. Events, persons, groups, trends, funnels, retention,
-> dashboards, web analytics, error issues (with source maps uploaded by PostHog's
+> dashboards, web analytics, error issues (with source maps and dSYMs uploaded by PostHog's
 > CLI), logs and web session replay work, in the dashboard and through PostHog's API. Feature flags are served to
 > every SDK and through PostHog's API and MCP tools, without dashboard screens yet; surveys reach the SDKs and their
 > results are in PostHog's API, with their dashboard screens to come.
@@ -98,12 +98,15 @@ docker compose start oxtrail
   request's patterns 4 KiB together, since the database compiles each again for every row it
   tests; PostHog has no such cap
   ([docs/compat](docs/compat/query.md#4-property-filters)).
-- **Source maps.** PostHog's CLI uploads them (below); each set is a file under
-  `OXTRAIL_DATA_DIR/symbol_sets/`, at most 100 MiB as PostHog takes, and all of them together
-  at most 10 GiB unless `OXTRAIL_SYMBOL_SETS_MAX_GB` says otherwise (past it, uploads are
-  refused). They stay until deleted in the project's Settings. Resolving errors against them
-  parses one map at a time (at most 64 MiB decompressed) and keeps 128 MiB of parsed maps in
-  memory ([docs/compat/errors.md](docs/compat/errors.md#6-resolving-javascript-frames)).
+- **Source maps and dSYMs.** PostHog's CLI uploads them (below); each set is a file under
+  `OXTRAIL_DATA_DIR/symbol_sets/`, at most 100 MiB as PostHog takes, and all of them together,
+  with the dSYMs' indexes, at most 10 GiB unless `OXTRAIL_SYMBOL_SETS_MAX_GB` says otherwise
+  (past it, uploads are refused). They stay until deleted in the project's Settings. Resolving
+  errors against them parses one map at a time (at most 64 MiB decompressed) and keeps 128 MiB of
+  parsed maps in memory ([docs/compat/errors.md](docs/compat/errors.md#6-resolving-javascript-frames));
+  a dSYM is indexed once, at upload, on one thread (at most 512 MiB decompressed, 1.5 GiB
+  extracted to disk while it runs, a 256 MiB index), and errors read the index from disk
+  ([docs/compat/errors.md](docs/compat/errors.md#dsym-limits)).
 - **Request memory.** Intake requests share 256 MiB for their bodies and what they decode to; past
   that, intake answers 503, which the SDKs retry. Sign-in runs Argon2 (19 MiB each) for 2 to 4
   requests at once, lets 32 more wait and answers 503 to the rest. The allocator keeps the memory
@@ -163,11 +166,11 @@ at a time.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `OXTRAIL_LISTEN` | `0.0.0.0:8000` | Address to listen on |
-| `OXTRAIL_DATA_DIR` | `data` | Directory of the database file, the spool of accepted events not yet stored, and uploaded source maps |
+| `OXTRAIL_DATA_DIR` | `data` | Directory of the database file, the spool of accepted events not yet stored, and uploaded source maps and dSYMs |
 | `OXTRAIL_ALLOW_REGISTRATION` | `false` | `true`: anyone may sign up, not only the first user, and sees every project |
 | `OXTRAIL_HTTPS` | `auto` | `auto`: browsers use HTTPS unless they reach Oxtrail at `localhost`, `127.0.0.1` or `[::1]`; `true` or `false` to say so |
 | `OXTRAIL_TRUSTED_PROXIES` | `auto` | How many proxies append to `X-Forwarded-For`; `auto`: one when the peer is on this machine or a private network, none otherwise |
-| `OXTRAIL_SYMBOL_SETS_MAX_GB` | `10` | GiB that uploaded source maps may take on disk, all projects together |
+| `OXTRAIL_SYMBOL_SETS_MAX_GB` | `10` | GiB that uploaded source maps and dSYMs, with the dSYMs' indexes, may take on disk, all projects together |
 | `OXTRAIL_GEOIP_DB` | unset | A MaxMind-format `.mmdb` file (GeoLite, GeoIP or DB-IP Lite, City or Country) events get their location from; none when unset |
 | `OXTRAIL_CONCURRENT_QUERIES` | half the cores, at most one per GiB of memory | Insight queries (trends, funnels, retention, web analytics, web vitals) that run at once; the rest wait in order up to 30 s, then answer 429. Keep it at most half the cores, or lists wait behind them |
 | `RUST_LOG` | `info` | Log filter |
@@ -186,6 +189,18 @@ POSTHOG_CLI_HOST=https://oxtrail.example.com POSTHOG_CLI_PROJECT_ID=<the project
 The project's number is in its Settings, a personal API key under Account → API keys. Build with
 source maps (Vite: `build.sourcemap`, `"hidden"` keeps them off the site), and serve the files the
 CLI rewrote: it injects each chunk's id, which posthog-js sends with the error.
+
+For an Apple app's errors (posthog-ios, sentry-cocoa) at their Swift function, file and line,
+upload each build's dSYMs the same way, before the build's errors arrive:
+
+```bash
+POSTHOG_CLI_HOST=https://oxtrail.example.com POSTHOG_CLI_PROJECT_ID=<the project's number> \
+  POSTHOG_CLI_API_KEY=phx_... npx @posthog/cli dsym upload --directory <folder of .dSYM bundles>
+```
+
+Xcode writes them with the archive (`DEBUG_INFORMATION_FORMAT = dwarf-with-dsym`); for a SwiftPM
+binary, `xcrun dsymutil <binary> -o <binary>.dSYM` makes one
+([docs/compat/errors.md](docs/compat/errors.md#7-resolving-apple-frames)).
 
 ## Sign-in
 
@@ -304,7 +319,12 @@ VITE_OXTRAIL_HOST=http://localhost:8000 VITE_OXTRAIL_TOKEN=phc_... vp -C example
 # ...or built for production, its source maps uploaded by PostHog's CLI (pinned in its devDependencies)
 vp -C examples/react build && POSTHOG_CLI_HOST=http://localhost:8000 POSTHOG_CLI_PROJECT_ID=1 \
   POSTHOG_CLI_API_KEY=phx_... vp -C examples/react exec posthog-cli sourcemap process --directory dist
-# posthog-ios, built for macOS (no simulator): the shop's features run once
+# posthog-ios, built for macOS (no simulator): the shop's features run once; its dSYM made and
+# uploaded first, so its errors resolve
+swift build --package-path examples/ios --product shop-runner && mkdir -p dsyms && xcrun dsymutil \
+  "$(swift build --package-path examples/ios --show-bin-path)/shop-runner" -o dsyms/shop-runner.dSYM && \
+  POSTHOG_CLI_HOST=http://localhost:8000 POSTHOG_CLI_PROJECT_ID=1 POSTHOG_CLI_API_KEY=phx_... \
+  vp -C examples/react exec posthog-cli dsym upload --directory "$PWD/dsyms"
 OXTRAIL_HOST=http://localhost:8000 OXTRAIL_TOKEN=phc_... swift run --package-path examples/ios shop-runner
 # posthog-android: the app's screen tapped through on the JVM by Robolectric (no emulator)
 cd examples/android && OXTRAIL_HOST=http://localhost:8000 OXTRAIL_TOKEN=phc_... ./gradlew :app:testDebugUnitTest
@@ -343,8 +363,8 @@ platform's Sentry SDK (sentry-cocoa, sentry-android, sentry_flutter, `@sentry/re
 which takes the DSN from the project's Settings (`SENTRY_DSN` for the runners, `-PsentryDsn=`,
 `--dart-define=SENTRY_DSN=`, `EXPO_PUBLIC_SENTRY_DSN`, `-sentryDsn`); without a DSN Sentry stays
 off. Each example, the React one too, gives Sentry PostHog's distinct ID as the user, so the two
-reports count one user; they land in one issue, except on iOS, whose Sentry frames need Apple
-symbolication, and in the Flutter runner, whose test harness hands posthog_flutter a longer chain
+reports count one user; they land in one issue (on iOS once shop-runner's dSYM is uploaded, as
+the iOS check does), except in the Flutter runner, whose test harness hands posthog_flutter a longer chain
 ([`docs/compat/errors.md`](docs/compat/errors.md#3-sentry-sdks)). On the Android emulator the
 DSN's host is `10.0.2.2:<port>`. The React Native example leaves out Sentry's Expo config plugin,
 and the workspace drops `@sentry/cli` (FSL-1.1-MIT) with a pnpm override, so no build tries to

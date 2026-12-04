@@ -232,7 +232,8 @@ export function changesOf(form: SurveyForm, survey: Survey): Record<string, unkn
   );
 }
 
-function same(a: unknown, b: unknown): boolean {
+/** Deep equality of JSON values; key order doesn't count. */
+export function same(a: unknown, b: unknown): boolean {
   if (a === b) return true;
   if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
   if (Array.isArray(a) !== Array.isArray(b)) return false;
