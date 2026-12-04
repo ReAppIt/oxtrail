@@ -417,12 +417,26 @@ fn to_event(
         _ => Vec::new(),
     };
     let debug_ids = debug_ids(event);
-    let mut list: Vec<Value> = values
-        .iter()
-        .rev()
-        .filter(|value| value.get("type").is_some() || value.get("value").is_some())
-        .map(|value| exception(value, &platform, &sdk, &debug_ids))
-        .collect();
+    let hermes = text("/contexts/react_native_context/js_engine").as_deref() == Some("hermes");
+    let read = |legacy: bool| -> Vec<Value> {
+        let reading = Reading {
+            event,
+            platform: &platform,
+            sdk: &sdk,
+            debug_ids: &debug_ids,
+            hermes,
+            legacy,
+        };
+        values
+            .iter()
+            .rev()
+            .filter(|value| value.get("type").is_some() || value.get("value").is_some())
+            .map(|value| exception(value, &reading))
+            .collect()
+    };
+    let mut list = read(false);
+    // The list the previous version made, for the fingerprint of issues it made (errors.md §1).
+    let previous = (platform == "cocoa" || hermes).then(|| Value::Array(read(true)));
     if list.is_empty() {
         // A message (`captureMessage`), as posthog-ios sends messages.
         let message = text("/logentry/formatted")
@@ -447,6 +461,10 @@ fn to_event(
     );
     let mut properties = Map::new();
     properties.insert("$exception_list".into(), Value::Array(list));
+    let images = macho_images(event);
+    if !images.is_empty() {
+        properties.insert("$debug_images".into(), Value::Array(images));
+    }
     properties.insert(
         "$exception_level".into(),
         json!(text("/level").unwrap_or_else(|| "error".to_owned())),
@@ -559,10 +577,11 @@ fn to_event(
         .and_then(|id| uuid::Uuid::parse_str(id).ok())
         .unwrap_or_else(uuid::Uuid::now_v7);
     let person = persons::prepare("$exception", &mut properties);
-    let exception = super::prepare_with(
+    let exception = super::prepare_full(
         "$exception",
         &mut properties,
         symbols.map(|symbols| (symbols, project_id)),
+        previous,
     );
     Some(NewEvent {
         uuid,
@@ -650,14 +669,21 @@ fn dart_gap(frame: &Value) -> Option<Value> {
     )
 }
 
+/// How one event's exceptions are read: as this version does, or as the previous one did (`legacy`).
+struct Reading<'a> {
+    event: &'a Value,
+    platform: &'a str,
+    sdk: &'a str,
+    debug_ids: &'a HashMap<String, String>,
+    /// React Native on Hermes, as Sentry's `react_native_context` says.
+    hermes: bool,
+    legacy: bool,
+}
+
 /// A Sentry exception value as a `$exception_list` item, its frames as the platform's PostHog SDK sends them.
-fn exception(
-    value: &Value,
-    platform: &str,
-    sdk: &str,
-    debug_ids: &HashMap<String, String>,
-) -> Value {
+fn exception(value: &Value, reading: &Reading) -> Value {
     let text = |key: &str| value.get(key).and_then(Value::as_str);
+    let (platform, sdk) = (reading.platform, reading.sdk);
     let node = platform == "node"
         || [
             "sentry.javascript.node",
@@ -667,11 +693,22 @@ fn exception(
         .iter()
         .any(|name| sdk.starts_with(name));
     let dart = sdk.starts_with("sentry.dart");
+    let mut kind = text("type").unwrap_or("Error");
+    let mut module = text("module");
+    let nserror = value.pointer("/mechanism/type").and_then(Value::as_str) == Some("NSError");
+    if !reading.legacy
+        && sdk == "sentry.cocoa"
+        && nserror
+        && let Some((bridged_module, name)) = bridged(kind)
+    {
+        kind = name;
+        module = Some(bridged_module);
+    }
     let mut item = json!({
-        "type": text("type").unwrap_or("Error"),
+        "type": kind,
         "value": text("value").unwrap_or_default(),
     });
-    if let Some(module) = text("module") {
+    if let Some(module) = module {
         item["module"] = json!(module);
     }
     if let Some(mechanism) = value.get("mechanism").and_then(Value::as_object) {
@@ -690,15 +727,20 @@ fn exception(
         }
         item["mechanism"] = Value::Object(kept);
     }
-    if let Some(frames) = value
+    let frames = value
         .pointer("/stacktrace/frames")
         .and_then(Value::as_array)
-    {
+        .or_else(|| {
+            (!reading.legacy && platform == "cocoa")
+                .then(|| thread_frames(reading.event, value.get("thread_id")))
+                .flatten()
+        });
+    if let Some(frames) = frames {
         let mut frames: Vec<Value> = frames
             .iter()
             .map(|frame| match dart_gap(frame) {
                 Some(gap) if dart => gap,
-                _ => self::frame(frame, platform, node, debug_ids),
+                _ => self::frame(frame, reading, node),
             })
             .collect();
         // posthog-js, posthog-node and posthog-react-native fold repeated cycles; Sentry's JavaScript SDKs don't.
@@ -710,19 +752,106 @@ fn exception(
     item
 }
 
-fn frame(
-    frame: &Value,
-    event_platform: &str,
-    node: bool,
-    debug_ids: &HashMap<String, String>,
-) -> Value {
+/// A Swift error bridged to `NSError`, typed by its domain (`ShopFeatures.PaymentError`): its module
+/// and type as posthog-ios writes them; `None` for a plain domain such as `NSURLErrorDomain`.
+fn bridged(kind: &str) -> Option<(&str, &str)> {
+    let (module, name) = kind.rsplit_once('.')?;
+    let segment = |part: &str| {
+        part.starts_with(|c: char| c.is_ascii_uppercase())
+            && part.chars().all(|c| c.is_alphanumeric() || c == '_')
+    };
+    (module.split('.').all(segment) && segment(name)).then_some((module, name))
+}
+
+/// The frames of the thread an exception happened on: its `thread_id`, else the current, else the crashed one.
+fn thread_frames<'a>(event: &'a Value, thread_id: Option<&Value>) -> Option<&'a Vec<Value>> {
+    let threads = event.pointer("/threads/values")?.as_array()?;
+    let frames = |thread: &'a Value| thread.pointer("/stacktrace/frames")?.as_array();
+    let pick = |test: &dyn Fn(&Value) -> bool| {
+        threads
+            .iter()
+            .filter(|thread| test(thread))
+            .find_map(frames)
+    };
+    let flag =
+        |key: &'static str| move |thread: &Value| thread.get(key) == Some(&Value::Bool(true));
+    thread_id
+        .and_then(|id| pick(&|thread: &Value| thread.get("id") == Some(id)))
+        .or_else(|| pick(&flag("current")))
+        .or_else(|| pick(&flag("crashed")))
+}
+
+/// Sentry's `debug_meta.images` of type `macho` as posthog-ios's `$debug_images`, debug ids uppercase.
+fn macho_images(event: &Value) -> Vec<Value> {
+    event
+        .pointer("/debug_meta/images")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|image| image.get("type").and_then(Value::as_str) == Some("macho"))
+        .take(super::apple::MAX_IMAGES)
+        .filter_map(|image| {
+            let mut kept = Map::new();
+            kept.insert("type".into(), json!("macho"));
+            let id = image.get("debug_id").and_then(Value::as_str)?;
+            kept.insert("debug_id".into(), json!(id.to_uppercase()));
+            for key in [
+                "image_addr",
+                "image_vmaddr",
+                "image_size",
+                "code_file",
+                "arch",
+            ] {
+                if let Some(field) = image.get(key).filter(|field| !field.is_null()) {
+                    kept.insert(key.into(), field.clone());
+                }
+            }
+            Some(Value::Object(kept))
+        })
+        .collect()
+}
+
+/// A cocoa frame with an address as posthog-ios's `apple` frame: its module is its image's file name.
+fn apple_frame(frame: &Value) -> Value {
+    let mut out = Map::new();
+    out.insert("platform".into(), json!("apple"));
+    for key in [
+        "instruction_addr",
+        "image_addr",
+        "symbol_addr",
+        "package",
+        "function",
+        "filename",
+        "lineno",
+        "colno",
+        "in_app",
+    ] {
+        if let Some(field) = frame.get(key).filter(|field| !field.is_null()) {
+            out.insert(key.into(), field.clone());
+        }
+    }
+    if let Some(package) = frame.get("package").and_then(Value::as_str) {
+        out.insert(
+            "module".into(),
+            json!(package.rsplit('/').next().unwrap_or(package)),
+        );
+    }
+    Value::Object(out)
+}
+
+fn frame(frame: &Value, reading: &Reading, node: bool) -> Value {
     let platform = frame
         .get("platform")
         .and_then(Value::as_str)
-        .unwrap_or(event_platform);
+        .unwrap_or(reading.platform);
+    if !reading.legacy && platform == "cocoa" && frame.get("instruction_addr").is_some() {
+        return apple_frame(frame);
+    }
+    let hermes = reading.hermes && !reading.legacy;
     let mut out = Map::new();
     let (posthog, js) = match platform {
         "javascript" if node => ("node:javascript", true),
+        "javascript" if hermes => ("hermes", true),
         "javascript" => ("web:javascript", true),
         "node" => ("node:javascript", true),
         "python" | "java" | "ruby" | "php" => (platform, false),
@@ -753,11 +882,11 @@ fn frame(
         out.insert("module".into(), module.clone());
     }
     // PostHog's CLI adopts a bundle's debug id as its chunk id, so a Sentry frame finds the same set.
-    if posthog == "web:javascript"
+    if matches!(posthog, "web:javascript" | "hermes")
         && let Some(id) = ["abs_path", "filename"]
             .iter()
             .filter_map(|key| frame.get(*key).and_then(Value::as_str))
-            .find_map(|file| debug_ids.get(file))
+            .find_map(|file| reading.debug_ids.get(file))
     {
         out.insert("chunk_id".into(), json!(id));
     }
@@ -893,6 +1022,7 @@ mod tests {
         let mut sent = posthog.to_vec();
         sent.insert(1, retry);
         let sentry = json!({ "event_id": "6b3a1f0c9d2e4a7b8c1d2e3f4a5b6c7f", "platform": "javascript",
+            "contexts": { "react_native_context": { "js_engine": "hermes" } },
             "exception": { "values": [{ "type": "Error", "value": "Payment provider unreachable",
                 "stacktrace": { "frames": sent } }] },
             "sdk": { "name": "sentry.javascript.react-native", "version": "8.36.0" } });
@@ -905,5 +1035,220 @@ mod tests {
         let mut android = sentry.clone();
         android["sdk"]["name"] = json!("sentry.java.android");
         assert_eq!(sentry_fingerprint(&android).1.as_array().unwrap().len(), 5);
+    }
+
+    fn stored(event: &Value) -> (crate::errors::ExceptionStep, Value) {
+        let event = to_event(
+            uuid::Uuid::nil(),
+            event,
+            &Value::Null,
+            &HeaderMap::new(),
+            None,
+            None,
+        )
+        .unwrap();
+        (
+            event.exception.unwrap(),
+            serde_json::from_str(&event.properties).unwrap(),
+        )
+    }
+
+    fn sha512(parts: &[&str]) -> String {
+        use sha2::{Digest, Sha512};
+        let mut hasher = Sha512::new();
+        for part in parts {
+            hasher.update(part.as_bytes());
+        }
+        crate::errors::hex(&hasher.finalize())
+    }
+
+    /// sentry-cocoa 9.35.0's `SentrySDK.capture(error:)` from the iOS example, as it arrived (paths cut).
+    fn cocoa_event() -> Value {
+        let runner = "/tmp/examples/ios/.build/out/Products/Debug/shop-runner";
+        json!({ "event_id": "6b3a1f0c9d2e4a7b8c1d2e3f4a5b6c80", "platform": "cocoa",
+            "sdk": { "name": "sentry.cocoa", "version": "9.35.0" },
+            "exception": { "values": [{ "value": "Payment provider unreachable (Code: 1)",
+                "type": "ShopFeatures.PaymentError",
+                "mechanism": { "type": "NSError", "description": "Payment provider unreachable",
+                    "meta": { "ns_error": { "code": 1, "domain": "ShopFeatures.PaymentError" } } } }] },
+            "threads": { "values": [
+                { "id": 1, "current": false, "crashed": false },
+                { "id": 0, "current": true, "crashed": false, "main": true, "stacktrace": { "frames": [
+                    { "package": "dyld", "instruction_addr": "0x000000018e554d7c", "image_addr": "0x000000018e523000", "in_app": false },
+                    { "package": runner, "instruction_addr": "0x00000001042d21c4", "image_addr": "0x00000001042d0000", "in_app": false },
+                    { "package": runner, "instruction_addr": "0x0000000104513ed0", "image_addr": "0x00000001042d0000", "in_app": false }] } }] },
+            "debug_meta": { "images": [
+                { "image_vmaddr": "0x0000000180487000", "debug_id": "d8104ed6-185e-3a2f-ad71-b91eddbe2598",
+                  "image_addr": "0x000000018e523000", "type": "macho", "image_size": 785540, "code_file": "dyld" },
+                { "image_vmaddr": "0x0000000100000000", "debug_id": "7919FB80-2CBF-3C96-A713-BA051885A568",
+                  "image_addr": "0x00000001042d0000", "type": "macho", "image_size": 2703360, "code_file": runner },
+                { "type": "sourcemap", "debug_id": "x", "code_file": "app.js" }] } })
+    }
+
+    /// §2 (a) and (d): the current thread's frames as posthog-ios's `apple` frames, the debug images
+    /// kept, and the Swift error's bridged domain read back as its module and type.
+    #[test]
+    fn a_sentry_cocoa_error_reads_like_posthog_ios() {
+        let (step, properties) = stored(&cocoa_event());
+        let item = &properties["$exception_list"][0];
+        assert_eq!(
+            (&item["type"], &item["module"]),
+            (&json!("PaymentError"), &json!("ShopFeatures"))
+        );
+        let frames = item["stacktrace"]["frames"].as_array().unwrap();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(
+            frames[0],
+            json!({ "platform": "apple", "module": "dyld", "package": "dyld", "in_app": false,
+                "instruction_addr": "0x000000018e554d7c", "image_addr": "0x000000018e523000" })
+        );
+        assert_eq!(frames[2]["module"], "shop-runner");
+        assert!(frames[2].get("function").is_none());
+        let images = properties["$debug_images"].as_array().unwrap();
+        assert_eq!(images.len(), 2);
+        assert_eq!(
+            images[0]["debug_id"],
+            "D8104ED6-185E-3A2F-AD71-B91EDDBE2598"
+        );
+        assert_eq!(images[1]["image_size"], 2703360);
+        assert_eq!(
+            step.fingerprint,
+            sha512(&[
+                "PaymentError",
+                "dyld +*",
+                "dyld",
+                "shop-runner +*",
+                "shop-runner",
+                "",
+                "swift",
+                "shop-runner +*",
+                "shop-runner",
+                "",
+                "swift"
+            ])
+        );
+        assert_eq!(
+            step.earlier,
+            [sha512(&[
+                "ShopFeatures.PaymentError",
+                "Payment provider unreachable (Code: #)"
+            ])],
+            "the previous version kept no stack"
+        );
+    }
+
+    #[test]
+    fn the_error_type_is_corrected_only_for_a_bridged_swift_error() {
+        let kind = |sdk: &str, mechanism: &str, kind: &str| {
+            let mut event = cocoa_event();
+            event["sdk"]["name"] = json!(sdk);
+            event["exception"]["values"][0]["mechanism"]["type"] = json!(mechanism);
+            event["exception"]["values"][0]["type"] = json!(kind);
+            let item = stored(&event).1["$exception_list"][0].clone();
+            (item["type"].clone(), item.get("module").cloned())
+        };
+        let swift = (json!("PaymentError"), Some(json!("ShopFeatures")));
+        assert_eq!(
+            kind("sentry.cocoa", "NSError", "ShopFeatures.PaymentError"),
+            swift
+        );
+        assert_eq!(
+            kind("sentry.cocoa", "NSError", "Shop.Features.PaymentError").1,
+            Some(json!("Shop.Features"))
+        );
+        let unchanged = |kind: &str| (json!(kind), None);
+        assert_eq!(
+            kind("sentry.cocoa", "NSError", "NSURLErrorDomain"),
+            unchanged("NSURLErrorDomain")
+        );
+        assert_eq!(
+            kind("sentry.cocoa", "NSError", "kCFErrorDomainCFNetwork.x"),
+            unchanged("kCFErrorDomainCFNetwork.x")
+        );
+        assert_eq!(
+            kind("sentry.cocoa", "mach", "ShopFeatures.PaymentError"),
+            unchanged("ShopFeatures.PaymentError")
+        );
+        assert_eq!(
+            kind(
+                "sentry.java.android",
+                "NSError",
+                "ShopFeatures.PaymentError"
+            ),
+            unchanged("ShopFeatures.PaymentError")
+        );
+    }
+
+    #[test]
+    fn the_stack_comes_from_the_exceptions_thread_then_the_current_then_the_crashed() {
+        let mut event = cocoa_event();
+        let frames = |count: usize| json!({ "frames": vec![json!({ "package": "x", "instruction_addr": "0x1" }); count] });
+        event["threads"]["values"] = json!([
+            { "id": 7, "crashed": true, "stacktrace": frames(1) },
+            { "id": 8, "current": true, "stacktrace": frames(2) },
+            { "id": 9, "stacktrace": frames(3) }]);
+        let count = |event: &Value| {
+            stored(event).1["$exception_list"][0]["stacktrace"]["frames"]
+                .as_array()
+                .map(Vec::len)
+        };
+        assert_eq!(count(&event), Some(2));
+        event["exception"]["values"][0]["thread_id"] = json!(9);
+        assert_eq!(count(&event), Some(3));
+        event["exception"]["values"][0]["thread_id"] = json!(5);
+        event["threads"]["values"][1]["current"] = json!(false);
+        assert_eq!(count(&event), Some(1));
+        event["exception"]["values"][0]["stacktrace"] = frames(4);
+        assert_eq!(count(&event), Some(4), "the exception's own stack first");
+        event["platform"] = json!("other");
+        event["exception"]["values"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("stacktrace");
+        assert_eq!(count(&event), None, "threads are read for cocoa only");
+    }
+
+    #[test]
+    fn debug_images_are_bounded() {
+        let mut event = cocoa_event();
+        let image = json!({ "type": "macho", "debug_id": "a", "image_addr": "0x1" });
+        event["debug_meta"]["images"] = json!(vec![image; super::super::apple::MAX_IMAGES + 1]);
+        let properties = stored(&event).1;
+        assert_eq!(
+            properties["$debug_images"].as_array().unwrap().len(),
+            super::super::apple::MAX_IMAGES
+        );
+    }
+
+    /// React Native on Hermes reads as posthog-react-native's `hermes` frames; the previous reading is kept
+    /// for the issues it made.
+    #[test]
+    fn a_sentry_hermes_event_reads_hermes_frames() {
+        let event = json!({ "event_id": "6b3a1f0c9d2e4a7b8c1d2e3f4a5b6c81", "platform": "javascript",
+            "sdk": { "name": "sentry.javascript.react-native", "version": "8.36.0" },
+            "contexts": { "react_native_context": { "js_engine": "hermes" } },
+            "debug_meta": { "images": [{ "type": "sourcemap", "code_file": "app:///index.android.bundle", "debug_id": "c0ffee" }] },
+            "exception": { "values": [{ "type": "Error", "value": "Payment provider unreachable",
+                "stacktrace": { "frames": [{ "filename": "app:///index.android.bundle", "function": "chargeCard",
+                    "lineno": 1, "colno": 1234, "in_app": true }] } }] } });
+        let (step, properties) = stored(&event);
+        let frame = &properties["$exception_list"][0]["stacktrace"]["frames"][0];
+        assert_eq!(
+            (&frame["platform"], &frame["chunk_id"]),
+            (&json!("hermes"), &json!("c0ffee"))
+        );
+        assert_eq!(
+            step.fingerprint,
+            sha512(&["Error", "index.android.bundle", "chargeCard", "javascript"])
+        );
+        assert_eq!(step.earlier, [sha512(&["Error", "chargeCard"])]);
+        let mut jsc = event.clone();
+        jsc["contexts"]["react_native_context"]["js_engine"] = json!("jsc");
+        let (step, properties) = stored(&jsc);
+        assert_eq!(
+            properties["$exception_list"][0]["stacktrace"]["frames"][0]["platform"],
+            "web:javascript"
+        );
+        assert!(step.earlier.is_empty());
     }
 }

@@ -16,28 +16,43 @@ PostHog's SDKs send `$exception` events with `$exception_list`: items `{type, va
   belongs to no issue. Types are cut to 255 bytes, values to 10,000.
 - Every frame counts, as in cymbal, which caps neither frames nor exceptions; the event's 1 MiB limit, checked
   before its frames are read, bounds them, and the written-back lists are deduplicated in one pass.
-- Browser frames that carry a `chunk_id` are resolved against the project's uploaded source maps first (§6).
-  Other frames are resolved as cymbal does without symbol files or source maps (Oxtrail fetches no scripts):
-  `web:javascript` keeps the URL's path as the source and the function as its name, except past column 300,
-  which reads as minified (name unresolved); `node:javascript` keeps the file name and `node_modules` frames are not
-  the app's; `java` keeps the class as module and the mangled name; `dart` keeps `abs_path`; `custom` its `lang` and
-  `module`; others their file and function.
+- Browser frames that carry a `chunk_id` are resolved against the project's uploaded source maps first (§6), and
+  `apple` frames against its dSYMs (§7). Other frames are resolved as cymbal does without symbol files or source
+  maps (Oxtrail fetches no scripts): `web:javascript` keeps the URL's path as the source and the function as its
+  name, except past column 300, which reads as minified (name unresolved); `node:javascript` keeps the file name and
+  `node_modules` frames are not the app's; `java` keeps the file as source, the class as module and the function as
+  mangled name (no resolved name, so the language counts); `hermes` keeps the bundle's file as source and the
+  function as mangled name, unresolved, at line 1; `apple` is cymbal's failure frame: the function as both names,
+  the file as source or else `<module> +<image_addr>`, the language from the file's extension (Swift without one),
+  not the app's in a system module; `dart` keeps `abs_path`; `custom` its `lang` and `module`; others their file
+  and function. Each frame's `raw_id` is cymbal's for its platform.
 - The fingerprint is the client's `$exception_fingerprint` when set (hashed with SHA-512 beyond 64 bytes), else
   PostHog's **V2**: SHA-512 hex over, per exception, its type (and its message when it has no stack trace, with
   quoted text as `'*'`, hex and ids as `*`, numbers as `#`, cut to 200 characters), then per frame its file name
   (no query, no directories, build hashes as `*`), module and resolved name (or mangled name and language). The
-  same browser `TypeError` from posthog-js and from Sentry's browser SDK gets the same fingerprint. One
-  deviation: frames whose function contains `sentryWrapped` (Sentry's event wrapper, which Sentry's own SDK strips
-  and posthog-js keeps) don't count, so an error both SDKs report lands in one issue.
+  same browser `TypeError` from posthog-js and from Sentry's browser SDK gets the same fingerprint. Two
+  deviations, so an error both SDKs report lands in one issue: frames whose function contains `sentryWrapped`
+  (Sentry's event wrapper, which Sentry's own SDK strips and posthog-js keeps) don't count; and an `apple` frame no
+  dSYM resolved whose image is Apple's (`package` under `/System/Library/` or `/usr/lib/`, or a module starting with
+  one of cymbal's system modules or `dyld`) counts its source and module only, not its function, which posthog-ios
+  sends and Sentry doesn't (rule (e) of §3's iOS pair).
+- **Earlier formulas.** Where this version reads frames differently from the one before it (`apple`, `java` and
+  `hermes` frames, and Sentry's Apple and Hermes events, §3), the event also gets the previous formula's
+  fingerprint. The writer then files it under the issue of its current fingerprint if the project has one, else
+  under the first earlier fingerprint that names an issue, newest formula first, and writes that fingerprint as
+  `$exception_fingerprint`; else it makes the issue under the current one. So an upgrade doesn't split issues: an
+  issue made before it keeps the events it would have got. Nothing stored is rewritten; formulas are code, not
+  columns.
 - Written back on the event: `$exception_types`, `$exception_values`, `$exception_sources` and
   `$exception_functions` (of the app's own frames), `$exception_handled`, `$exception_fingerprint`,
   `$exception_fingerprint_version` (`v2`), `$exception_release` (§5) and, once stored, `$exception_issue_id`. What
   clients send under those names is dropped.
 - **Resolution changes fingerprints, as in PostHog.** A resolved frame hashes its original file name and function
   (`App.tsx`, `chargeCard`) where an unresolved one hashed the bundle's name and the minified function. So once a
-  build's source maps are uploaded, its errors open new issues, and errors from before stay on the old ones; nothing
-  carries them over (PostHog's users merge such issues, which Oxtrail can't do yet). In return the new issues stay
-  the same across deploys, where minified names change with every build.
+  build's source maps (or dSYMs) are uploaded, its errors open new issues, and errors from before stay on the old
+  ones; nothing carries them over, and they can be merged (§2). In return the new issues stay the same
+  across deploys, where minified names change with every build. Frames are resolved once, at intake: upload
+  symbols at build time.
 
 ## 2. Issues
 
@@ -80,8 +95,10 @@ PostHog's SDKs send `$exception` events with `$exception_list`: items `{type, va
   Only `event` items are kept; every other type is accepted and dropped, so SDKs don't retry. Answer: `200
   {"id": "<event_id>"}`; 429 with `Retry-After: 10` when Oxtrail is busy.
 - An event becomes an `$exception`: `event_id` its uuid (and `$sentry_event_id`), its exceptions reversed to
-  outermost first, frames mapped to PostHog's platforms (`javascript` → `web:javascript`, or `node:javascript` for
-  Node SDKs, without the module; `python`, `java`, `ruby`, `php`, `dart` as they are; others `custom`), a message
+  outermost first, frames mapped to PostHog's platforms (`javascript` → `web:javascript`, `node:javascript` for
+  Node SDKs, without the module, or `hermes` when `contexts.react_native_context.js_engine` is `hermes`, as
+  posthog-react-native names them; `cocoa` frames with an `instruction_addr` → `apple`, below; `python`, `java`,
+  `ruby`, `php`, `dart` as they are; others `custom`), a message
   without exceptions as one `Message` item. `level` → `$exception_level`, `sdk` → `$lib`/`$lib_version`, the user's
   id, email or username → the distinct ID (NUL as U+FFFD, cut to 200 characters, as any distinct ID; else
   `sentry:<event_id>`, without a person), `request.url` →
@@ -102,9 +119,24 @@ PostHog's SDKs send `$exception` events with `$exception_list`: items `{type, va
   A JavaScript frame whose `abs_path` or `filename` is an image's `code_file` gets its `debug_id` as `chunk_id`.
   PostHog's CLI takes a script's debug id as its chunk id, so such frames resolve against the same upload (§6).
   Scripts without a debug id (PostHog's CLI injects only `_posthogChunkIds`, which Sentry's SDK doesn't read) stay
-  unresolved in Sentry's errors.
+  unresolved in Sentry's errors. A Hermes frame gets its chunk id the same way.
+- Apple (`sentry.cocoa`), as posthog-ios sends its errors, so that one error both report is one issue once the app's
+  dSYM is uploaded (deviations, each Oxtrail's; PostHog keeps Sentry's events apart):
+  - (a) An exception without a stack trace takes the frames of its thread: the one whose `id` is its `thread_id`,
+    else the `current` one, else the `crashed` one. A frame with an `instruction_addr` becomes posthog-ios's
+    `{platform: "apple", instruction_addr, image_addr, symbol_addr, package, module, function?, filename?, lineno?,
+    colno?, in_app}`, its module the file name of its `package`. `debug_meta.images` of type `macho` become
+    `$debug_images` (`debug_id` uppercased, as posthog-ios and the CLI write it; at most 1,000).
+  - (c) After resolution, the innermost frames are dropped while each is Sentry's own: its image is
+    `Sentry.framework`, `SentryPrivate.framework` or `SentryObjC`, or its name starts with `Sentry`, `-[Sentry`,
+    `+[Sentry` or Sentry's Swift module. sentry-cocoa's dynamic framework cuts them itself.
+  - (d) A Swift error bridged to `NSError` (mechanism `NSError`) is typed by its domain, `ShopFeatures.PaymentError`;
+    when that is two or more segments that each start with a capital letter, the last is the type and the rest
+    the module, as posthog-ios writes them. Plain domains (`NSURLErrorDomain`, `com.example.payments`) stay; a
+    generic type (`Wrapper<Swift.Int>`) still differs.
+  - (e) is the fingerprint's system-frame rule (§1).
 - Dropped: transactions, sessions, replays, profiles, logs, metrics, check-ins, feedback, attachments, breadcrumbs,
-  frame variables and addresses.
+  frame variables, and the addresses of frames other than Apple's.
 - The mobile pairs (`examples/`, each reporting one failure with PostHog's SDK and its platform's Sentry SDK):
   - posthog-android and sentry-android send the same Throwable's frames (class as module, method as function): one
     issue.
@@ -114,9 +146,11 @@ PostHog's SDKs send `$exception` events with `$exception_list`: items `{type, va
   - posthog_flutter and sentry_flutter build the same Dart frames from the same chain, and Sentry's gap frames become
     posthog_flutter's: one issue. Under `flutter test` they don't: test_api runs each test in `Chain.capture`,
     whose whole chain posthog_flutter reads, while Sentry reads the trace alone, so the headless runner gives two.
-  - sentry-cocoa's `capture(error:)` sends a Swift error with its NSError domain as the type and its stack,
-    unsymbolicated, under `threads`. Oxtrail reads only exception stack traces and doesn't symbolicate Apple frames,
-    so the report has no frames and lands in a different issue from posthog-ios's.
+  - posthog-ios and sentry-cocoa (`Sentry-Dynamic`): with shop-runner's dSYM uploaded (`dsymutil`, then
+    `posthog-cli dsym upload`), both stacks resolve to `dyld`'s frame, `main` and `Shop.checkOut()` (at
+    `Shop.swift:97` for posthog-ios, `:98` for Sentry; lines don't count): one issue. Without the dSYM they are two,
+    as posthog-ios sends function names and Sentry doesn't. With the static `Sentry` product, Sentry's own frames
+    sit above `checkOut` and resolve only if their DWARF reaches the app's dSYM, which SwiftPM's doesn't.
   - Users: each example gives Sentry PostHog's distinct ID as the user id, once the PostHog client has it and again
     after `identify`, so both reports belong to one person (Sentry's user id is a distinct ID like any other) and
     an issue counts one user. Without that, sentry-android and sentry-cocoa send an installation id and the
@@ -125,7 +159,7 @@ PostHog's SDKs send `$exception` events with `$exception_list`: items `{type, va
 ## 4. The API (`/api/projects/:id/error_tracking/…`, also under `/api/environments/`)
 
 Refusals answer 400 `{"type": "validation_error", "code", "detail", "attr"}` as DRF does, an unknown issue 404
-`{"code": "not_found"}`, and another project's issues are unknown. Bounds are in §7.
+`{"code": "not_found"}`, and another project's issues are unknown. Bounds are in §8.
 
 | Call | Body or query | Answer |
 |---|---|---|
@@ -265,8 +299,8 @@ as `$release_id`. Oxtrail resolves those frames at intake, before the fingerprin
   `$app_*` it lacks. The issue page shows it.
 - **Stack frame records** (`POST stack_frames/batch_get/ {raw_ids}` (at most 1,000) or `{symbol_set: <id or ref>}`
   → `{results: [{id, raw_id, created_at, contents, resolved, context, symbol_set_ref, release}]}`): one per resolved
-  frame, written by the writer with its event, replaced when the frame resolves differently. The issue page fetches
-  the context of the frames it shows through it. Oxtrail keeps records only of frames a set resolved.
+  frame, written by the writer once its event is stored, replaced when the frame resolves differently. The issue page
+  fetches the context of the frames it shows through it. Oxtrail keeps records only of frames a set resolved.
 - **Off the request threads, in bounds.** The token and project are checked before any frame is looked at.
   Resolution runs with the rest of the event's preparation, on the blocking threads that decode intake (intake.md
   §8). One thread parses maps, one at a time, from the stored file: at most 64 MiB decompressed (cymbal allows
@@ -278,19 +312,73 @@ as `$release_id`. Oxtrail resolves those frames at intake, before the fingerprin
   guards against private addresses. Oxtrail doesn't: it would make the server fetch addresses that anyone who can
   send an event chooses.
 
+## 7. Resolving Apple frames
+
+`posthog-cli dsym upload --directory <dir>` (from 0.20.0) uploads each dSYM it finds as a set whose `ref` is the
+binary's UUID, uppercase: the `debug_id` posthog-ios sends in `$debug_images`. Make the dSYM in the build
+(`dsymutil <binary> -o <name>.dSYM`; Xcode's archive makes one), then upload it before the app's errors arrive.
+
+- **At upload.** Finishing a dSYM set queues its index: one thread reads the set's container, the ZIP's `dwarf`
+  member, the Mach-O slice whose UUID is the `ref` (else arm64's, else the first) and its DWARF (gimli and
+  object), and writes a file of address ranges, locations, functions and names beside the set,
+  `<set id>.index`, for every function and inlined call. Where DWARF has no function, the symbol table's covers up
+  to the next symbol. A set that can't be read gets `failure_reason: "Invalid debug file: <why>"`, which the
+  Settings list and `GET symbol_sets/` show, and isn't read again until it is uploaded anew; an index is built
+  once per upload, and kept across restarts.
+- **At intake.** `apple` frames of a raw stack trace (posthog-ios's, and Sentry's after §3) are resolved before the
+  fingerprint, as cymbal does: the frame's image is the `$debug_images` entry whose `image_addr` the frame names,
+  else the one whose range holds its `instruction_addr`; the set is the project's whose `ref` is that image's
+  `debug_id`; the address looked up is `instruction_addr - image_addr - 1`, by binary search in the index, which
+  is read with positioned reads, not loaded. A frame becomes one frame per inline level, outermost first:
+  `resolved_name` the function's qualified name with Swift's labels (`Shop.checkOut()`, `Shop.pay(amount:for:)`;
+  C's bare name), `mangled_name` its linkage name, `source` the file's name and `line`, `lang` from the file,
+  `in_app` false in Apple's code (§1). Each gets a stack frame record (§6) under the set, without context.
+- **When it can't**, the frame is cymbal's failure frame (§1) with `resolve_failure`: `No matching debug image
+  found for frame`, `No dSYM uploaded for debug_id: <id>`, `Failed to parse dSYM: <why>`, `Symbol not found at
+  address: <address>`, `The dSYM for debug_id <id> is still being read` (the build outlasted the budget below),
+  `Resolution ran out of time`, `Invalid address format: …`. The event is always stored. Resolved frames that would
+  take it past 7/8 of 1 MiB leave it raw, as in §6. The release is found as in §6, from the sets used.
+- Not read: Sentry's `/Sentry/` source paths for rule (c) (an index keeps file names, not paths), references
+  between DWARF units (`DW_FORM_ref_addr` to another unit, as C++'s uniqued types use; the function's own name
+  stays), Swift labels the mangling abbreviates (the DWARF parameter names are used), and source context.
+
+### dSYM limits
+
+Every bound of the upload is checked while the file is read, so a set built to lie about its sizes costs at most
+these; the event's are checked before any lookup. Both are Oxtrail's, except where cymbal's is named.
+
+| What | Bound | Past it |
+|---|---|---|
+| A set's upload | 100 MiB (§5) | 400 `file_too_large` |
+| A dSYM set decompressed | 512 MiB (cymbal's) | the set's `failure_reason` |
+| The extracted debug file, on disk while the build runs | 1.5 GiB (cymbal's) | `failure_reason` |
+| ZIP entries before the `dwarf` member | 10,000 | `failure_reason` |
+| One index | 256 MiB | `failure_reason` |
+| Address ranges, locations in one build | 16,777,216, 4,194,304 | `failure_reason` |
+| Ranges of one debugging entry | 100,000 | `failure_reason` |
+| Addresses in an image | below 4 GiB | `failure_reason` |
+| One build | 600 s | `failure_reason` |
+| Inline levels of one address | 64 | the innermost 64 kept |
+| Hops along a function's specification and origin | 8 | the name found so far |
+| One name or path | 4,096 bytes | cut |
+| Sets and indexes on disk, all projects | `OXTRAIL_SYMBOL_SETS_MAX_GB` (10) | 400 `storage_full` at start; an index that would pass it: `failure_reason` |
+| `$debug_images` read | the first 1,000 | later images aren't found |
+| Apple frames resolved, one event | 1,000 | `Frames past the first 1000 of an event aren't resolved` |
+| Debug ids looked up, one event | 1,000 | not looked up |
+| One event's resolution, with every wait | 2 s, the request's (§6) | failure frames |
+| A debug id without a set | looked up again after 60 s, or at once when it is uploaded | |
+| Builds queued | 64, built one at a time | built when an event next needs it |
+| Indexes open | 256, least recently used closed | |
+
 Not yet: Node (`node:javascript` frames with a `chunk_id`, the same resolution), Hermes (`hermes upload`; frames
 resolve by `chunk_id` at line 1, the column the bytecode offset, through the map's `x_hermes_function_offsets`),
 ProGuard and R8 (`proguard upload --map-id`; `java` frames with `map_id`, where one frame can become several
-inlined ones), Apple dSYM and ELF (`dsym upload`, `symbol-sets upload`; frames find their image in
-`$debug_images` by address, then the set by its `debug_id`), obfuscated Flutter (`native` frames with
-`$debug_images`), Flutter web (dart2js names); those sets are stored and listed already, but not used. Also not yet:
-assigning, merging and splitting issues (`issues/:id/assign/`, `merge/`, `split/`, `issues/bulk/`,
-`fingerprints/`, the `?fingerprint=` redirect), release-aware resolving (`resolved_until: new_release`,
-`latest_release` kept on the issue), `ErrorTrackingQuery` and `ErrorTrackingReleasesQuery` on `/query/`, the
-deprecated single-chunk upload endpoints, `GET stack_frames/` and `stack_frames/:id/`, and cleaning up sets by
-`last_used`.
+inlined ones), ELF (`symbol-sets upload`), obfuscated Flutter (`native` frames with `$debug_images`), Flutter web
+(dart2js names); those sets are stored and listed already, but not used. Also not yet: `ErrorTrackingQuery`
+and `ErrorTrackingReleasesQuery` on `/query/`, the deprecated single-chunk upload endpoints, `GET stack_frames/` and
+`stack_frames/:id/`, and cleaning up sets by `last_used`.
 
-## 7. Limits
+## 8. Limits
 
 Past a bound a request answers 400 with a `detail` naming the number and the bound; a page size past its bound is cut
 to it. Every bound is tested at its value and one past it in `tests/errors.rs`.

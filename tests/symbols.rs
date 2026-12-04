@@ -768,3 +768,740 @@ async fn an_event_resolution_would_oversize_keeps_its_raw_frames() {
     assert_eq!(stack["type"], "raw");
     assert_eq!(stack["frames"].as_array().unwrap().len(), 3_000);
 }
+
+/// `tests/fixtures/dsym/shop.dwarf`, the DWARF file of the fixture's dSYM, and its UUID.
+const DWARF: &[u8] = include_bytes!("fixtures/dsym/shop.dwarf");
+const UUID: &str = "CC0BB073-860F-37F7-8D88-5CA66DD237DA";
+/// Where the fixture's image is loaded in these tests' events.
+const IMAGE: u64 = 0x1_0400_0000;
+
+/// A dSYM set as `dsym upload` makes one: the DWARF file deflated as `dwarf` in a ZIP, in a container.
+fn dsym(dwarf: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut encoder =
+        flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(dwarf).unwrap();
+    let deflated = encoder.finish().unwrap();
+    let mut crc = flate2::Crc::new();
+    crc.update(dwarf);
+    let mut zip = b"PK\x03\x04".to_vec();
+    for half in [20u16, 0, 8, 0, 0] {
+        zip.extend(half.to_le_bytes());
+    }
+    for word in [crc.sum(), deflated.len() as u32, dwarf.len() as u32] {
+        zip.extend(word.to_le_bytes());
+    }
+    zip.extend(5u16.to_le_bytes());
+    zip.extend(0u16.to_le_bytes());
+    zip.extend(b"dwarf");
+    zip.extend(deflated);
+    write_symbol_data(posthog_symbol_data::AppleDsym { data: zip }).unwrap()
+}
+
+fn hex(address: u64) -> String {
+    format!("{address:#018x}")
+}
+
+/// posthog-ios 4.2.1's frames of the fixture's `checkOut`, called from `main` (the example's shape).
+fn ios_frames(module: &str) -> Value {
+    json!([
+        { "platform": "apple", "module": "dyld", "package": "/usr/lib/dyld", "function": "start",
+          "image_addr": "0x000000018e523000", "symbol_addr": "0x000000018e553380",
+          "instruction_addr": "0x000000018e554d7c", "in_app": false },
+        { "platform": "apple", "module": module, "package": format!("/tmp/Shop.app/{module}"),
+          "function": "main", "image_addr": hex(IMAGE), "instruction_addr": hex(IMAGE + 0x760), "in_app": true },
+        { "platform": "apple", "module": module, "package": format!("/tmp/Shop.app/{module}"),
+          "function": "$s11ShopFixture0A0O8checkOutyS2iFZ", "image_addr": hex(IMAGE),
+          "instruction_addr": hex(IMAGE + 0x90c), "in_app": true },
+    ])
+}
+
+fn ios_properties(frames: Value) -> Value {
+    json!({ "$lib": "posthog-ios", "$lib_version": "4.2.1",
+        "$exception_list": [{ "type": "PaymentError", "module": "ShopFixture", "thread_id": 259,
+            "value": "Payment provider unreachable",
+            "mechanism": { "type": "generic", "handled": true, "synthetic": true },
+            "stacktrace": { "type": "raw", "frames": frames } }],
+        "$debug_images": [{ "debug_id": UUID, "image_addr": hex(IMAGE), "image_vmaddr": "0x0000000100000000",
+            "image_size": 16384, "type": "macho" }] })
+}
+
+/// sentry-cocoa 9.35.0's `capture(error:)` of the same error: the stack in `threads`, no names.
+fn sentry_cocoa(event_id: &str, debug_id: &str) -> Value {
+    let shop = "/tmp/Shop.app/shop";
+    json!({ "event_id": event_id, "platform": "cocoa", "level": "error",
+        "sdk": { "name": "sentry.cocoa", "version": "9.35.0" },
+        "exception": { "values": [{ "type": "ShopFixture.PaymentError", "value": "Payment provider unreachable (Code: 1)",
+            "mechanism": { "type": "NSError", "meta": { "ns_error": { "code": 1, "domain": "ShopFixture.PaymentError" } } } }] },
+        "threads": { "values": [{ "id": 0, "current": true, "crashed": false, "stacktrace": { "frames": [
+            { "package": "dyld", "instruction_addr": "0x000000018e554d7c", "image_addr": "0x000000018e523000", "in_app": false },
+            { "package": shop, "instruction_addr": hex(IMAGE + 0x760), "image_addr": hex(IMAGE), "in_app": false },
+            { "package": shop, "instruction_addr": hex(IMAGE + 0x930), "image_addr": hex(IMAGE), "in_app": false }] } }] },
+        "debug_meta": { "images": [
+            { "type": "macho", "debug_id": "D8104ED6-185E-3A2F-AD71-B91EDDBE2598", "image_addr": "0x000000018e523000",
+              "image_size": 785540, "code_file": "dyld" },
+            { "type": "macho", "debug_id": debug_id, "image_addr": hex(IMAGE), "image_size": 16384, "code_file": shop }] } })
+}
+
+impl Setup {
+    /// Sends one `$exception` with `properties` under `token`; returns its stored properties.
+    async fn exception(&self, token: &str, properties: Value) -> Value {
+        let uuid = uuid::Uuid::now_v7();
+        let body = json!({ "api_key": token, "batch": [{
+            "event": "$exception", "distinct_id": "ann", "uuid": uuid, "properties": properties }] });
+        let (_, status, _) = self.send(Method::POST, "/batch/", &[], Some(body)).await;
+        assert_eq!(status, StatusCode::OK);
+        self.stored(uuid).await
+    }
+
+    async fn sentry(&self, event: Value) -> Value {
+        let uuid = uuid::Uuid::parse_str(event["event_id"].as_str().unwrap()).unwrap();
+        let path = format!("/api/{}/store/?sentry_key={}", self.number, self.token);
+        let (_, status, _) = self.send(Method::POST, &path, &[], Some(event)).await;
+        assert_eq!(status, StatusCode::OK);
+        self.stored(uuid).await
+    }
+
+    /// The set once its index is built or its build failed (the build runs after the upload answers).
+    async fn built(&self, id: &str) -> oxtrail::models::ErrorSymbolSet {
+        let id = uuid::Uuid::parse_str(id).unwrap();
+        let mut db = self.db.clone();
+        for _ in 0..3_000 {
+            let set = oxtrail::models::ErrorSymbolSet::filter_by_id(id)
+                .first()
+                .exec(&mut db)
+                .await
+                .unwrap()
+                .unwrap();
+            if set.index_size.is_some() || set.failure_reason.is_some() {
+                return set;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the index was never built");
+    }
+
+    /// The records `batch_get` answers for `body`, once there are `count`: they are written after their event.
+    async fn records(&self, body: Value, count: usize) -> Vec<Value> {
+        let mut results = Vec::new();
+        for _ in 0..200 {
+            let (status, records) = self
+                .cli(
+                    Method::POST,
+                    "error_tracking/stack_frames/batch_get",
+                    Some(body.clone()),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{records}");
+            results = records["results"].as_array().cloned().unwrap_or_default();
+            if results.len() >= count {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        results
+    }
+
+    fn index_files(&self) -> Vec<String> {
+        let mut found = Vec::new();
+        for project in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            for file in std::fs::read_dir(project.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let name = file.file_name().into_string().unwrap();
+                if name.contains(".index") {
+                    found.push(name);
+                }
+            }
+        }
+        found
+    }
+}
+
+fn frames(properties: &Value) -> &Vec<Value> {
+    properties["$exception_list"][0]["stacktrace"]["frames"]
+        .as_array()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn apple_frames_resolve_against_an_uploaded_dsym() {
+    let setup = Setup::new(1 << 30).await;
+    let bytes = dsym(DWARF);
+    let id = setup.upload(UUID, &bytes, "hash-1", true).await;
+    let set = setup.built(&id).await;
+    assert_eq!(set.failure_reason, None);
+    let index = set.index_size.unwrap();
+    assert!(index > 0);
+    assert_eq!(setup.index_files(), [format!("{id}.index")]);
+
+    let mut ios = ios_frames("shop");
+    ios.as_array_mut()
+        .unwrap()
+        .push(json!({ "platform": "apple", "module": "shop",
+        "image_addr": hex(IMAGE), "instruction_addr": hex(IMAGE + 0xa48), "in_app": true }));
+    let properties = setup.exception(&setup.token, ios_properties(ios)).await;
+    let stack = &properties["$exception_list"][0]["stacktrace"];
+    assert_eq!(stack["type"], "resolved");
+    let resolved = frames(&properties);
+    let names: Vec<(&str, &str, u64)> = resolved
+        .iter()
+        .map(|frame| {
+            (
+                frame["resolved_name"].as_str().unwrap_or("-"),
+                frame["source"].as_str().unwrap_or("-"),
+                frame["line"].as_u64().unwrap_or(0),
+            )
+        })
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("start", "dyld +0x000000018e523000", 0),
+            ("main", "Shop.swift", 16),
+            ("Shop.checkOut(_:)", "Shop.swift", 4),
+            ("fee", "fee.c", 7),
+            ("surcharge", "fee.c", 2),
+        ]
+    );
+    assert_eq!(
+        resolved[0]["resolve_failure"],
+        "No matching debug image found for frame"
+    );
+    assert_eq!(
+        resolved[2]["mangled_name"],
+        "$s11ShopFixture0A0O8checkOutyS2iFZ"
+    );
+    assert_eq!(
+        (&resolved[2]["lang"], &resolved[2]["module"]),
+        (&json!("swift"), &json!("shop"))
+    );
+    assert_eq!(
+        (&resolved[3]["lang"], &resolved[2]["resolved"]),
+        (&json!("c"), &json!(true))
+    );
+    let ids: Vec<&str> = resolved
+        .iter()
+        .map(|frame| frame["raw_id"].as_str().unwrap())
+        .collect();
+    assert!(ids[3].ends_with("/0") && ids[4].ends_with("/1"));
+    assert_eq!(
+        ids[3].split('/').next(),
+        ids[4].split('/').next(),
+        "one raw frame, two levels"
+    );
+    assert_eq!(
+        properties["$exception_functions"],
+        json!(["main", "Shop.checkOut(_:)", "fee", "surcharge"])
+    );
+    let records = setup.records(json!({ "raw_ids": ids }), 4).await;
+    assert_eq!(records.len(), 4, "a record per resolved level");
+
+    // A return address is looked up one byte back: the call ending `fee` at 0xa58 is `fee`'s, not `legacyFee`'s.
+    let boundary = json!([{ "platform": "apple", "module": "shop", "image_addr": hex(IMAGE),
+        "instruction_addr": hex(IMAGE + 0xa58), "in_app": true }]);
+    let properties = setup
+        .exception(&setup.token, ios_properties(boundary))
+        .await;
+    assert_eq!(frames(&properties)[0]["resolved_name"], "fee");
+
+    // Deleting the set deletes its index; later events fall back to cymbal's failure frame.
+    let (status, _) = setup
+        .cli(
+            Method::DELETE,
+            &format!("error_tracking/symbol_sets/{id}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(setup.index_files().is_empty());
+    let properties = setup
+        .exception(&setup.token, ios_properties(ios_frames("shop")))
+        .await;
+    assert_eq!(
+        frames(&properties)[2]["resolve_failure"],
+        format!("No dSYM uploaded for debug_id: {UUID}")
+    );
+    assert_eq!(
+        frames(&properties)[2]["resolved_name"],
+        "$s11ShopFixture0A0O8checkOutyS2iFZ"
+    );
+}
+
+/// One event's records are written in statements of 100: every resolved level of 212 frames is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_events_records_past_one_statement_are_all_kept() {
+    let setup = Setup::new(1 << 30).await;
+    let id = setup.upload(UUID, &dsym(DWARF), "hash-1", true).await;
+    setup.built(&id).await;
+    let stack: Vec<Value> = (0x724..=0xa70)
+        .step_by(4)
+        .map(|offset| {
+            json!({ "platform": "apple", "module": "shop", "image_addr": hex(IMAGE),
+            "instruction_addr": hex(IMAGE + offset), "in_app": true })
+        })
+        .collect();
+    let properties = setup
+        .exception(&setup.token, ios_properties(json!(stack)))
+        .await;
+    let resolved = frames(&properties)
+        .iter()
+        .filter(|frame| frame["resolved"] == true)
+        .count();
+    assert!(resolved > 200, "{resolved} resolved levels");
+    let records = setup.records(json!({ "symbol_set": id }), resolved).await;
+    assert_eq!(records.len(), resolved);
+}
+
+/// The iOS example's pair: posthog-ios and sentry-cocoa report one error; with the dSYM they are one issue, and
+/// Sentry's `release` names the event's release and the issue's latest one, as a stack in `threads` resolves.
+#[tokio::test(flavor = "multi_thread")]
+async fn posthog_ios_and_sentry_cocoa_share_an_issue_with_the_dsym() {
+    let without = Setup::new(1 << 30).await;
+    let ios = without
+        .exception(&without.token, ios_properties(ios_frames("shop")))
+        .await;
+    let sentry = without
+        .sentry(sentry_cocoa("6b3a1f0c9d2e4a7b8c1d2e3f4a5b6c90", UUID))
+        .await;
+    assert_ne!(ios["$exception_issue_id"], sentry["$exception_issue_id"]);
+
+    let setup = Setup::new(1 << 30).await;
+    let id = setup.upload(UUID, &dsym(DWARF), "hash-1", true).await;
+    assert_eq!(setup.built(&id).await.failure_reason, None);
+    let (status, release) = setup
+        .cli(
+            Method::POST,
+            "error_tracking/releases",
+            Some(json!({ "version": "1.2", "project": "shop" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{release}");
+    let mut released = sentry_cocoa("6b3a1f0c9d2e4a7b8c1d2e3f4a5b6c91", &UUID.to_lowercase());
+    released["release"] = json!("shop@1.2");
+    let ios = setup
+        .exception(&setup.token, ios_properties(ios_frames("shop")))
+        .await;
+    let sentry = setup.sentry(released).await;
+    assert_eq!(
+        ios["$exception_fingerprint"],
+        sentry["$exception_fingerprint"]
+    );
+    assert_eq!(ios["$exception_issue_id"], sentry["$exception_issue_id"]);
+    let named = |properties: &Value| -> Vec<Value> {
+        frames(properties)
+            .iter()
+            .map(|frame| frame["resolved_name"].clone())
+            .collect()
+    };
+    assert_eq!(
+        named(&sentry)[1..],
+        [json!("main"), json!("Shop.checkOut(_:)")]
+    );
+    assert_eq!(sentry["$exception_types"], json!(["PaymentError"]));
+    assert_eq!(sentry["$debug_images"][1]["debug_id"], UUID);
+    assert_eq!(
+        frames(&sentry)[0]["resolve_failure"],
+        "No dSYM uploaded for debug_id: D8104ED6-185E-3A2F-AD71-B91EDDBE2598"
+    );
+    assert_eq!(
+        (&sentry["$app_namespace"], &sentry["$app_version"]),
+        (&json!("shop"), &json!("1.2"))
+    );
+    assert_eq!(sentry["$exception_release"]["id"], release["id"]);
+    let issue = sentry["$exception_issue_id"].as_str().unwrap();
+    let (_, issue) = setup
+        .cli(
+            Method::GET,
+            &format!("error_tracking/issues/{issue}/"),
+            None,
+        )
+        .await;
+    assert_eq!(issue["latest_release"]["id"], release["id"]);
+}
+
+/// A project's dSYM never resolves another project's frames, under the same debug id.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dsym_resolves_only_its_own_projects_frames() {
+    let setup = Setup::new(1 << 30).await;
+    let id = setup.upload(UUID, &dsym(DWARF), "hash-1", true).await;
+    setup.built(&id).await;
+    let (_, other) = setup
+        .dashboard(
+            Method::POST,
+            "/api/projects/",
+            Some(json!({ "name": "Other" })),
+        )
+        .await;
+    let other = other["api_token"].as_str().unwrap().to_owned();
+    let theirs = setup
+        .exception(&other, ios_properties(ios_frames("shop")))
+        .await;
+    assert_eq!(
+        frames(&theirs)[2]["resolve_failure"],
+        format!("No dSYM uploaded for debug_id: {UUID}")
+    );
+    let ours = setup
+        .exception(&setup.token, ios_properties(ios_frames("shop")))
+        .await;
+    assert_eq!(frames(&ours)[2]["resolved_name"], "Shop.checkOut(_:)");
+    assert_ne!(theirs["$exception_issue_id"], ours["$exception_issue_id"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_dsym_is_marked_and_another_kind_of_set_is_left_alone() {
+    let setup = Setup::new(1 << 30).await;
+    let mut damaged = DWARF.to_vec();
+    damaged[..4].copy_from_slice(b"\0\0\0\0");
+    let id = setup.upload(UUID, &dsym(&damaged), "hash-1", true).await;
+    let set = setup.built(&id).await;
+    assert_eq!(
+        set.failure_reason.as_deref(),
+        Some("Invalid debug file: Unknown file magic")
+    );
+    assert!(setup.index_files().is_empty());
+    let properties = setup
+        .exception(&setup.token, ios_properties(ios_frames("shop")))
+        .await;
+    assert_eq!(
+        frames(&properties)[2]["resolve_failure"],
+        "Failed to parse dSYM: Invalid debug file: Unknown file magic"
+    );
+
+    // A source map uploaded under an Apple debug id: the frame fails, the set keeps no failure.
+    let other = "0A1B2C3D-0000-4000-8000-000000000001";
+    let id = setup.upload(other, &container(CHUNK), "hash-2", true).await;
+    let mut properties = ios_properties(ios_frames("shop"));
+    properties["$debug_images"][0]["debug_id"] = json!(other);
+    let properties = setup.exception(&setup.token, properties).await;
+    assert_eq!(
+        frames(&properties)[2]["resolve_failure"],
+        "Failed to parse dSYM: Symbol set type 2 isn't a dSYM"
+    );
+    let mut db = setup.db.clone();
+    let set = oxtrail::models::ErrorSymbolSet::filter_by_id(uuid::Uuid::parse_str(&id).unwrap())
+        .first()
+        .exec(&mut db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(set.failure_reason, None);
+}
+
+/// The index counts toward `OXTRAIL_SYMBOL_SETS_MAX_GB`: a dSYM that fits and whose index wouldn't fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_past_the_storage_bound_is_not_kept() {
+    let bytes = dsym(DWARF);
+    let setup = Setup::new(bytes.len() as u64 + 16).await;
+    let id = setup.upload(UUID, &bytes, "hash-1", true).await;
+    let reason = setup.built(&id).await.failure_reason.unwrap();
+    assert!(
+        reason.starts_with("Invalid debug file: its index of ")
+            && reason.ends_with(" bytes would take symbol sets past OXTRAIL_SYMBOL_SETS_MAX_GB"),
+        "{reason}"
+    );
+    assert!(setup.index_files().is_empty());
+}
+
+/// Earlier formulas (errors.md §1): an issue the previous version made keeps the events it would have
+/// got, under its fingerprint; once the current fingerprint names an issue, that one wins.
+#[tokio::test(flavor = "multi_thread")]
+async fn issues_of_the_previous_formula_keep_their_events() {
+    let setup = Setup::new(1 << 30).await;
+    let mut db = setup.db.clone();
+    let project = oxtrail::models::Project::filter_by_api_token(&setup.token)
+        .first()
+        .exec(&mut db)
+        .await
+        .unwrap()
+        .unwrap();
+    let issue = |fingerprint: &str| oxtrail::errors::ExceptionStep {
+        fingerprint: fingerprint.to_owned(),
+        name: "PaymentError".to_owned(),
+        description: String::new(),
+        severity: None,
+        release: None,
+        frames: Vec::new(),
+        earlier: Vec::new(),
+    };
+    let link = |fingerprint: String| {
+        let mut db = setup.db.clone();
+        async move {
+            match oxtrail::errors::store::link(&mut db, project.id, &issue(&fingerprint), 0, 0)
+                .await
+                .unwrap()
+            {
+                oxtrail::errors::store::Linked::Issue(id) => id.to_string(),
+                oxtrail::errors::store::Linked::Suppressed => unreachable!(),
+            }
+        }
+    };
+    let previous = sha512(&[
+        "PaymentError",
+        "dyld",
+        "start",
+        "shop",
+        "main",
+        "shop",
+        "$s11ShopFixture0A0O8checkOutyS2iFZ",
+    ]);
+    let old = link(previous.clone()).await;
+    let first = setup
+        .exception(&setup.token, ios_properties(ios_frames("shop")))
+        .await;
+    assert_eq!(first["$exception_fingerprint"], previous);
+    assert_eq!(first["$exception_issue_id"], old);
+
+    let (_, other) = setup
+        .dashboard(
+            Method::POST,
+            "/api/projects/",
+            Some(json!({ "name": "Other" })),
+        )
+        .await;
+    let fresh = setup
+        .exception(
+            other["api_token"].as_str().unwrap(),
+            ios_properties(ios_frames("shop")),
+        )
+        .await;
+    let current = fresh["$exception_fingerprint"].as_str().unwrap().to_owned();
+    assert_ne!(current, previous);
+
+    let new = link(current.clone()).await;
+    let later = setup
+        .exception(&setup.token, ios_properties(ios_frames("shop")))
+        .await;
+    assert_eq!(
+        (
+            &later["$exception_fingerprint"],
+            &later["$exception_issue_id"]
+        ),
+        (&json!(current), &json!(new))
+    );
+}
+
+/// An issue found through an earlier formula takes its events as one found directly does (errors.md §2) and gains no
+/// fingerprint; merged with the current formula's issue and split from it again, each keeps its fingerprints' events.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_earlier_formulas_issue_reopens_merges_and_splits_as_any() {
+    let setup = Setup::new(1 << 30).await;
+    let project = oxtrail::models::Project::filter_by_api_token(&setup.token)
+        .first()
+        .exec(&mut setup.db.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let api = async |method: Method, path: &str, body: Option<Value>| {
+        let path = format!("/api/projects/{}/error_tracking/{path}", setup.number);
+        let (status, answer) = setup.dashboard(method, &path, body).await;
+        assert!(status.is_success(), "{path}: {status} {answer}");
+        answer
+    };
+    let link = async |fingerprint: &str, at: i64| {
+        let step = oxtrail::errors::ExceptionStep {
+            fingerprint: fingerprint.to_owned(),
+            name: "PaymentError".to_owned(),
+            description: String::new(),
+            severity: None,
+            release: None,
+            frames: Vec::new(),
+            earlier: Vec::new(),
+        };
+        let mut db = setup.db.clone();
+        match oxtrail::errors::store::link(&mut db, project.id, &step, at, at).await {
+            Ok(oxtrail::errors::store::Linked::Issue(id)) => id.to_string(),
+            _ => unreachable!(),
+        }
+    };
+    for version in ["1.0", "1.1", "1.2"] {
+        api(
+            Method::POST,
+            "releases/",
+            Some(json!({ "version": version, "project": "shop" })),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let ios = |version: &str| {
+        let mut properties = ios_properties(ios_frames("shop"));
+        properties["$app_namespace"] = json!("shop");
+        properties["$app_version"] = json!(version);
+        properties
+    };
+    let web = |version: &str| {
+        json!({ "$lib": "web", "$app_namespace": "shop", "$app_version": version, "$exception_list": [{
+            "type": "Error", "value": "Payment failed", "mechanism": { "handled": true },
+            "stacktrace": { "type": "raw", "frames": [{ "platform": "web:javascript",
+                "filename": "https://shop.example/app.js", "function": "pay", "lineno": 3, "colno": 5 }] } }] })
+    };
+    let previous = sha512(&[
+        "PaymentError",
+        "dyld",
+        "start",
+        "shop",
+        "main",
+        "shop",
+        "$s11ShopFixture0A0O8checkOutyS2iFZ",
+    ]);
+    let hour = 3_600_000;
+    let started = chrono::Utc::now().timestamp_millis();
+    let old = link(&previous, started - 2 * hour).await;
+    let first_seen = api(Method::GET, &format!("issues/{old}/"), None).await["first_seen"].clone();
+    let send = async |version: &str| {
+        let ios = setup.exception(&setup.token, ios(version)).await;
+        assert_eq!(
+            (&ios["$exception_fingerprint"], &ios["$exception_issue_id"]),
+            (&json!(previous), &json!(old))
+        );
+        setup.exception(&setup.token, web(version)).await["$exception_issue_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let twin = send("1.1").await;
+    let state = async |id: &str| {
+        let issue = api(Method::GET, &format!("issues/{id}/"), None).await;
+        (
+            issue["status"].clone(),
+            issue["resolved_until"].clone(),
+            issue["latest_release"]["version"].clone(),
+        )
+    };
+    let both = async |expected: (Value, Value, Value), step: &str| {
+        assert_eq!(
+            state(&old).await,
+            expected,
+            "found through the earlier formula, {step}"
+        );
+        assert_eq!(state(&twin).await, expected, "found directly, {step}");
+    };
+    both((json!("active"), Value::Null, json!("1.1")), "1.1 arrives").await;
+    for id in [&old, &twin] {
+        let body = json!({ "status": "resolved", "resolved_until": "new_release" });
+        api(Method::PATCH, &format!("issues/{id}/"), Some(body)).await;
+    }
+    for version in ["1.0", "1.1"] {
+        send(version).await;
+        let expected = (json!("resolved"), json!("new_release"), json!("1.1"));
+        both(expected, &format!("{version} after resolving")).await;
+    }
+    send("1.2").await;
+    both((json!("active"), Value::Null, json!("1.2")), "1.2 arrives").await;
+
+    let fingerprints = api(Method::GET, &format!("fingerprints/?issue_id={old}"), None).await;
+    assert_eq!(fingerprints["count"], 1, "{fingerprints}");
+    assert_eq!(fingerprints["results"][0]["fingerprint"], json!(previous));
+    assert!(fingerprints["results"][0]["id"].is_string());
+    assert_eq!(
+        api(Method::GET, &format!("issues/{old}/"), None).await["first_seen"],
+        first_seen
+    );
+
+    // The current formula's issue, merged into the earlier one's, then split off again.
+    let (_, other) = setup
+        .dashboard(
+            Method::POST,
+            "/api/projects/",
+            Some(json!({ "name": "Other" })),
+        )
+        .await;
+    let fresh = setup
+        .exception(other["api_token"].as_str().unwrap(), ios("1.2"))
+        .await;
+    let current = fresh["$exception_fingerprint"].as_str().unwrap().to_owned();
+    let new = link(&current, started - hour).await;
+    let stored = setup.exception(&setup.token, ios("1.2")).await;
+    assert_eq!(stored["$exception_issue_id"], json!(new));
+    api(
+        Method::POST,
+        &format!("issues/{old}/merge/"),
+        Some(json!({ "ids": [new] })),
+    )
+    .await;
+    let merged = setup.exception(&setup.token, ios("1.2")).await;
+    assert_eq!(
+        (
+            &merged["$exception_fingerprint"],
+            &merged["$exception_issue_id"]
+        ),
+        (&json!(current), &json!(old))
+    );
+    let occurrences = async || {
+        let body = json!({ "dateRange": { "date_from": "-1d" }, "status": "all" });
+        let list = api(Method::POST, "query/issues/", Some(body)).await;
+        let mut counts: Vec<(String, i64)> = list["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|issue| issue["id"] != json!(twin))
+            .map(|issue| {
+                let id = issue["id"].as_str().unwrap().to_owned();
+                (id, issue["aggregations"]["occurrences"].as_i64().unwrap())
+            })
+            .collect();
+        counts.sort();
+        counts
+    };
+    assert_eq!(occurrences().await, [(old.clone(), 6)]);
+    assert_eq!(
+        api(Method::GET, &format!("issues/{old}/"), None).await["first_seen"],
+        first_seen
+    );
+
+    let split = api(
+        Method::POST,
+        &format!("issues/{old}/split/"),
+        Some(json!({ "fingerprints": [{ "fingerprint": current }] })),
+    )
+    .await;
+    let parted = split["new_issue_ids"][0].as_str().unwrap().to_owned();
+    let mut expected = vec![(old.clone(), 4), (parted.clone(), 2)];
+    expected.sort();
+    assert_eq!(occurrences().await, expected);
+    let later = setup.exception(&setup.token, ios("1.2")).await;
+    assert_eq!(later["$exception_issue_id"], json!(parted));
+}
+
+/// An event's first 1,000 Apple frames and first 1,000 debug images are read; the rest are not.
+#[tokio::test(flavor = "multi_thread")]
+async fn apple_frames_and_debug_images_are_bounded() {
+    let setup = Setup::new(1 << 30).await;
+    let id = setup.upload(UUID, &dsym(DWARF), "hash-1", true).await;
+    setup.built(&id).await;
+    let checkout = json!({ "platform": "apple", "image_addr": hex(IMAGE), "instruction_addr": hex(IMAGE + 0x90c) });
+    let mut properties = ios_properties(json!(vec![checkout; 1_001]));
+    let properties = setup.exception(&setup.token, properties.take()).await;
+    let resolved = frames(&properties);
+    assert_eq!(resolved.len(), 1_001);
+    assert_eq!(resolved[999]["resolved_name"], "Shop.checkOut(_:)");
+    assert_eq!(
+        resolved[1_000]["resolve_failure"],
+        "Frames past the first 1000 of an event aren't resolved"
+    );
+
+    let other = |at: usize| {
+        json!({ "debug_id": format!("00000000-0000-4000-8000-{at:012}"),
+        "image_addr": hex(0x2000 * (at as u64 + 1)), "image_size": 0x1000, "type": "macho" })
+    };
+    for (count, resolves) in [(999, true), (1_000, false)] {
+        let mut properties = ios_properties(ios_frames("shop"));
+        let mut images: Vec<Value> = (0..count).map(other).collect();
+        images.push(properties["$debug_images"][0].clone());
+        properties["$debug_images"] = json!(images);
+        let stored = setup.exception(&setup.token, properties).await;
+        let frame = &frames(&stored)[2];
+        match resolves {
+            true => assert_eq!(
+                frame["resolved_name"], "Shop.checkOut(_:)",
+                "the 1,000th image"
+            ),
+            false => assert_eq!(
+                frame["resolve_failure"],
+                "No matching debug image found for frame"
+            ),
+        }
+    }
+}

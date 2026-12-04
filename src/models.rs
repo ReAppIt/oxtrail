@@ -434,6 +434,9 @@ pub struct ErrorSymbolSet {
 
     /// The last upload or resolution that used it; Unix time in milliseconds.
     pub last_used_ms: Option<i64>,
+
+    /// Bytes of its native index (a dSYM's), once built.
+    pub index_size: Option<i64>,
 }
 
 /// A stack frame as resolution left it, with its source context, as PostHog's stack frame records.
