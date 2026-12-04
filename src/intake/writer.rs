@@ -580,7 +580,12 @@ impl Writer {
 
     async fn write_batch(&mut self) {
         let spool = self.spool.as_deref();
-        if write_events(&mut self.db, &self.batch, spool, &mut self.known, &self.web).await {
+        let failed =
+            write_events(&mut self.db, &self.batch, spool, &mut self.known, &self.web).await;
+        // Behind with no fill queued: a failed commit stored events without web rows, and its retry stored none.
+        let unfilled = self.web.rebuilding().is_some()
+            && !(self.fills.iter()).any(|fill| matches!(fill.write, Write::FillWeb(_)));
+        if failed || unfilled {
             self.web_failed();
         }
         self.batch.clear();
@@ -978,11 +983,12 @@ async fn write(
             }
         }
     }
-    tx.commit().await?;
+    // Before the commit: one that errs may still have stored the events, so the fill stays behind until it runs.
     let web_failed = behind.is_some();
     if let Some(behind) = behind {
         behind.committed();
     }
+    tx.commit().await?;
     if stored {
         known.remember(&unknown);
     }
@@ -1648,5 +1654,58 @@ mod tests {
             "the closed segment is deleted, the open one stays"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A commit that errs may still have stored the events, as after an I/O error once the write is durable: the
+    /// fill stays behind. Here a deferred foreign key fails the commit after the web rows failed.
+    #[tokio::test]
+    async fn a_failed_commit_keeps_the_fill_behind() {
+        let db = crate::db::open("turso::memory:").await.unwrap();
+        for statement in [
+            "CREATE TRIGGER no_views BEFORE INSERT ON web_views BEGIN SELECT RAISE(ABORT, 'no views'); END",
+            "PRAGMA foreign_keys = ON",
+            "CREATE TABLE late_parent (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE late_child (parent INTEGER REFERENCES late_parent(id) DEFERRABLE INITIALLY DEFERRED)",
+            "CREATE TRIGGER late AFTER INSERT ON events BEGIN INSERT INTO late_child VALUES (7); END",
+        ] {
+            sql(&db, statement).await;
+        }
+        let fill = crate::web::Fill::default();
+        let batch = vec![Queued {
+            event: view(1, 1),
+            segment: None,
+            _budget: None,
+        }];
+        let error = write(&mut db.clone(), &batch, &mut Known::default(), &fill)
+            .await
+            .err()
+            .expect("the commit fails");
+        assert!(error.to_string().contains("FOREIGN KEY"), "{error}");
+        assert!(fill.rebuilding().is_some());
+    }
+
+    /// Behind with no fill queued, as after a failed commit whose retry stored nothing: the next batch queues a fill,
+    /// and it ends the state.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_batch_queues_a_fill_while_behind_without_one() {
+        let db = crate::db::open("turso::memory:").await.unwrap();
+        let (writer, _task) = EventWriter::spawn(
+            db.clone(),
+            100,
+            MAX_QUEUED_BYTES,
+            None,
+            Duration::from_millis(20),
+        );
+        writer.web().fall_behind();
+        writer.try_send_all(vec![view(1, 1)]).unwrap();
+        rows(&db, "events", 1).await;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while writer.web().rebuilding().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("no fill ended the state");
+        assert_eq!(count(&db, "web_views").await, 1);
     }
 }

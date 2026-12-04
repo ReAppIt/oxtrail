@@ -44,7 +44,8 @@ where it's required), `severityLevels`, `serviceNames`, `searchTerm` (in the bod
 list, or AND/OR groups, of `{key, type, operator, value}` with `type` `log` (keys `message`, `severity_level`,
 `service_name`, `trace_id`, `span_id`, `event_name`), `log_attribute` or `log_resource_attribute`, and the operators
 of event filters), `sessionId` (any of PostHog's session keys, in attributes or resource attributes),
-`resourceFingerprint`.
+`resourceFingerprint`. `severityLevels` and `serviceNames` hold at most 1,000 items each, and `filterGroup` has the bounds of
+[query.md](query.md) §12, or 400.
 
 | Action | Answer |
 |---|---|

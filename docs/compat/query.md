@@ -16,7 +16,8 @@ read on 2026-12-01. Oxtrail's code: `src/query/` (`dates.rs`, `filters.rs`, `tre
   `WebStatsTableQuery` (§10), `WebVitalsQuery` or `WebVitalsPathBreakdownQuery` (§11), a `RecordingsQuery`
   ([replay.md](replay.md) §5), or an `InsightVizNode` whose `source` is one (saved insights store that wrapper).
 - Errors: 400 `{"type": "validation_error", "code": "invalid_input", "detail": "...", "attr": null}`, the shape the
-  MCP server maps. `HogQLQuery` and every other kind answer 400 for now.
+  MCP server maps. `HogQLQuery` and every other kind answer 400 for now. §12 lists the bounds past which a query
+  answers 400.
 
 ## 2. Dates (`dateRange`, `interval`)
 
@@ -50,7 +51,11 @@ Everything is UTC: projects have no timezone setting yet. Weeks start on Sunday.
     start (by day; by hour or minute for those intervals). Weekly by week or month, and monthly by month, are `dau`.
   - `unique_session`: distinct `$session_id` by its text, as PostHog counts its non-null text column: a missing or
     `""` id is one session (the empty one), and `5` and `"5"` are one. Deviation: a JSON `null` id is the empty
-    session too, where PostHog's column holds the text `null`, one more session.
+    session too, where PostHog's column holds the text `null`, one more session. Other ids that aren't text are named
+    as Turso's `CAST(json_extract(…) AS TEXT)` names them, on both tables, which changes only which ids are one
+    session: `true` and `false` are `1` and `0` (one session with `1` and `"1"`; PostHog's column holds `true` and
+    `false`), a number Turso keeps as a real has its text (`1e21` is `1.0e+21`), and an object or list is its JSON
+    without spaces.
   - `unique_group` with `math_group_type_index`: distinct groups of that type ([groups.md](groups.md)); without the
     index a 400. `dau`, `weekly_active` and `monthly_active` with `math_group_type_index` count groups the same way.
     Events without a group of the type are left out.
@@ -68,7 +73,8 @@ Everything is UTC: projects have no timezone setting yet. Weeks start on Sunday.
 
 ## 4. Property filters
 
-A list (all must match), or `{"type": "AND"|"OR", "values": [...]}` nested once or more. Each filter is
+A list (all must match), or `{"type": "AND"|"OR", "values": [...]}` groups nested at most 4 deep (a list or group
+inside 4 others answers 400; §12 has every bound on filters). Each filter is
 `{"key", "value", "operator", "type"}` with `type` `event`, `person` (the person's current properties) or `group`
 with `group_type_index` (the current properties of the event's group of that type; `$group_key` is its key); other
 types answer 400. A missing or JSON-null property is "not set". Values compare as text; booleans as `true`/`false`.
@@ -108,7 +114,8 @@ once per distinct value of the range instead of once per row.
   `leftUTF8`), so a series read from `web_views`, which keeps 2 KiB, shows the same; missing or empty is
   `$$_posthog_breakdown_null_$$`.
 - A value gets a row only if it had events. Rows run by total, highest first, then by value; any null value after them.
-  The first `breakdown_limit` (default 25) keep their own row; the rest add up (min, max or average for those maths)
+  The first `breakdown_limit` (default 25, at most 10,000; PostHog's editor offers 1 to 1,000) keep their own row; the
+  rest add up (min, max or average for those maths)
   into one `$$_posthog_breakdown_other_$$` row, last. `hasMore` is true when that row exists, even when
   `breakdown_hide_other_aggregation` drops it.
 - `label` is the value (parts joined with `::`) for one series, `<event> - <value>` for several.
@@ -132,7 +139,12 @@ once per distinct value of the range instead of once per row.
   series C, but only 2 series are defined (A, B)`), a function (`… not SUM(). …`), `//`, `@`, bit operators, `~`,
   comparisons, `and`, `or`, `not`, strings and other constants, lists and the like; so does a formula that isn't one
   Python expression (an error inside PostHog). As in PostHog, a formula is only checked when it computes a row, so a
-  breakdown without values answers `[]`.
+  breakdown without values answers `[]`. Deviations, against PostHog's own `formula_ast.py` and `apply_formula`: a
+  whole number past 64 bits is sent as a float (`10**20` is `1e+20`, not `100000000000000000000`); an infinite or NaN
+  result is `null` and sorts lowest, where PostHog sorts infinity first; `(-1)**0.5` is `null` where PostHog answers
+  500; breakdown values sort without PostHog's Unicode normalisation and case folding, and sums lack Python's
+  compensated `sum`, which can change an order; and 8 of PostHog's refusal messages for text that isn't arithmetic
+  differ (`await`, `yield`, `A,`, `*A`, `A;B`, a newline, `" "`, `#`), all refused there too.
 - A formula's rows replace the series' rows, formula by formula (`order` is its index). Each is series A's row with
   `data` the formula per bucket, `count` the formula over each series' sum of `data` (a float), `label` its
   `custom_name` or `Formula (<formula>)`, and `custom_name` its own or null; with a total display, `aggregated_value`
@@ -190,8 +202,8 @@ Taken from PostHog's funnel runner (`…/hogql_queries/funnels/`) and its matchi
   it takes precedence over `funnelAggregateByHogQL`.
 - `funnelsFilter`: `funnelOrderType` `ordered` (default), `strict` or `unordered`; `funnelWindowInterval` (default 14;
   0 means 14) of `funnelWindowIntervalUnit` (`second` to `month`, a month being 31 days; default `day`);
-  `exclusions` `[{event, properties, funnelFromStep, funnelToStep}]` (0-based, `from < to`, the whole funnel when
-  unordered); `funnelAggregateByHogQL` null or `person_id` (persons) or `properties.$session_id` (sessions);
+  `exclusions` `[{event, properties, funnelFromStep, funnelToStep}]` (at most 32; 0-based, `from < to`, the whole
+  funnel when unordered); `funnelAggregateByHogQL` null or `person_id` (persons) or `properties.$session_id` (sessions);
   `breakdownAttributionType` `first_touch` (default) or `last_touch`; `funnelVizType` `steps` (default, `flow` too)
   or `time_to_convert` with `funnelFromStep`, `funnelToStep`, `binCount`. Other values answer 400.
 - Every step's event must fall in the date range. Ordered: each first-step event opens an attempt; a later step
@@ -207,9 +219,9 @@ Taken from PostHog's funnel runner (`…/hogql_queries/funnels/`) and its matchi
   is the same, except that a filter compares a value's first 2 KiB; a breakdown value the table may have cut is read
   from its event. Strict, group and session funnels, and every funnel while a fill adds rows, read only the events.
 - Breakdowns: the single form only (`breakdown`, a property name or a list of them, and `breakdown_type` `event`,
-  `person`, or `group` with `breakdown_group_type_index`); `breakdowns` is ignored, as PostHog does. A value is a list of texts, `""` when missing, attributed
+  `person`, or `group` with `breakdown_group_type_index`; at most 3 properties); `breakdowns` is ignored, as PostHog does. A value is a list of texts, `""` when missing, attributed
   from the actor's first (or last) event carrying one. Groups rank by the last step's count, then the one before,
-  and so on; past `breakdown_limit` (25) they add up into `["Other"]`, ranked with the rest.
+  and so on; past `breakdown_limit` (25, at most 10,000) they add up into `["Other"]`, ranked with the rest.
 - `results`, steps: `[{"name", "custom_name", "order", "people": [], "count", "average_conversion_time",
   "median_conversion_time"}]`, `name` the event (null for any event, `Completed 2 steps` when unordered),
   `custom_name` without a fallback. Times in seconds, `null` on the first step; zero-second conversions are left out.
@@ -240,7 +252,7 @@ Taken from PostHog's retention runner (`…/hogql_queries/retention/`).
   has a return event `k` periods later (never in the cohort's own period); cumulative also counts every offset
   before its last return.
 - Breakdowns: the first one, event, person or group; a missing value is `""`; values rank by their cohorts' sizes, past
-  `breakdown_limit` adding up into `$$_posthog_breakdown_other_$$`, last.
+  `breakdown_limit` (25, at most 10,000) adding up into `$$_posthog_breakdown_other_$$`, last.
 - `results`: one row per cohort, empty ones included: `{"breakdown_value": null, "date": "2026-11-28T00:00:00Z",
   "label": "Day 0", "values": [{"aggregation_value": null, "count": 2.0, "label": "Day 0"}, …]}`, `totalIntervals`
   values each, counts as floats. With a breakdown, a block of rows per value.
@@ -311,3 +323,36 @@ schema and the web analytics scene (`frontend/src/scenes/web-analytics/webAnalyt
   first then by path, at most 20 per band. `doPathCleaning` and `useWebAnalyticsPrecompute` are accepted and change
   nothing (Oxtrail has no path cleaning rules). The envelope adds `preComputeStrategy: "live"` and
   `preComputeIneligibleReason: null`, as §10.
+
+## 12. Limits
+
+Oxtrail's own bounds, so that one request can't overflow the server's stack, hold it for long or answer hundreds
+of megabytes. Past a bound the request answers 400 (§1) with a `detail` naming the number and the bound, or a
+saved insight gets that text as its `query_status` error. Property filters are counted wherever they are taken:
+queries, the events list, logs' `filterGroup` and the recordings list (`properties`, `events`, `console_log_filters`,
+`having_predicates`).
+
+| What | At most | Section |
+|---|---|---|
+| Values one property filter compares with | 100 | §4 |
+| Property filters in one request's lists and groups | 200 | §4 |
+| Values in all of one request's property filters | 1,000 | §4 |
+| Property groups nested in one another | 4 deep | §4 |
+| A `regex` / `not_regex` pattern; all of one request's | 1 KiB; 4 KiB | §4 |
+| Trends series | 50 | §3 |
+| Trends formulas (`formulaNodes`, `formulas`) | 50 | §6 |
+| One formula: bytes; nested brackets and operators; numbers, letters and operators | 1,024; 100; 256 | §6 |
+| Buckets of one period | 50,000 | §2 |
+| Breakdown properties (trends `breakdowns`, funnels `breakdown`) | 3 | §5, §8 |
+| `breakdown_limit` (trends, funnels, retention) | 10,000 | §5, §8, §9 |
+| Breakdown values × buckets of one trends series, before `breakdown_limit` keeps its share | 10,000,000 | §5 |
+| Numbers in one trends answer: rows (series, formulas, breakdown values kept, Other, previous period) × buckets | 1,000,000 | §6 |
+| Rows in one answer: trends and formula rows, retention rows (breakdown values × cohorts), funnel steps × breakdown values | 100,000 | §6, §8, §9 |
+| Funnel steps; exclusions | 32; 32 | §8 |
+| Retention intervals; cohorts | 100; 10,000 | §9 |
+| Counts in one retention answer: breakdown values kept and Other × cohorts × intervals | 250,000 | §9 |
+| Web statistics rows (`limit`, cut to it, not refused) | 50,000 | §10 |
+| Recordings `events` and `actions` together; `session_ids`; `distinct_ids` | 32; 1,000; 1,000 | [replay.md](replay.md) §4.1 |
+| Logs `severityLevels`; `serviceNames` | 1,000; 1,000 | [logs.md](logs.md) §2 |
+
+A funnel's `time_to_convert` answer has at most 91 bins, and a web overview five numbers.

@@ -1,6 +1,6 @@
 //! `TrendsQuery` over Turso, answering as PostHog's trends runner does (docs/compat/query.md).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use jiff::ZonedDateTime;
 use serde::Deserialize;
@@ -11,14 +11,21 @@ use super::dates::{self, DateRangeInput, Interval, Range, bucket_sql};
 use super::filters::{ACTOR, NULL_VALUE, OTHER_VALUE, Sql, group_key, number_of_json, read_once};
 use super::formula::{self, Formula, FormulaNode};
 use super::web::view_column;
-use super::{Answer, Failure, QueryError};
+use super::{Answer, Failure, QueryError, within_cells, within_rows};
 use crate::api::rows::Row;
 
 /// Most buckets one chart may have.
 const MAX_BUCKETS: usize = 50_000;
 const DEFAULT_BREAKDOWN_LIMIT: usize = 25;
-/// The largest `breakdown_limit` whose values the series of a formula share.
-const MAX_SHARED_BREAKDOWN_VALUES: usize = 10_000;
+/// How a trends query that would answer too many numbers asks for fewer.
+const LESS: &str = "Ask for fewer series or formulas, a shorter date range, a longer interval, a lower \
+                    `breakdown_limit`, or no compare.";
+/// The most numbers one series holds before its breakdown values are ranked: values times buckets.
+pub const MAX_RANKED_CELLS: usize = 10_000_000;
+/// The most series one query has; PostHog's editor offers 26, `A` to `Z`.
+pub const MAX_SERIES: usize = 50;
+/// The most formulas one query computes, from `formulaNodes`, `formulas` or `formula`.
+pub const MAX_FORMULAS: usize = 50;
 const DAY_MS: i64 = 86_400_000;
 /// `date_from: "all"` never reaches before this (PostHog's 1980 floor).
 const EARLIEST_MS: i64 = 315_532_800_000;
@@ -259,6 +266,13 @@ pub async fn run(
     if query.series.is_empty() {
         return Err(QueryError::new("A trends query needs at least one series.").into());
     }
+    if query.series.len() > MAX_SERIES {
+        return Err(QueryError::new(format!(
+            "A trends query has {} series; it can have at most {MAX_SERIES}.",
+            query.series.len()
+        ))
+        .into());
+    }
     let series = query
         .series
         .iter()
@@ -283,21 +297,26 @@ pub async fn run(
         Interval::parse(query.interval.as_deref())?
     };
     let mut breakdowns = parse_breakdowns(query.breakdown_filter.as_ref())?;
-    let formulas: Vec<Formula> = query
+    let nodes = query
         .trends_filter
         .as_ref()
         .map(TrendsFilter::formula_nodes)
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if nodes.len() > MAX_FORMULAS {
+        return Err(QueryError::new(format!(
+            "The query has {} formulas; it can have at most {MAX_FORMULAS}.",
+            nodes.len()
+        ))
+        .into());
+    }
+    let formulas = nodes
         .iter()
         .map(Formula::new)
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
     // A formula reads Other rows too; PostHog hides them from its answer afterwards.
     let hide_other = breakdowns.hide_other;
     breakdowns.hide_other &= formulas.is_empty();
-    let shared = !formulas.is_empty()
-        && series.len() > 1
-        && !breakdowns.items.is_empty()
-        && breakdowns.limit <= MAX_SHARED_BREAKDOWN_VALUES;
+    let shared = !formulas.is_empty() && series.len() > 1 && !breakdowns.items.is_empty();
     let input = query.date_range.clone().unwrap_or_default();
     let earliest = if input.date_from.as_deref() == Some("all") {
         let events: Vec<Option<String>> =
@@ -340,12 +359,26 @@ pub async fn run(
         Some(previous) => vec![(&range, Some("current")), (previous, Some("previous"))],
         None => vec![(&range, None)],
     };
-    for (period, compare_label) in periods {
-        let buckets = if total_value {
-            Vec::new()
-        } else {
-            period.buckets(MAX_BUCKETS)?
-        };
+    let period_buckets = periods
+        .iter()
+        .map(|(period, _)| match total_value {
+            true => Ok(Vec::new()),
+            false => period.buckets(MAX_BUCKETS),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let widths: Vec<usize> = (period_buckets.iter())
+        .map(|buckets| if total_value { 1 } else { buckets.len() })
+        .collect();
+    // Without a breakdown every series and formula has one row a period; with one, rows are counted as ranked.
+    let (mut cells, mut answer_rows) = (0, 0);
+    if breakdowns.items.is_empty() {
+        let rows = series.len() + formulas.len();
+        within_cells(rows.saturating_mul(widths.iter().sum()), LESS)?;
+    }
+    for ((period, compare_label), (buckets, width)) in periods
+        .into_iter()
+        .zip(period_buckets.into_iter().zip(widths.iter().copied()))
+    {
         let mut quantile_values: HashMap<usize, Values> = HashMap::new();
         for group in quantile_groups(&series) {
             let members: Vec<&Series> = group.iter().map(|&at| &series[at]).collect();
@@ -372,6 +405,10 @@ pub async fn run(
                 None => rank(&mut values, &breakdowns, one.math),
             };
             has_more |= other;
+            cells += kept.len() * width;
+            answer_rows += kept.len();
+            within_cells(cells, LESS)?;
+            within_rows(answer_rows, LESS)?;
             let mut rows = Vec::new();
             for (key, data) in kept {
                 let mut row = Map::new();
@@ -462,6 +499,19 @@ pub async fn run(
         } else {
             previous.is_some().then_some("compare_label")
         };
+        for (period, width) in lines.chunks(series.len()).zip(&widths) {
+            let keys = match by {
+                Some(by) => (period.iter().flatten())
+                    .map(|row| row.get(by).map(Value::to_string).unwrap_or_default())
+                    .collect::<HashSet<_>>()
+                    .len(),
+                None => 1,
+            };
+            cells += formulas.len() * keys * width;
+            answer_rows += formulas.len() * keys;
+        }
+        within_cells(cells, LESS)?;
+        within_rows(answer_rows, LESS)?;
         let mut rows = Vec::new();
         for (order, formula) in formulas.iter().enumerate() {
             for period in lines.chunks(series.len()) {
@@ -575,10 +625,7 @@ fn parse_breakdowns(filter: Option<&BreakdownFilter>) -> Result<Breakdowns, Quer
     let Some(filter) = filter else {
         return Ok(breakdowns);
     };
-    breakdowns.limit = filter
-        .breakdown_limit
-        .unwrap_or(DEFAULT_BREAKDOWN_LIMIT)
-        .max(1);
+    breakdowns.limit = super::breakdown_limit(filter.breakdown_limit, DEFAULT_BREAKDOWN_LIMIT)?;
     breakdowns.hide_other = filter.breakdown_hide_other_aggregation == Some(true);
     let property_name = |value: &Value| match value {
         Value::String(name) => Ok(name.clone()),
@@ -802,7 +849,7 @@ fn source(
         .flatten()
     {
         if let Some(condition) = sql.condition(filters)? {
-            conditions.push(format!("({condition})"));
+            conditions.push(condition);
         }
     }
     let columns = breakdowns
@@ -992,8 +1039,12 @@ async fn series_values(
                 starts.partition_point(|start| *start < row.int(1)),
             );
             if first < end {
+                let key = key_of(row, 3, columns);
+                if !changes.contains_key(&key) {
+                    within_ranked(changes.len() + 1, starts.len())?;
+                }
                 let change = changes
-                    .entry(key_of(row, 3, columns))
+                    .entry(key)
                     .or_insert_with(|| vec![0; starts.len() + 1]);
                 change[first] += row.int(2);
                 change[end] -= row.int(2);
@@ -1030,12 +1081,28 @@ async fn series_values(
         let Some(&at) = index.get(&row.int(0)) else {
             continue;
         };
+        let key = key_of(row, 2, columns);
+        if !values.contains_key(&key) {
+            within_ranked(values.len() + 1, buckets.len())?;
+        }
         let data = values
-            .entry(key_of(row, 2, columns))
+            .entry(key)
             .or_insert_with(|| vec![0.0; buckets.len()]);
         data[at] += row.float(1).unwrap_or(0.0);
     }
     finish(values, breakdowns, buckets.len())
+}
+
+/// Refuses a series with more than [`MAX_RANKED_CELLS`] breakdown values times buckets to rank.
+fn within_ranked(values: usize, width: usize) -> Result<(), QueryError> {
+    if values.saturating_mul(width) > MAX_RANKED_CELLS {
+        return Err(QueryError::new(format!(
+            "The breakdown has {values} values or more over {width} buckets; one series can rank at most \
+             {MAX_RANKED_CELLS} numbers. Ask for a shorter date range, a longer interval, or a breakdown with fewer \
+             values."
+        )));
+    }
+    Ok(())
 }
 
 /// The quantile series, grouped when they read the same events: event, filters, math property kind and group.
@@ -1109,11 +1176,13 @@ async fn quantiles(
         .collect();
     first.extend(values.iter().map(|value| format!("CAST({value} AS REAL)")));
     let keys: Vec<String> = (0..columns.len()).map(|at| format!("t.k{at}")).collect();
-    let any = values
-        .iter()
-        .map(|value| format!("{value} IS NOT NULL"))
-        .collect::<Vec<_>>()
-        .join(" OR ");
+    let any = super::filters::balanced(
+        &values
+            .iter()
+            .map(|value| format!("{value} IS NOT NULL"))
+            .collect::<Vec<_>>(),
+        " OR ",
+    );
     let statement = format!(
         "SELECT {} FROM (SELECT {} FROM (SELECT {} {}) u) t WHERE {any}",
         select_list(&first, &keys),
@@ -1147,6 +1216,9 @@ async fn quantiles(
         let key = key_of(row, offset + group.len(), columns.len());
         for (column, samples) in samples.iter_mut().enumerate() {
             if let Some(value) = row.float(offset + column) {
+                if !samples.contains_key(&key) {
+                    within_ranked(samples.len() + 1, width)?;
+                }
                 samples
                     .entry(key.clone())
                     .or_insert_with(|| vec![Vec::new(); width])[at]
@@ -2550,7 +2622,12 @@ pub(crate) mod tests {
             filter("$browser", "not_regex", &json!("^S")),
         ]);
         let cases = [
-            ("dau", "day", patterns, json!({ "breakdown": "$os" })),
+            (
+                "dau",
+                "day",
+                patterns.clone(),
+                json!({ "breakdown": "$os" }),
+            ),
             ("unique_session", "day", Value::Null, Value::Null),
             (
                 "dau",
@@ -2592,6 +2669,22 @@ pub(crate) mod tests {
             ),
         ];
         let mut statements = Vec::new();
+        // Each shape also with both pattern filters, so every statement shape carries the regex set.
+        let with_patterns = |properties: &Value| {
+            let mut all = properties.as_array().cloned().unwrap_or_default();
+            all.extend(patterns.as_array().unwrap().iter().cloned());
+            Value::Array(all)
+        };
+        let cases: Vec<_> = (cases.iter().cloned())
+            .chain(cases.iter().map(|(math, interval, properties, breakdown)| {
+                (
+                    *math,
+                    *interval,
+                    with_patterns(properties),
+                    breakdown.clone(),
+                )
+            }))
+            .collect();
         for (n, (math, interval, properties, breakdown)) in cases.into_iter().enumerate() {
             let event = if n % 2 == 0 { "$pageview" } else { "$screen" };
             let query = json!({

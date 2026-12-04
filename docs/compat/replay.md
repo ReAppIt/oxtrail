@@ -85,7 +85,9 @@ Each block adds to its recording, as PostHog's `session_replay_events` sums bloc
   `duration`, `recording_duration`, `active_seconds`, `inactive_seconds`, `console_error_count`, `click_count`,
   `keypress_count`, `mouse_activity_count`, `activity_score`, `recording_ttl`) and `order_direction` (`DESC`),
   `session_ids`, `person_uuid`, `distinct_ids`, `properties`, `events`, `console_log_filters`, `actions`,
-  `operand`, `event_match_scope` and `having_predicates`, combined as §4.1 says. Accepted and ignored:
+  `operand`, `event_match_scope` and `having_predicates`, combined as §4.1 says. `events` and `actions` together are at
+  most 32 and `session_ids` and `distinct_ids` at most 1,000 each, or 400; property filters have the bounds of
+  [query.md](query.md) §12. Accepted and ignored:
   `filter_test_accounts`, `hide_viewed_recordings`, `comment_text`, `session_recording_id`,
   `user_modified_filters`, `experiment_exposure`, `modifiers`, `tags`.
 - A recording: `id`, `distinct_id`, `viewed` (by you), `viewers` (others' emails), `recording_duration`,
@@ -126,7 +128,11 @@ Taken from PostHog's recordings list (`posthog/session_recordings/queries/sessio
 - **Event properties** in `properties` (`type: "event"`, or no `type`): each is "the session has an event where it
   holds". Under `AND`, a negative one (`is_not`, `is_not_set`, `not_icontains`, `not_regex`, `not_starts_with`,
   `not_ends_with`) instead leaves out sessions with any event matching its positive twin; under `OR` it is an
-  ordinary "an event where it holds". `$lib` reads the recording's `snapshot_library`.
+  ordinary "an event where it holds". `$lib` reads the recording's `snapshot_library`. Without patterns (`[]`, `null`
+  or no `value`), `not_regex`, `not_starts_with` and `not_ends_with` under `AND` leave out every session with an event
+  in the window, as in PostHog, whose twin without patterns is true. Deviation: `is_not` without values becomes
+  `exact` without values, which Oxtrail reads as not set ([query.md](query.md) §4), so it leaves out only the sessions
+  with an event without the property; PostHog leaves out every session with an event.
 - **Which events count**: events with a `$session_id`, from a day before `date_from` (`-3d` unless set) to a day after
   `date_to` (else now), never past now, and of `session_ids` when given. `event_match_scope: "recording"` also keeps
   them within a minute of the recording's start and end.

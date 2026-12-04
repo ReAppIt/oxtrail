@@ -10,6 +10,8 @@ use crate::query::filters::Sql;
 const EVENT_SESSION: &str = "CAST(json_extract(e.properties, '$.\"$session_id\"') AS TEXT)";
 /// Events count this far around a recording when `event_match_scope` is `recording`.
 const RECORDING_MARGIN_MS: i64 = 60_000;
+/// The most `events` and `actions` one query filters by: each is a subquery over the window's events.
+pub const MAX_EVENTS: usize = 32;
 
 /// The filters of one query, as PostHog's list reads them.
 pub struct Filters<'a> {
@@ -96,7 +98,7 @@ pub fn conditions(sql: &mut Sql, filters: &Filters) -> Result<Vec<String>, Query
         if let Some(properties) = entity.get("properties")
             && let Some(condition) = event_condition(sql, properties)?
         {
-            parts.push(format!("({condition})"));
+            parts.push(condition);
         }
         let condition = (!parts.is_empty()).then(|| parts.join(" AND "));
         if entity.get("negation") == Some(&Value::Bool(true)) {
@@ -143,7 +145,7 @@ pub fn conditions(sql: &mut Sql, filters: &Filters) -> Result<Vec<String>, Query
             "c.project_id = ?1".to_owned(),
             format!("c.timestamp_ms >= {}", bound.lower),
             format!("c.timestamp_ms <= {}", bound.upper),
-            format!("({condition})"),
+            condition,
         ];
         if let Some(sessions) = &bound.sessions {
             parts.push(format!("c.session_id IN ({sessions})"));
@@ -159,7 +161,10 @@ pub fn conditions(sql: &mut Sql, filters: &Filters) -> Result<Vec<String>, Query
     for group in [optional, recording] {
         if !group.is_empty() {
             let parts: Vec<String> = group.iter().map(|part| format!("({part})")).collect();
-            conditions.push(format!("({})", parts.join(join)));
+            conditions.push(format!(
+                "({})",
+                crate::query::filters::balanced(&parts, join)
+            ));
         }
     }
     conditions.extend(excluded);

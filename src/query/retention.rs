@@ -11,11 +11,16 @@ use toasty::stmt::Type;
 use super::dates::{self, DateRangeInput, Interval, Range, align, bucket_sql, shift};
 use super::filters::{ACTOR, OTHER_VALUE, Sql, group_key};
 use super::trends::{BreakdownFilter, earliest};
-use super::{Answer, Failure, QueryError};
+use super::{Answer, Failure, QueryError, within_rows};
+
+/// One breakdown value's counts: per cohort with a start, per offset.
+type Block = BTreeMap<usize, Vec<f64>>;
 
 const DEFAULT_INTERVALS: usize = 8;
 const MAX_INTERVALS: usize = 100;
 const MAX_COHORTS: usize = 10_000;
+/// The most counts one answer holds: each is an object of three fields, about 1.4 KB while the answer is built.
+const MAX_COUNTS: usize = 250_000;
 const DEFAULT_BREAKDOWN_LIMIT: usize = 25;
 
 #[derive(Debug, Deserialize)]
@@ -151,12 +156,10 @@ pub async fn run(
     let target = entity(filter.target.as_ref())?;
     let returning = entity(filter.returning.as_ref())?;
     let breakdown = first_breakdown(query.breakdown_filter.as_ref())?;
-    let limit = query
-        .breakdown_filter
-        .as_ref()
-        .and_then(|filter| filter.breakdown_limit)
-        .unwrap_or(DEFAULT_BREAKDOWN_LIMIT)
-        .max(1);
+    let limit = super::breakdown_limit(
+        (query.breakdown_filter.as_ref()).and_then(|filter| filter.breakdown_limit),
+        DEFAULT_BREAKDOWN_LIMIT,
+    )?;
 
     // Cohorts: whole periods from `date_from` up to the end of the period holding `date_to`.
     let input = query.date_range.clone().unwrap_or_default();
@@ -358,46 +361,46 @@ pub async fn run(
         }
     }
 
-    // counts[value][cohort][offset]
+    // counts[value][cohort][offset]: a cohort has a row once one of its actors started in it.
     let cumulative = filter.cumulative == Some(true);
-    let mut counts: BTreeMap<String, Vec<Vec<f64>>> = BTreeMap::new();
+    let mut counts: BTreeMap<String, Block> = BTreeMap::new();
     for (key, cohorts_started) in &starts {
         let back = returns.get(key);
-        let cells = counts
-            .entry(key.1.clone())
-            .or_insert_with(|| vec![vec![0.0; total]; cohorts.len()]);
+        let cells = counts.entry(key.1.clone()).or_default();
         for &cohort in cohorts_started {
             let returned: Vec<usize> = (1..total)
                 .filter(|offset| back.is_some_and(|back| back.contains(&(cohort + offset))))
                 .collect();
-            cells[cohort][0] += 1.0;
+            let row = cells.entry(cohort).or_insert_with(|| vec![0.0; total]);
+            row[0] += 1.0;
             if cumulative {
                 let furthest = returned.last().copied().unwrap_or(0);
-                for cell in cells[cohort].iter_mut().take(furthest + 1).skip(1) {
+                for cell in row.iter_mut().take(furthest + 1).skip(1) {
                     *cell += 1.0;
                 }
             } else {
                 for offset in returned {
-                    cells[cohort][offset] += 1.0;
+                    row[offset] += 1.0;
                 }
             }
         }
     }
     if breakdown.is_none() && counts.is_empty() {
-        counts.insert(String::new(), vec![vec![0.0; total]; cohorts.len()]);
+        counts.insert(String::new(), Block::new());
     }
 
-    let mut blocks: Vec<(String, Vec<Vec<f64>>)> = counts.into_iter().collect();
+    let mut blocks: Vec<(String, Block)> = counts.into_iter().collect();
     if breakdown.is_some() {
-        let size = |cells: &Vec<Vec<f64>>| cells.iter().map(|row| row[0]).sum::<f64>();
+        let size = |cells: &Block| cells.values().map(|row| row[0]).sum::<f64>();
         blocks.sort_by(|(a_value, a), (b_value, b)| {
             size(b).total_cmp(&size(a)).then(a_value.cmp(b_value))
         });
         if blocks.len() > limit {
             let rest = blocks.split_off(limit);
-            let mut other = vec![vec![0.0; total]; cohorts.len()];
+            let mut other = Block::new();
             for (_, cells) in rest {
-                for (row, cells) in other.iter_mut().zip(cells) {
+                for (cohort, cells) in cells {
+                    let row = other.entry(cohort).or_insert_with(|| vec![0.0; total]);
                     for (cell, value) in row.iter_mut().zip(cells) {
                         *cell += value;
                     }
@@ -406,11 +409,22 @@ pub async fn run(
             blocks.push((OTHER_VALUE.to_owned(), other));
         }
     }
-    let (cohorts, has_breakdown) = (&cohorts, breakdown.is_some());
+    let less = "Ask for a shorter date range, a longer period, fewer intervals or a lower `breakdown_limit`.";
+    let counts = blocks.len() * cohorts.len() * total;
+    if counts > MAX_COUNTS {
+        return Err(QueryError::new(format!(
+            "The answer would hold {counts} counts; one retention answer can hold at most {MAX_COUNTS}. {less}"
+        ))
+        .into());
+    }
+    within_rows(blocks.len() * cohorts.len(), less)?;
+    let (cohorts, has_breakdown, empty) = (&cohorts, breakdown.is_some(), vec![0.0; total]);
     let results: Vec<Value> = blocks
         .iter()
         .flat_map(|(value, cells)| {
-            cells.iter().enumerate().map(move |(at, row)| {
+            let empty = &empty;
+            (0..cohorts.len()).map(move |at| {
+                let row = cells.get(&at).unwrap_or(empty);
                 json!({
                     "breakdown_value": if has_breakdown { json!(value) } else { Value::Null },
                     "date": dates::iso(&cohorts[at]),
@@ -444,7 +458,7 @@ fn matches(sql: &mut Sql, entity: &Entity) -> Result<String, QueryError> {
     if let Some(filters) = &entity.properties
         && let Some(condition) = sql.condition(filters)?
     {
-        parts.push(format!("({condition})"));
+        parts.push(condition);
     }
     Ok(if parts.is_empty() {
         "1".to_owned()

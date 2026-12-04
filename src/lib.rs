@@ -22,3 +22,15 @@ pub mod replay;
 pub mod retention;
 pub mod ui;
 pub mod web;
+
+/// Stack of each runtime thread. A debug build's Turso parser takes about 100 KB per expression level,
+/// and the tallest filters a request may send take 6 to 8 MiB there (tokio's default is 2 MiB).
+pub const THREAD_STACK: usize = 16 << 20;
+
+/// The server's multi-threaded runtime, its threads [`THREAD_STACK`] deep.
+pub fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(THREAD_STACK)
+        .build()
+}

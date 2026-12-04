@@ -407,6 +407,41 @@ async fn event_properties_windows_and_the_operand_split() {
     assert_eq!(body["results"].as_array().unwrap().len(), 1);
 }
 
+/// PostHog inverts first, then reads a positive pattern filter without patterns as true.
+#[tokio::test]
+async fn negative_event_properties_without_values() {
+    let setup = Setup::new().await;
+    for operator in ["not_regex", "not_starts_with", "not_ends_with"] {
+        for value in [json!([]), Value::Null] {
+            let filter =
+                json!({ "type": "event", "key": "$browser", "operator": operator, "value": value });
+            // AND: every session with an event in the window is left out; OR: every one is found.
+            assert_eq!(
+                setup.found(json!({ "properties": [filter] })).await,
+                sessions(&[]),
+                "{operator} {value}"
+            );
+            assert_eq!(
+                setup
+                    .found(json!({ "properties": [filter], "operand": "OR" }))
+                    .await,
+                sessions(&["s1", "s2", "s3"]),
+                "{operator} {value}"
+            );
+        }
+    }
+    // `is_not []` is `exact []`, read as not set: only sessions with an event without `price` are left out.
+    for value in [json!([]), Value::Null] {
+        let filter =
+            json!({ "type": "event", "key": "price", "operator": "is_not", "value": value });
+        assert_eq!(
+            setup.found(json!({ "properties": [filter] })).await,
+            sessions(&["s3"]),
+            "{value}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn recordings_found_by_their_console_logs() {
     let setup = Setup::new().await;

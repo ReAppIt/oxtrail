@@ -163,6 +163,13 @@ fn conditions(
             parts.push(format!("l.uuid >= {first}"));
         }
     }
+    for (what, values) in [
+        ("severityLevels", &filters.severity_levels),
+        ("serviceNames", &filters.service_names),
+    ] {
+        crate::query::filters::within_list(what, values.as_ref().map_or(0, Vec::len))
+            .map_err(|problem| Refusal(StatusCode::BAD_REQUEST, problem.0))?;
+    }
     let list = |sql: &mut Sql, values: &[String]| {
         values
             .iter()
@@ -196,11 +203,11 @@ fn conditions(
         ));
     }
     if let Some(group) = &filters.filter_group
-        && let Some(condition) = crate::query::filters::regex_budget([group])
+        && let Some(condition) = crate::query::filters::filter_budget([group])
             .and_then(|()| sql.condition(group))
             .map_err(|problem| Refusal(StatusCode::BAD_REQUEST, problem.0))?
     {
-        parts.push(format!("({condition})"));
+        parts.push(condition);
     }
     if let Some(session) = &filters.session_id {
         let value = sql.binds.text(session);

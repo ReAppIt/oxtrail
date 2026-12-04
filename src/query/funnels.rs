@@ -9,12 +9,16 @@ use serde_json::{Map, Value, json};
 use toasty::stmt::Type;
 
 use super::dates::{DateRangeInput, Interval, Range};
-use super::filters::{ACTOR, Sql, group_key};
+use super::filters::{ACTOR, Sql, balanced, group_key};
 use super::trends::{BreakdownFilter, earliest, stored_filter};
 use super::web::view_column;
 use super::{Answer, Failure, QueryError};
 
 const MAX_STEPS: usize = 32;
+/// The most exclusions one funnel has; each is a branch of the stream statement when it names its own event.
+const MAX_EXCLUSIONS: usize = 32;
+/// The most properties one breakdown lists.
+const MAX_BREAKDOWNS: usize = 3;
 const DEFAULT_BREAKDOWN_LIMIT: usize = 25;
 
 #[derive(Debug, Deserialize)]
@@ -190,6 +194,11 @@ impl Funnel {
             })
             .transpose()?
             .unwrap_or_default();
+        if exclusion_inputs.len() > MAX_EXCLUSIONS {
+            return Err(QueryError::new(format!(
+                "Funnels have at most {MAX_EXCLUSIONS} exclusions."
+            )));
+        }
         let last = steps.len() - 1;
         let mut exclusions = Vec::new();
         for exclusion in &exclusion_inputs {
@@ -233,12 +242,10 @@ impl Funnel {
             )));
         }
         let breakdown = breakdown_properties(query.breakdown_filter.as_ref())?;
-        let limit = query
-            .breakdown_filter
-            .as_ref()
-            .and_then(|filter| filter.breakdown_limit)
-            .unwrap_or(DEFAULT_BREAKDOWN_LIMIT)
-            .max(1);
+        let limit = super::breakdown_limit(
+            (query.breakdown_filter.as_ref()).and_then(|filter| filter.breakdown_limit),
+            DEFAULT_BREAKDOWN_LIMIT,
+        )?;
         Ok(Self {
             steps,
             exclusion_inputs,
@@ -288,9 +295,7 @@ pub async fn run(
         built = mixed;
     }
     let (sql, statement) = built;
-    let flags = steps.len() + funnel.exclusion_inputs.len();
-    let mut types = vec![Type::String, Type::I64];
-    types.extend(std::iter::repeat_n(Type::I64, flags));
+    let mut types = vec![Type::String, Type::I64, Type::I64, Type::I64];
     types.extend(std::iter::repeat_n(Type::String, funnel.breakdown.len()));
     let rows = sql.binds.query(db, &statement, &types).await?;
 
@@ -304,13 +309,14 @@ pub async fn run(
         let mut stream = Vec::new();
         while at < rows.len() && rows[at].text(0) == actor {
             let row = &rows[at];
-            let matched: Vec<bool> = (0..flags).map(|index| row.int(2 + index) != 0).collect();
+            let bits =
+                |mask: i64, count: usize| (0..count).map(|bit| mask >> bit & 1 == 1).collect();
             stream.push(StreamEvent {
                 at: row.int(1),
-                steps: matched[..step_count].to_vec(),
-                exclusions: matched[step_count..].to_vec(),
+                steps: bits(row.int(2), step_count),
+                exclusions: bits(row.int(3), funnel.exclusions.len()),
                 breakdown: (0..funnel.breakdown.len())
-                    .map(|index| row.text(2 + flags + index))
+                    .map(|index| row.text(4 + index))
                     .collect(),
             });
             at += 1;
@@ -392,6 +398,10 @@ pub async fn run(
                 key(a).cmp(&key(b)).then(a_value.cmp(b_value))
             });
         }
+        super::within_rows(
+            ranked.len() * step_count,
+            "Ask for a lower `breakdown_limit` or fewer steps.",
+        )?;
         Value::Array(
             ranked
                 .iter()
@@ -408,8 +418,8 @@ pub async fn run(
     })
 }
 
-/// The funnel's event stream over `millis`: per actor and time, each event's step and exclusion flags and
-/// breakdown values.
+/// The funnel's event stream over `millis`: per actor and time, the steps and the exclusions each event matches
+/// (bit `k` of a mask for step or exclusion `k`), and its breakdown values.
 struct Stream<'a> {
     query: &'a FunnelsQuery,
     funnel: &'a Funnel,
@@ -450,12 +460,13 @@ impl Stream<'_> {
         if let Some(filters) = &self.query.properties
             && let Some(condition) = sql.condition(filters)?
         {
-            conditions.push(format!("({condition})"));
+            conditions.push(condition);
         }
         let mut matches = Vec::new();
-        for entity in self.entities() {
+        // One term per entity the branch tests, its bit set when the event matches it: steps', then exclusions'.
+        let mut masks = [Vec::new(), Vec::new()];
+        for (index, entity) in self.entities().enumerate() {
             if branch.is_some() && entity.event.as_deref() != branch {
-                matches.push(None);
                 continue;
             }
             let mut parts = Vec::new();
@@ -465,21 +476,25 @@ impl Stream<'_> {
             if let Some(filters) = &entity.properties
                 && let Some(condition) = sql.condition(filters)?
             {
-                parts.push(format!("({condition})"));
+                parts.push(condition);
             }
-            matches.push(Some(if parts.is_empty() {
+            let part = if parts.is_empty() {
                 "1".to_owned()
             } else {
                 parts.join(" AND ")
-            }));
+            };
+            let (mask, bit) = match index.checked_sub(funnel.steps.len()) {
+                None => (0, index),
+                Some(exclusion) => (1, exclusion),
+            };
+            masks[mask].push(format!(
+                "(CASE WHEN {part} THEN {} ELSE 0 END)",
+                1_i64 << bit
+            ));
+            matches.push(format!("({part})"));
         }
         if funnel.order != Order::Strict {
-            let any: Vec<String> = matches
-                .iter()
-                .flatten()
-                .map(|part| format!("({part})"))
-                .collect();
-            conditions.push(format!("({})", any.join(" OR ")));
+            conditions.push(balanced(&matches, " OR "));
         }
         let actor = self.actor();
         if funnel.by_session || funnel.group.is_some() {
@@ -497,9 +512,9 @@ impl Stream<'_> {
             })
             .collect::<Result<Vec<_>, QueryError>>()?;
         let mut columns = vec![actor, "CAST(e.timestamp_ms AS INTEGER)".to_owned()];
-        columns.extend(matches.iter().map(|part| match part {
-            Some(part) => format!("CAST(CASE WHEN {part} THEN 1 ELSE 0 END AS INTEGER)"),
-            None => "CAST(0 AS INTEGER)".to_owned(),
+        columns.extend(masks.iter().map(|terms| match terms.as_slice() {
+            [] => "CAST(0 AS INTEGER)".to_owned(),
+            terms => format!("CAST({} AS INTEGER)", balanced(terms, " + ")),
         }));
         columns.extend(breakdown);
         let person_join = if sql.person {
@@ -606,7 +621,7 @@ impl Stream<'_> {
             .map(|(name, screen)| self.branch(&mut sql, name, *screen, (&from, &to)))
             .collect::<Result<Vec<_>, _>>()
             .ok()?;
-        let width = 2 + self.entities().count() + funnel.breakdown.len();
+        let width = 4 + funnel.breakdown.len();
         let columns: Vec<String> = (0..width).map(|at| format!("c{at}")).collect();
         let statement = format!(
             "SELECT {} FROM ({}) ORDER BY 1, 2, u",
@@ -763,6 +778,11 @@ fn breakdown_properties(
             )));
         }
     };
+    if names.len() > MAX_BREAKDOWNS {
+        return Err(QueryError::new(format!(
+            "A funnel can break down by at most {MAX_BREAKDOWNS} properties."
+        )));
+    }
     Ok(names
         .into_iter()
         .map(|name| (kind.clone(), name, index))
@@ -1522,8 +1542,19 @@ mod tests {
         let db = crate::db::open("turso::memory:").await.unwrap();
         let project = uuid::Uuid::now_v7();
         let person = json!([{ "key": "plan", "value": "pro", "type": "person" }]);
+        let patterns = json!([
+            filter("$pathname", "regex", &json!("^/p/")),
+            filter("$browser", "not_regex", &json!("^S")),
+            filter("$device_type", "exact", &json!("Mobile")),
+        ]);
         let cases = [
             (json!({ "breakdown": "$browser" }), Value::Null, Value::Null),
+            (json!({ "breakdown": "$os" }), patterns.clone(), Value::Null),
+            (
+                json!({ "breakdown": "plan", "breakdown_type": "person" }),
+                patterns.clone(),
+                json!({ "funnelOrderType": "unordered" }),
+            ),
             (
                 json!({ "breakdown": ["$pathname", "$os"] }),
                 person.clone(),
@@ -1569,6 +1600,105 @@ mod tests {
                 );
             }
             assert!(!plan.contains("SCAN e "), "{plan}");
+            // A regex's set is built once and sought per row, in the WHERE and in each step's column.
+            assert!(!plan.contains("SCAN m"), "{statement}\n{plan}");
+            assert_eq!(
+                plan.matches("SEARCH m USING INDEX ephemeral_").count(),
+                views[0].matches("REGEXP").count(),
+                "{statement}\n{plan}"
+            );
+        }
+    }
+    /// A funnel of `$pageview` then `purchase` with `exclusions` distinct exclusion events.
+    fn excluding(exclusions: usize) -> Value {
+        let mut query = funnel(json!([
+            step(Some("$pageview"), Value::Null),
+            step(Some("purchase"), Value::Null)
+        ]));
+        let items: Vec<Value> = (0..exclusions)
+            .map(|n| json!({ "kind": "EventsNode", "event": format!("e{n}"), "funnelFromStep": 0, "funnelToStep": 1 }))
+            .collect();
+        query["funnelsFilter"] = json!({ "exclusions": items });
+        query
+    }
+
+    /// Past 32 exclusions, 3 breakdown properties or a `breakdown_limit` of 10,000, a funnel answers 400.
+    #[test]
+    fn funnel_lists_past_their_caps_are_refused() {
+        let refusal = |exclusions: usize, breakdown: Value| {
+            let mut query = excluding(exclusions);
+            query["breakdownFilter"] = breakdown;
+            let query: FunnelsQuery = serde_json::from_value(query).unwrap();
+            Funnel::parse(&query).err().map(|error| error.0)
+        };
+        assert_eq!(refusal(MAX_EXCLUSIONS, Value::Null), None);
+        assert_eq!(
+            refusal(MAX_EXCLUSIONS + 1, Value::Null).as_deref(),
+            Some("Funnels have at most 32 exclusions.")
+        );
+        let three = json!(["$os", "$browser", "$device_type"]);
+        assert_eq!(refusal(0, json!({ "breakdown": three })), None);
+        let four = json!(["$os", "$browser", "$device_type", "$pathname"]);
+        assert_eq!(
+            refusal(0, json!({ "breakdown": four })).as_deref(),
+            Some("A funnel can break down by at most 3 properties.")
+        );
+        let limit =
+            |limit: usize| refusal(0, json!({ "breakdown": "$os", "breakdown_limit": limit }));
+        assert_eq!(limit(crate::query::MAX_BREAKDOWN_LIMIT), None);
+        assert_eq!(
+            limit(crate::query::MAX_BREAKDOWN_LIMIT + 1).as_deref(),
+            Some("`breakdown_limit` is 10001; it can be at most 10000.")
+        );
+    }
+
+    /// Every branch of the stream statement has the same columns however many exclusions there are, so the statement
+    /// grows linearly with them, and the most a funnel may have runs.
+    #[tokio::test]
+    async fn the_stream_statement_grows_linearly_with_exclusions() {
+        let project = uuid::Uuid::now_v7();
+        let by_browser = |exclusions: usize| {
+            let mut query = excluding(exclusions);
+            query["breakdownFilter"] = json!({ "breakdown": "$browser" });
+            query
+        };
+        let (_, half) = mixed(project, &by_browser(MAX_EXCLUSIONS / 2)).unwrap();
+        let (_, full) = mixed(project, &by_browser(MAX_EXCLUSIONS)).unwrap();
+        assert!(
+            full.len() * 10 < half.len() * 22,
+            "{} bytes for {} exclusions, {} for {MAX_EXCLUSIONS}",
+            half.len(),
+            MAX_EXCLUSIONS / 2,
+            full.len()
+        );
+        let db = crate::db::open("turso::memory:").await.unwrap();
+        for order in ["ordered", "unordered", "strict"] {
+            let mut query = by_browser(MAX_EXCLUSIONS);
+            query["funnelsFilter"]["funnelOrderType"] = json!(order);
+            let answer = answer(&db, &Fill::default(), project, &query).await;
+            assert!(answer.get("results").is_some(), "{order}: {answer}");
+        }
+    }
+
+    /// The review's request that aborted a debug build on a 2 MiB thread: a step whose properties nest OR groups two
+    /// levels deep, with a `not_regex`.
+    #[tokio::test]
+    async fn a_step_with_groups_nested_two_deep_runs() {
+        let db = crate::db::open("turso::memory:").await.unwrap();
+        let groups = json!({ "type": "OR", "values": [{ "type": "OR", "values": [
+            { "key": "plan", "operator": "is_set", "type": "person" },
+            { "key": "$Browser", "operator": "not_regex", "type": "event", "value": "[0-9]" },
+        ] }] });
+        let mut query = funnel(json!([
+            step(Some("$screen"), Value::Null),
+            step(Some("$screen"), groups)
+        ]));
+        query["breakdownFilter"] =
+            json!({ "breakdown": "$browser_language", "breakdown_type": "event" });
+        query["interval"] = json!("week");
+        for fill in [Fill::default(), behind()] {
+            let answer = answer(&db, &fill, uuid::Uuid::now_v7(), &query).await;
+            assert!(answer.get("results").is_some(), "{answer}");
         }
     }
 }

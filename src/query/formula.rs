@@ -1,7 +1,9 @@
 //! `trendsFilter.formulaNodes`: arithmetic between a trends query's series, as PostHog's `FormulaAST` and
 //! `apply_formula` answer it (docs/compat/query.md).
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -136,13 +138,23 @@ enum Op {
     Refused(&'static str),
 }
 
+/// The longest formula in bytes.
+pub const MAX_FORMULA_BYTES: usize = 1024;
+/// The deepest a formula nests: its parse tree's height, and the parser's own recursion.
+pub const MAX_FORMULA_DEPTH: usize = 100;
+/// The most nodes (numbers, letters and operators) one formula has.
+pub const MAX_FORMULA_NODES: usize = 256;
+
 #[derive(Debug)]
 enum Node {
     Number(Num),
     Name(String),
     Positive(Box<Node>),
     Negative(Box<Node>),
+    /// `a ** b`, which reads right to left.
     Binary(Op, Box<Node>, Box<Node>),
+    /// Operators of one precedence read left to right: `a - b + c` is `(a - b) + c`.
+    Chain(Box<Node>, Vec<(Op, Node)>),
     /// `~` or `not`: PostHog reads the operand, then refuses the operator.
     Unary(&'static str, Box<Node>),
     /// What PostHog refuses without reading inside: its message.
@@ -185,12 +197,41 @@ impl Node {
             Self::Binary(op, left, right) => {
                 left.check(letters)?;
                 right.check(letters)?;
-                match op {
-                    Op::Refused(name) => Err(format!("{ARITHMETIC}, not {name}")),
-                    _ => Ok(()),
+                refuse(*op)
+            }
+            Self::Chain(first, rest) => {
+                first.check(letters)?;
+                for (op, node) in rest {
+                    node.check(letters)?;
+                    refuse(*op)?;
                 }
+                Ok(())
             }
             Self::Refused(message) => Err(message.clone()),
+        }
+    }
+
+    /// Levels from this node to its deepest leaf; its children were checked when they were built.
+    fn height(&self) -> usize {
+        1 + match self {
+            Self::Number(_) | Self::Name(_) | Self::Refused(_) => 0,
+            Self::Positive(node) | Self::Negative(node) | Self::Unary(_, node) => node.height(),
+            Self::Binary(_, left, right) => left.height().max(right.height()),
+            Self::Chain(first, rest) => rest
+                .iter()
+                .map(|(_, node)| node.height())
+                .fold(first.height(), usize::max),
+        }
+    }
+
+    fn nodes(&self) -> usize {
+        1 + match self {
+            Self::Number(_) | Self::Name(_) | Self::Refused(_) => 0,
+            Self::Positive(node) | Self::Negative(node) | Self::Unary(_, node) => node.nodes(),
+            Self::Binary(_, left, right) => left.nodes() + right.nodes(),
+            Self::Chain(first, rest) => {
+                first.nodes() + rest.iter().map(|(_, node)| 1 + node.nodes()).sum::<usize>()
+            }
         }
     }
 
@@ -203,8 +244,20 @@ impl Node {
             Self::Positive(node) => Some(operand(node)),
             Self::Negative(node) => Some(operand(node).neg()),
             Self::Binary(op, left, right) => Some(operand(left).apply(*op, operand(right))),
+            Self::Chain(first, rest) => {
+                Some(rest.iter().fold(operand(first), |value, (op, node)| {
+                    value.apply(*op, operand(node))
+                }))
+            }
             Self::Unary(..) | Self::Refused(_) => None,
         }
+    }
+}
+
+fn refuse(op: Op) -> Result<(), String> {
+    match op {
+        Op::Refused(name) => Err(format!("{ARITHMETIC}, not {name}")),
+        _ => Ok(()),
     }
 }
 
@@ -227,12 +280,19 @@ pub struct Formula {
 }
 
 impl Formula {
-    pub fn new(node: &FormulaNode) -> Self {
-        Self {
+    /// A formula past [`MAX_FORMULA_BYTES`], [`MAX_FORMULA_DEPTH`] or [`MAX_FORMULA_NODES`] is refused here;
+    /// PostHog's own errors wait for a row, as there.
+    pub fn new(node: &FormulaNode) -> Result<Self, QueryError> {
+        let parsed = match parse(&node.formula) {
+            Ok(parsed) => Ok(parsed),
+            Err(Refusal::Invalid(error)) => Err(error),
+            Err(Refusal::Bound(error)) => return Err(QueryError::new(error)),
+        };
+        Ok(Self {
             text: node.formula.clone(),
             custom_name: node.custom_name.clone(),
-            node: parse(&node.formula),
-        }
+            node: parsed,
+        })
     }
 
     /// `FormulaAST.call`: the formula per position of the zipped series values.
@@ -252,7 +312,7 @@ impl Formula {
     }
 
     /// `apply_formula_to_results_group`: the first row, its numbers replaced by the formula's.
-    fn on_group(&self, mut group: Vec<Row>, aggregate: bool) -> Result<Row, QueryError> {
+    fn on_group(&self, group: &[Cow<'_, Row>], aggregate: bool) -> Result<Row, QueryError> {
         let numbers = |value: Option<&Value>| -> Vec<Option<Num>> {
             value
                 .and_then(Value::as_array)
@@ -272,7 +332,7 @@ impl Formula {
                 .flatten()
                 .fold(Num::Int(0), |sum, value| sum.add(*value))
         };
-        let mut base = group.swap_remove(0);
+        let mut base = group[0].clone().into_owned();
         let label = self
             .custom_name
             .clone()
@@ -320,41 +380,55 @@ pub fn apply(
     aggregate: bool,
 ) -> Result<Vec<Row>, QueryError> {
     let Some(by) = by else {
-        let group: Vec<Row> = results
+        let group: Vec<Cow<'_, Row>> = results
             .iter()
-            .filter_map(|rows| rows.first().cloned())
+            .filter_map(|rows| rows.first().map(Cow::Borrowed))
             .collect();
         if group.is_empty() {
             return Ok(Vec::new());
         }
-        return Ok(vec![formula.on_group(group, aggregate)?]);
+        return Ok(vec![formula.on_group(&group, aggregate)?]);
     };
-    let value_of = |row: &Row| row.get(by).cloned().unwrap_or(Value::Null);
-    let mut values: Vec<Value> = Vec::new();
+    // A value's JSON text is its key: equal values have equal text.
+    let key = |row: &Row| row.get(by).unwrap_or(&Value::Null).to_string();
+    let found: Vec<HashMap<String, &Row>> = results
+        .iter()
+        .map(|rows| {
+            let mut found = HashMap::with_capacity(rows.len());
+            for row in rows {
+                found.entry(key(row)).or_insert(row);
+            }
+            found
+        })
+        .collect();
+    let mut seen = HashSet::new();
+    let mut values: Vec<(Value, String)> = Vec::new();
     for row in results.iter().flatten() {
-        let value = value_of(row);
-        if !values.contains(&value) {
-            values.push(value);
+        let text = key(row);
+        if seen.insert(text.clone()) {
+            values.push((row.get(by).cloned().unwrap_or(Value::Null), text));
         }
     }
-    values.sort_by_cached_key(natural_key);
+    values.sort_by_cached_key(|(value, _)| natural_key(value));
     let first_width = results
         .first()
         .and_then(|rows| rows.first())
         .map(data_len)
         .filter(|width| *width > 0);
-    let mut computed = Vec::new();
-    for value in values {
-        let matching = |rows: &[Row]| rows.iter().find(|row| value_of(row) == value).cloned();
-        let Some(any) = results.iter().find_map(|rows| matching(rows)) else {
+    let mut computed = Vec::with_capacity(values.len());
+    for (value, text) in values {
+        let Some(any) = found.iter().find_map(|rows| rows.get(&text).copied()) else {
             continue;
         };
-        let width = first_width.unwrap_or_else(|| data_len(&any));
-        let group = results
+        let width = first_width.unwrap_or_else(|| data_len(any));
+        let group: Vec<Cow<'_, Row>> = found
             .iter()
-            .map(|rows| matching(rows).unwrap_or_else(|| filler(&any, &value, width)))
+            .map(|rows| match rows.get(&text) {
+                Some(row) => Cow::Borrowed(*row),
+                None => Cow::Owned(filler(any, &value, width)),
+            })
             .collect();
-        computed.push(formula.on_group(group, aggregate)?);
+        computed.push(formula.on_group(&group, aggregate)?);
     }
     if compare {
         computed.sort_by(|a, b| number(b.get("count")).total_cmp(&number(a.get("count"))));
@@ -570,27 +644,64 @@ fn refused(name: &str) -> Node {
     ))
 }
 
+/// Why a formula has no tree: PostHog's own refusal, raised when a row is computed, or one of Oxtrail's bounds.
+enum Refusal {
+    Invalid(String),
+    Bound(String),
+}
+
 /// The formula as PostHog reads it: stripped, lowercased, one Python expression.
-fn parse(formula: &str) -> Result<Node, String> {
-    let invalid = |detail: String| format!("The formula {formula:?} isn't valid: {detail}.");
+fn parse(formula: &str) -> Result<Node, Refusal> {
+    if formula.len() > MAX_FORMULA_BYTES {
+        return Err(Refusal::Bound(format!(
+            "The formula is {} bytes; a formula can have at most {MAX_FORMULA_BYTES}.",
+            formula.len()
+        )));
+    }
+    let invalid = |detail: String| {
+        Refusal::Invalid(format!("The formula {formula:?} isn't valid: {detail}."))
+    };
     let tokens = tokens(&formula.trim().to_lowercase()).map_err(invalid)?;
-    let mut parser = Parser { tokens, at: 0 };
+    let mut parser = Parser {
+        tokens,
+        at: 0,
+        depth: 0,
+        deep: false,
+    };
     parser.skip_ends();
     if parser.peek().is_none() {
-        return Err(format!("The formula {formula:?} is empty."));
+        return Err(Refusal::Invalid(format!(
+            "The formula {formula:?} is empty."
+        )));
     }
-    let node = parser.statement().map_err(invalid)?;
+    let node = match parser.statement() {
+        Ok(node) => node,
+        Err(_) if parser.deep => {
+            return Err(Refusal::Bound(format!(
+                "The formula {formula:?} is too deeply nested: too many nested parentheses, signs, powers or \
+                 operators; a formula can nest at most {MAX_FORMULA_DEPTH} levels."
+            )));
+        }
+        Err(detail) => return Err(invalid(detail)),
+    };
     match parser.peek() {
         None => {}
         Some(Token::End) => {
             parser.skip_ends();
             if parser.peek().is_some() {
-                return Err(format!(
+                return Err(Refusal::Invalid(format!(
                     "The formula {formula:?} holds more than one expression; a formula is one."
-                ));
+                )));
             }
         }
         Some(token) => return Err(invalid(format!("{} can't stand there", describe(token)))),
+    }
+    let nodes = node.nodes();
+    if nodes > MAX_FORMULA_NODES {
+        return Err(Refusal::Bound(format!(
+            "The formula {formula:?} has {nodes} numbers, letters and operators; a formula can have at most \
+             {MAX_FORMULA_NODES}."
+        )));
     }
     Ok(node)
 }
@@ -799,14 +910,58 @@ fn literal(chars: &[char], start: usize) -> Result<(Token, usize), String> {
     Ok((token, at))
 }
 
+/// Python's binary operators by level, loosest first: `|`, `^`, `&`, shifts, `+ -`, then `* / // % @`.
+const LEVELS: &[&[(&str, Op)]] = &[
+    &[("|", Op::Refused("BitOr"))],
+    &[("^", Op::Refused("BitXor"))],
+    &[("&", Op::Refused("BitAnd"))],
+    &[("<<", Op::Refused("LShift")), (">>", Op::Refused("RShift"))],
+    &[("+", Op::Add), ("-", Op::Sub)],
+    &[
+        ("*", Op::Mult),
+        ("/", Op::Div),
+        ("//", Op::Refused("FloorDiv")),
+        ("%", Op::Mod),
+        ("@", Op::Refused("MatMult")),
+    ],
+];
+
 struct Parser {
     tokens: Vec<Token>,
     at: usize,
+    /// Parser calls in progress that recurse: brackets, signs, powers, `not`, `lambda` and `if`.
+    depth: usize,
+    /// A bound of [`MAX_FORMULA_DEPTH`] stopped the parse.
+    deep: bool,
 }
 
 impl Parser {
     fn peek(&self) -> Option<&Token> {
         self.tokens.get(self.at)
+    }
+
+    /// `read` one level deeper, refused past [`MAX_FORMULA_DEPTH`] before it recurses.
+    fn deeper(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<Node, String>,
+    ) -> Result<Node, String> {
+        if self.depth >= MAX_FORMULA_DEPTH {
+            self.deep = true;
+            return Err("it nests too deeply".to_owned());
+        }
+        self.depth += 1;
+        let node = read(self);
+        self.depth -= 1;
+        node
+    }
+
+    /// `node`, refused when its tree is higher than [`MAX_FORMULA_DEPTH`].
+    fn nest(&mut self, node: Node) -> Result<Node, String> {
+        if node.height() > MAX_FORMULA_DEPTH {
+            self.deep = true;
+            return Err("it nests too deeply".to_owned());
+        }
+        Ok(node)
     }
 
     fn skip_ends(&mut self) {
@@ -886,7 +1041,7 @@ impl Parser {
             while self.peek().is_some() && self.op(&[":"]).is_none() {
                 self.at += 1;
             }
-            self.expression()?;
+            self.deeper(Self::expression)?;
             return Ok(refused("Lambda"));
         }
         let node = self.disjunction()?;
@@ -895,43 +1050,36 @@ impl Parser {
             if !self.word("else") {
                 return Err("`if` has no `else`".to_owned());
             }
-            self.expression()?;
+            self.deeper(Self::expression)?;
             return Ok(refused("IfExp"));
         }
         Ok(node)
     }
 
+    /// `or` and `and` between inversions: any of them is a `BoolOp`, refused whatever its operands.
     fn disjunction(&mut self) -> Result<Node, String> {
-        let node = self.conjunction()?;
-        if !self.word("or") {
-            return Ok(node);
-        }
-        loop {
-            self.conjunction()?;
-            if !self.word("or") {
-                return Ok(refused("BoolOp"));
-            }
-        }
-    }
-
-    fn conjunction(&mut self) -> Result<Node, String> {
         let node = self.inversion()?;
-        if !self.word("and") {
+        if !self.word("or") && !self.word("and") {
             return Ok(node);
         }
         loop {
             self.inversion()?;
-            if !self.word("and") {
+            if !self.word("or") && !self.word("and") {
                 return Ok(refused("BoolOp"));
             }
         }
     }
 
     fn inversion(&mut self) -> Result<Node, String> {
-        if self.word("not") {
-            return Ok(Node::Unary("Not", Box::new(self.inversion()?)));
+        let mut nots = 0;
+        while self.word("not") {
+            nots += 1;
         }
-        self.comparison()
+        let mut node = self.comparison()?;
+        for _ in 0..nots {
+            node = self.nest(Node::Unary("Not", Box::new(node)))?;
+        }
+        Ok(node)
     }
 
     fn compare_op(&mut self) -> bool {
@@ -963,53 +1111,67 @@ impl Parser {
         }
     }
 
-    /// `|`, `^`, `&`, shifts, `+ -` and `* / // % @`, from loosest to tightest.
-    fn binary(&mut self, level: usize) -> Result<Node, String> {
-        const LEVELS: &[&[(&str, Op)]] = &[
-            &[("|", Op::Refused("BitOr"))],
-            &[("^", Op::Refused("BitXor"))],
-            &[("&", Op::Refused("BitAnd"))],
-            &[("<<", Op::Refused("LShift")), (">>", Op::Refused("RShift"))],
-            &[("+", Op::Add), ("-", Op::Sub)],
-            &[
-                ("*", Op::Mult),
-                ("/", Op::Div),
-                ("//", Op::Refused("FloorDiv")),
-                ("%", Op::Mod),
-                ("@", Op::Refused("MatMult")),
-            ],
-        ];
-        let Some(ops) = LEVELS.get(level) else {
-            return self.factor();
+    /// The next operator of `level` or tighter, read, with its level.
+    fn binary_op(&mut self, level: usize) -> Option<(usize, Op)> {
+        let Some(Token::Op(symbol)) = self.peek() else {
+            return None;
         };
-        let mut node = self.binary(level + 1)?;
-        let symbols: Vec<&'static str> = ops.iter().map(|(symbol, _)| *symbol).collect();
-        while let Some(symbol) = self.op(&symbols) {
-            let op = ops
-                .iter()
-                .find(|(candidate, _)| *candidate == symbol)
-                .map(|(_, op)| *op)
-                .unwrap_or(Op::Add);
-            let right = self.binary(level + 1)?;
-            node = Node::Binary(op, Box::new(node), Box::new(right));
+        let (found, op) = LEVELS
+            .iter()
+            .enumerate()
+            .skip(level)
+            .find_map(|(found, ops)| {
+                ops.iter()
+                    .find(|(candidate, _)| candidate == symbol)
+                    .map(|(_, op)| (found, *op))
+            })?;
+        self.at += 1;
+        Some((found, op))
+    }
+
+    /// Factors joined by the operators of [`LEVELS`] from `level` on, by precedence climbing: operators of one level
+    /// make one flat [`Node::Chain`].
+    fn binary(&mut self, level: usize) -> Result<Node, String> {
+        let mut node = self.factor()?;
+        // The level of the chain `node` is, while this call builds it.
+        let mut chained = None;
+        while let Some((found, op)) = self.binary_op(level) {
+            let right = self.binary(found + 1)?;
+            node = match node {
+                Node::Chain(first, mut rest) if chained == Some(found) => {
+                    rest.push((op, right));
+                    Node::Chain(first, rest)
+                }
+                node => Node::Chain(Box::new(node), vec![(op, right)]),
+            };
+            node = self.nest(node)?;
+            chained = Some(found);
         }
         Ok(node)
     }
 
+    /// Signs before a power, the first sign outermost: `-a ** b` is `-(a ** b)`.
     fn factor(&mut self) -> Result<Node, String> {
-        match self.op(&["+", "-", "~"]) {
-            Some("+") => Ok(Node::Positive(Box::new(self.factor()?))),
-            Some("-") => Ok(Node::Negative(Box::new(self.factor()?))),
-            Some(_) => Ok(Node::Unary("Invert", Box::new(self.factor()?))),
-            None => {
-                let base = self.primary()?;
-                if self.op(&["**"]).is_some() {
-                    let exponent = self.factor()?;
-                    return Ok(Node::Binary(Op::Pow, Box::new(base), Box::new(exponent)));
-                }
-                Ok(base)
-            }
+        let mut signs = Vec::new();
+        while let Some(sign) = self.op(&["+", "-", "~"]) {
+            signs.push(sign);
         }
+        let base = self.primary()?;
+        let mut node = if self.op(&["**"]).is_some() {
+            let exponent = self.deeper(Self::factor)?;
+            self.nest(Node::Binary(Op::Pow, Box::new(base), Box::new(exponent)))?
+        } else {
+            base
+        };
+        for sign in signs.into_iter().rev() {
+            let operand = Box::new(node);
+            node = self.nest(match sign {
+                "+" => Node::Positive(operand),
+                "-" => Node::Negative(operand),
+                _ => Node::Unary("Invert", operand),
+            })?;
+        }
+        Ok(node)
     }
 
     fn primary(&mut self) -> Result<Node, String> {
@@ -1061,7 +1223,7 @@ impl Parser {
                 if self.op(&[")"]).is_some() {
                     return Ok(refused("Tuple"));
                 }
-                let inner = self.expression()?;
+                let inner = self.deeper(Self::expression)?;
                 if self.op(&[")"]).is_some() {
                     return Ok(inner);
                 }
@@ -1107,6 +1269,147 @@ mod tests {
             formula: text.to_owned(),
             custom_name: None,
         })
+        .unwrap()
+    }
+
+    /// The bound a formula is refused by, if any.
+    fn bound(text: &str) -> Option<String> {
+        let node = FormulaNode {
+            formula: text.to_owned(),
+            custom_name: None,
+        };
+        Formula::new(&node).err().map(|error| error.0)
+    }
+
+    /// The deepest formulas each bound allows: brackets, signs, powers, `not`, and a chain inside each bracket.
+    fn deepest() -> Vec<String> {
+        let depth = MAX_FORMULA_DEPTH;
+        vec![
+            format!("{}a{}", "(".repeat(depth), ")".repeat(depth)),
+            format!("{}a", "-".repeat(depth - 1)),
+            format!("{}a", "+-~".repeat(depth / 3)),
+            vec!["a"; depth].join("**"),
+            format!("{}a", "not ".repeat(depth - 1)),
+            format!(
+                "{}a{}",
+                "a*(".repeat(MAX_FORMULA_NODES / 3),
+                ")".repeat(MAX_FORMULA_NODES / 3)
+            ),
+            format!("{}a{}", "-(".repeat(depth / 2), ")".repeat(depth / 2)),
+            vec!["a"; MAX_FORMULA_NODES.div_ceil(2)].join("+"),
+        ]
+    }
+
+    /// A breakdown formula matches each value's rows by key, not by scanning every row for every value: 40,000
+    /// values take minutes the quadratic way.
+    #[test]
+    fn breakdown_formulas_are_linear_in_values() {
+        let rows = |series: usize, values: std::ops::Range<usize>| -> Vec<Row> {
+            values
+                .map(|at| {
+                    let mut row = Row::new();
+                    row.insert("breakdown_value".into(), json!(format!("v{at}")));
+                    row.insert("aggregated_value".into(), json!(at * (series + 1)));
+                    row
+                })
+                .collect()
+        };
+        let results = [rows(0, 0..40_000), rows(1, 20_000..60_000)];
+        let began = std::time::Instant::now();
+        let computed = apply(
+            &formula("A + B"),
+            &results,
+            Some("breakdown_value"),
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(began.elapsed() < std::time::Duration::from_secs(30));
+        assert_eq!(computed.len(), 60_000);
+        let total = |value: &str| {
+            computed
+                .iter()
+                .find(|row| row["breakdown_value"] == json!(value))
+                .map(|row| row["aggregated_value"].clone())
+        };
+        assert_eq!(total("v1"), Some(json!(1.0)));
+        assert_eq!(total("v30000"), Some(json!(90_000.0)));
+        assert_eq!(total("v59999"), Some(json!(119_998.0)));
+        assert_eq!(computed[0]["breakdown_value"], json!("v59999"));
+    }
+
+    /// A formula is refused past each bound with a 400 that names it, before any recursion goes deep.
+    #[test]
+    fn formulas_past_a_bound_are_refused() {
+        for text in deepest() {
+            assert_eq!(bound(&text), None, "{text}");
+        }
+        let depth = MAX_FORMULA_DEPTH;
+        let nested = "too deeply nested";
+        for (text, named) in [
+            (format!("a+{}", "b".repeat(MAX_FORMULA_BYTES - 2)), None),
+            (
+                format!("a+{}", "b".repeat(MAX_FORMULA_BYTES - 1)),
+                Some("1024"),
+            ),
+            (
+                format!("{}a{}", "(".repeat(depth + 1), ")".repeat(depth + 1)),
+                Some(nested),
+            ),
+            (format!("{}a", "-".repeat(depth)), Some(nested)),
+            (vec!["a"; depth + 1].join("**"), Some(nested)),
+            (format!("{}a", "not ".repeat(depth)), Some(nested)),
+            (
+                format!("{}a{}", "a*(".repeat(depth), ")".repeat(depth)),
+                Some(nested),
+            ),
+            (
+                vec!["a"; MAX_FORMULA_NODES.div_ceil(2) + 1].join("+"),
+                Some("at most 256"),
+            ),
+            // The review's cases: every one aborted the process before.
+            (
+                format!("{}a{}", "(".repeat(552), ")".repeat(552)),
+                Some("bytes"),
+            ),
+            (format!("{}a", "-".repeat(3001)), Some("bytes")),
+            (vec!["a"; 3002].join("**"), Some("bytes")),
+            (vec!["a"; 8077].join("+"), Some("bytes")),
+            (
+                format!("{}a{}", "-(".repeat(150), ")".repeat(150)),
+                Some(nested),
+            ),
+        ] {
+            match (bound(&text), named) {
+                (None, None) => {}
+                (Some(error), Some(named)) => assert!(error.contains(named), "{error}"),
+                (found, _) => panic!("{}: {found:?}", &text[..40]),
+            }
+        }
+        // Text over the bound is refused even where PostHog would only refuse it on a row.
+        assert!(bound(&"x".repeat(MAX_FORMULA_BYTES + 1)).is_some());
+    }
+
+    /// Each deepest formula a bound allows is read, checked, computed and dropped on a 2 MiB stack, an eighth of the
+    /// server's [`crate::THREAD_STACK`]; a debug build needs 512 KiB to 1 MiB.
+    #[test]
+    fn the_deepest_formulas_fit_a_small_stack() {
+        let worker = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                for text in deepest() {
+                    let formula = formula(&text);
+                    let series = vec![ints(&[3, 0, -2]); 2];
+                    let computed = formula.call(&series);
+                    assert!(
+                        computed.is_ok() != text.contains("not") || text.contains("~"),
+                        "{text}"
+                    );
+                    drop(formula);
+                }
+            })
+            .unwrap();
+        worker.join().unwrap();
     }
 
     fn ints(values: &[i64]) -> Vec<Option<Num>> {

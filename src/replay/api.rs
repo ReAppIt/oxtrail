@@ -238,7 +238,7 @@ pub async fn run(
     {
         return Err(QueryError::new("The query kind must be RecordingsQuery.").into());
     }
-    crate::query::filters::regex_budget(
+    crate::query::filters::filter_budget(
         [&query.events, &query.actions, &query.console_log_filters]
             .into_iter()
             .flatten()
@@ -246,6 +246,24 @@ pub async fn run(
             .chain(&query.properties)
             .chain(&query.having_predicates),
     )?;
+    let entities = [&query.events, &query.actions]
+        .into_iter()
+        .flatten()
+        .map(Vec::len)
+        .sum::<usize>();
+    if entities > filters::MAX_EVENTS {
+        return Err(QueryError::new(format!(
+            "The query filters by {entities} events and actions; it can have at most {}.",
+            filters::MAX_EVENTS
+        ))
+        .into());
+    }
+    for (what, ids) in [
+        ("session_ids", &query.session_ids),
+        ("distinct_ids", &query.distinct_ids),
+    ] {
+        crate::query::filters::within_list(what, ids.as_ref().map_or(0, Vec::len))?;
+    }
     let default_days = retention::project_recording_days(project);
     let order = query.order.as_deref().unwrap_or("start_time");
     let order_by = order_expression(order, default_days)
@@ -340,11 +358,15 @@ pub async fn run(
         window: (from_ms - DAY_MS, (to_ms + DAY_MS).min(now)),
         sessions: query.session_ids.as_deref(),
     };
-    conditions.extend(filters::conditions(&mut sql, &filters)?);
+    // Balanced: a chain of one term per filter is as tall as the filters are many, and Turso refuses past 100.
+    let filtered = filters::conditions(&mut sql, &filters)?;
+    if !filtered.is_empty() {
+        conditions.push(crate::query::filters::balanced(&filtered, " AND "));
+    }
     if let Some(predicates) = &query.having_predicates
         && let Some(part) = sql.condition(predicates)?
     {
-        conditions.push(format!("({part})"));
+        conditions.push(part);
     }
 
     let direction = if ascending { "ASC" } else { "DESC" };
