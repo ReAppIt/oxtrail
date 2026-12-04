@@ -81,6 +81,12 @@ pub fn routes() -> Router<AppState> {
         .route("/s", recordings())
         .route("/s/", recordings())
         .route("/static/{*file}", get(scripts::redirect))
+        .route(
+            "/api/surveys/",
+            any(crate::surveys::public::surveys).layer(DefaultBodyLimit::max(
+                crate::surveys::public::MAX_BODY_BYTES,
+            )),
+        )
         .layer(CorsLayer::very_permissive())
 }
 

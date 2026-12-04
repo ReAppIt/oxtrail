@@ -26,8 +26,9 @@ implementation is in `ee/hogai/`: Oxtrail writes its own text. Oxtrail's code: `
   `week_start_day` (0), `test_account_filters` (`[]`), `test_account_filters_default_checked` (false),
   `session_recording_opt_in`, `capture_console_log_opt_in`, `session_recording_retention_period`, `logs_settings`,
   `autocapture_exceptions_opt_in` (true: every `$exception` becomes an issue), `autocapture_opt_out`,
-  `autocapture_web_vitals_opt_in`, `capture_performance_opt_in`, `heatmaps_opt_in`, `surveys_opt_in` (false), and
-  `created_at`. `PATCH` changes only the name, session replay and retention settings and ignores the rest.
+  `autocapture_web_vitals_opt_in`, `capture_performance_opt_in`, `heatmaps_opt_in`, `surveys_opt_in` (false until set), and
+  `created_at`. `PATCH` changes only the name, session replay, retention and `surveys_opt_in` settings and ignores the
+  rest.
 - What the MCP server looks up around a tool call answers empty: `GET …/integrations/` (an empty page),
   `…/business_knowledge/sources/availability/` (`has_sources` and `has_repositories` false),
   `…/data_catalog/metric_availability/` (`has_metrics` false), `…/mcp_server_installations/available_tools/`

@@ -65,6 +65,7 @@ pub struct EventWriter {
     /// [`MAX_QUEUED_BYTES`] in [`BUDGET_UNIT`]s; what's queued holds its share until written.
     budget: Arc<Semaphore>,
     web: Arc<crate::web::Fill>,
+    surveys: Arc<crate::surveys::Cache>,
 }
 
 /// An event, the spool segment holding it, and its request's share of the queue's budget.
@@ -145,12 +146,13 @@ impl EventWriter {
         let (sender, receiver) = mpsc::channel(capacity);
         let (jobs, job_receiver) = mpsc::channel(WAITING_JOBS);
         let web = Arc::new(crate::web::Fill::default());
+        let surveys = Arc::new(crate::surveys::Cache::default());
         let task = tokio::spawn(run(
             db,
             receiver,
             job_receiver,
             spool.clone(),
-            web.clone(),
+            (web.clone(), surveys.clone()),
             fill_retry,
         ));
         let units = (budget_bytes / BUDGET_UNIT).clamp(1, Semaphore::MAX_PERMITS);
@@ -161,6 +163,7 @@ impl EventWriter {
                 spool,
                 budget: Arc::new(Semaphore::new(units)),
                 web,
+                surveys,
             },
             task,
         )
@@ -284,6 +287,11 @@ impl EventWriter {
         &self.web
     }
 
+    /// The running surveys the SDKs fetch, which the writer forgets when a responses limit ends one.
+    pub fn surveys(&self) -> Arc<crate::surveys::Cache> {
+        self.surveys.clone()
+    }
+
     async fn job(
         &self,
         write: Write,
@@ -400,6 +408,7 @@ async fn store_fresh(db: &mut toasty::Db, chunk: Vec<NewEvent>) -> anyhow::Resul
             &fresh,
             &mut Known::default(),
             &crate::web::Fill::default(),
+            &crate::surveys::Cache::default(),
         )
         .await?;
     }
@@ -439,6 +448,7 @@ struct Writer {
     receiver: mpsc::Receiver<Queued>,
     spool: Option<Arc<Mutex<Spool>>>,
     web: Arc<crate::web::Fill>,
+    surveys: Arc<crate::surveys::Cache>,
     known: Known,
     batch: Vec<Queued>,
     fills: VecDeque<Filling>,
@@ -453,7 +463,7 @@ async fn run(
     receiver: mpsc::Receiver<Queued>,
     mut jobs: mpsc::Receiver<Job>,
     spool: Option<Arc<Mutex<Spool>>>,
-    web: Arc<crate::web::Fill>,
+    (web, surveys): (Arc<crate::web::Fill>, Arc<crate::surveys::Cache>),
     fill_retry: Duration,
 ) {
     let mut writer = Writer {
@@ -461,6 +471,7 @@ async fn run(
         receiver,
         spool,
         web,
+        surveys,
         known: Known::default(),
         batch: Vec::with_capacity(MAX_BATCH),
         fills: VecDeque::new(),
@@ -580,8 +591,8 @@ impl Writer {
 
     async fn write_batch(&mut self) {
         let spool = self.spool.as_deref();
-        let failed =
-            write_events(&mut self.db, &self.batch, spool, &mut self.known, &self.web).await;
+        let shared = (&*self.web, &*self.surveys);
+        let failed = write_events(&mut self.db, &self.batch, spool, &mut self.known, shared).await;
         // Behind with no fill queued: a failed commit stored events without web rows, and its retry stored none.
         let unfilled = self.web.rebuilding().is_some()
             && !(self.fills.iter()).any(|fill| matches!(fill.write, Write::FillWeb(_)));
@@ -653,7 +664,7 @@ async fn write_events(
     batch: &[Queued],
     spool: Option<&Mutex<Spool>>,
     known: &mut Known,
-    web: &crate::web::Fill,
+    shared: Shared<'_>,
 ) -> bool {
     let mut segments: HashMap<u64, u64> = HashMap::new();
     for segment in batch.iter().filter_map(|queued| queued.segment) {
@@ -678,7 +689,7 @@ async fn write_events(
             .count()
             .max(1);
         let (transaction, after) = rest.split_at(size);
-        web_failed |= write_with_retries(db, transaction, known, web).await;
+        web_failed |= write_with_retries(db, transaction, known, shared).await;
         rest = after;
     }
     if let Some(spool) = spool {
@@ -761,13 +772,13 @@ async fn write_with_retries(
     db: &mut toasty::Db,
     batch: &[Queued],
     known: &mut Known,
-    web: &crate::web::Fill,
+    shared: Shared<'_>,
 ) -> bool {
     let (mut rest, mut web_failed) = (batch, false);
     let mut delay = Duration::from_millis(100);
     let mut attempt = 1;
     while !rest.is_empty() && attempt <= ATTEMPTS {
-        match write(db, rest, known, web).await {
+        match write(db, rest, known, shared).await {
             Ok(written) => {
                 rest = &rest[written.events..];
                 web_failed |= written.web_failed;
@@ -781,7 +792,7 @@ async fn write_with_retries(
         }
     }
     for queued in rest {
-        match write(db, std::slice::from_ref(queued), known, web).await {
+        match write(db, std::slice::from_ref(queued), known, shared).await {
             Ok(written) => web_failed |= written.web_failed,
             Err(error) => {
                 tracing::error!(%error, uuid = %queued.event.uuid, "event lost: it can't be written");
@@ -797,10 +808,11 @@ async fn write_all(
     batch: &[Queued],
     known: &mut Known,
     web: &crate::web::Fill,
+    surveys: &crate::surveys::Cache,
 ) -> toasty::Result<()> {
     let mut rest = batch;
     while !rest.is_empty() {
-        let written = write(db, rest, known, web).await?;
+        let written = write(db, rest, known, (web, surveys)).await?;
         rest = &rest[written.events..];
     }
     Ok(())
@@ -847,6 +859,9 @@ impl Repeats {
     }
 }
 
+/// What readers keep that the writer changes: the web tables' fill, and the running surveys.
+type Shared<'a> = (&'a crate::web::Fill, &'a crate::surveys::Cache);
+
 /// What one transaction of [`write`] stored.
 struct Written {
     /// How many of the batch's first events, at least one.
@@ -861,7 +876,7 @@ async fn write(
     db: &mut toasty::Db,
     batch: &[Queued],
     known: &mut Known,
-    web_fill: &crate::web::Fill,
+    (web_fill, surveys): Shared<'_>,
 ) -> toasty::Result<Written> {
     let mut tx = db.transaction().await?;
     let before = crate::web::last_rowid(&mut tx).await?;
@@ -870,6 +885,7 @@ async fn write(
     let mut sightings = Sightings::default();
     let mut types = crate::groups::Types::default();
     let mut groups = crate::groups::Groups::default();
+    let mut seen = Vec::new();
     let mut bytes = 0;
     let mut written = 0;
     let mut repeats = Repeats::default();
@@ -983,6 +999,17 @@ async fn write(
             ) {
                 bytes += web.add(facts);
             }
+            if let Some(row) = crate::surveys::Seen::read(
+                event.project_id,
+                event.uuid,
+                &event.event,
+                &event.distinct_id,
+                event.timestamp_ms,
+                &properties,
+            ) {
+                bytes += row.weight();
+                seen.push(row);
+            }
         }
         sightings.add(
             event.project_id,
@@ -1014,6 +1041,23 @@ async fn write(
             }
         }
     }
+    let mut ended = Vec::new();
+    if !seen.is_empty() {
+        // A savepoint, so failed survey rows never cost the events.
+        let mut savepoint = tx.transaction().await?;
+        match crate::surveys::store(&mut savepoint, &seen, crate::clock::now_ms()).await {
+            Ok(changed) => {
+                savepoint.commit().await?;
+                ended = changed;
+            }
+            Err(error) => {
+                let ids: std::collections::BTreeSet<_> =
+                    seen.iter().map(|row| row.survey_id).collect();
+                tracing::error!(%error, lost = seen.len(), surveys = ?ids, "storing survey rows failed");
+                savepoint.rollback().await?;
+            }
+        }
+    }
     let unknown = known.unknown(sightings);
     let mut stored = false;
     if !unknown.is_empty() {
@@ -1038,6 +1082,9 @@ async fn write(
     tx.commit().await?;
     if stored {
         known.remember(&unknown);
+    }
+    for project in ended {
+        surveys.forget(project);
     }
     Ok(Written {
         events: written,
@@ -1261,7 +1308,10 @@ mod tests {
                 db,
                 rest,
                 &mut Known::default(),
-                &crate::web::Fill::default(),
+                (
+                    &crate::web::Fill::default(),
+                    &crate::surveys::Cache::default(),
+                ),
             )
             .await
             .unwrap()
@@ -1636,9 +1686,15 @@ mod tests {
                 _budget: None,
             })
             .collect();
-        let written = write(&mut db.clone(), &batch, &mut Known::default(), &fill)
-            .await
-            .unwrap();
+        let surveys = crate::surveys::Cache::default();
+        let written = write(
+            &mut db.clone(),
+            &batch,
+            &mut Known::default(),
+            (&fill, &surveys),
+        )
+        .await
+        .unwrap();
         // The writer's own `web_failed` has not run: the events are visible, and the fill already says so.
         assert!(written.web_failed);
         assert_eq!(count(&db, "events").await, 2);
@@ -1680,7 +1736,15 @@ mod tests {
         let fill = Arc::new(crate::web::Fill::default());
         let (mut writing, filling) = (db.clone(), fill.clone());
         let task = tokio::spawn(async move {
-            write_events(&mut writing, &batch, None, &mut Known::default(), &filling).await
+            let surveys = crate::surveys::Cache::default();
+            write_events(
+                &mut writing,
+                &batch,
+                None,
+                &mut Known::default(),
+                (&filling, &surveys),
+            )
+            .await
         });
         rows(&db, "events", 1).await;
         assert!(fill.rebuilding().is_some());
@@ -1733,7 +1797,14 @@ mod tests {
         let turn = held.transaction().await.unwrap();
         let (mut writing, mut known, fill) =
             (db.clone(), Known::default(), crate::web::Fill::default());
-        let write = write_events(&mut writing, &batch, Some(&spool), &mut known, &fill);
+        let surveys = crate::surveys::Cache::default();
+        let write = write_events(
+            &mut writing,
+            &batch,
+            Some(&spool),
+            &mut known,
+            (&fill, &surveys),
+        );
         let check = async {
             tokio::time::timeout(Duration::from_secs(120), async {
                 while !lock(&spool).covers(&all) {
@@ -1777,10 +1848,16 @@ mod tests {
             segment: None,
             _budget: None,
         }];
-        let error = write(&mut db.clone(), &batch, &mut Known::default(), &fill)
-            .await
-            .err()
-            .expect("the commit fails");
+        let surveys = crate::surveys::Cache::default();
+        let error = write(
+            &mut db.clone(),
+            &batch,
+            &mut Known::default(),
+            (&fill, &surveys),
+        )
+        .await
+        .err()
+        .expect("the commit fails");
         assert!(error.to_string().contains("FOREIGN KEY"), "{error}");
         assert!(fill.rebuilding().is_some());
     }

@@ -254,7 +254,8 @@ posthog-js `packages/browser-common/src/feature-flags.ts`, `packages/node/src/cl
 - PostHog strips `siteAppsJS`, `token`, `survey_config` and `sessionRecording.domains` (setting `sessionRecording`
   to `false` when `Origin`/`Referer` is not in that list) before sending.
 
-**Minimal valid body** (no flags, no surveys, recording off):
+**Minimal valid body** (no flags, no surveys, recording off; Oxtrail sets `surveys` to the running surveys once the
+project opts in, [surveys.md](surveys.md) §2.3):
 ```json
 {"supportedCompression": ["gzip", "gzip-js"], "hasFeatureFlags": false,
  "analytics": {"endpoint": "/i/v0/e/"}, "elementsChainAsString": true,
@@ -326,8 +327,8 @@ posthog-js `packages/browser/src/posthog-core.ts`, `packages/browser/src/extensi
 ## 6. Out of scope, but called under default settings
 - `POST`/`DELETE /api/push_subscriptions/` (Android, iOS) once the app has a push token. Android skips it when
   config `push.appIds` lacks its app id and sends it when `push` is absent.
-- `GET /api/surveys/` and most `/static/*.js` (browser lazy scripts) load only when config enables a feature. The
-  exception: posthog-js from npm always loads `<api_host>/static/<version>/surveys.js`, then
+- `GET /api/surveys/` (served: [surveys.md](surveys.md) §2.2) and most `/static/*.js` (browser lazy scripts) load
+  only when config enables a feature. The exception: posthog-js from npm always loads `<api_host>/static/<version>/surveys.js`, then
   `/static/surveys.js?v=<version>` if that fails, even when remote config says `surveys: false`.
 - Not default: `/i/v1/logs` (`captureLog` or console capture), `/i/v1/ai/events` (`captureAi`), `/flags/definitions`
   and `.../feature_flags/<key>/remote_config` (posthog-node with a secret key).

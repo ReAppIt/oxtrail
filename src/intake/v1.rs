@@ -508,7 +508,8 @@ fn to_new_event(
     let enriched = lookups
         .geoip
         .map_or(0, |geoip| geoip.enrich(&mut properties, ip.as_deref()));
-    let person = persons::prepare(&event.event, &mut properties);
+    let mut person = persons::prepare(&event.event, &mut properties);
+    crate::surveys::last_seen(&event.event, &mut person, timestamp_ms);
     let exception = crate::errors::prepare_with(
         &event.event,
         &mut properties,

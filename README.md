@@ -11,7 +11,8 @@ and they work unchanged.
 > **Status:** early development. Events, persons, groups, trends, funnels, retention,
 > dashboards, web analytics, error issues (with source maps uploaded by PostHog's
 > CLI), logs and web session replay work, in the dashboard and through PostHog's API. Feature flags are served to
-> every SDK and through PostHog's API and MCP tools, without dashboard screens yet; surveys are not yet there.
+> every SDK and through PostHog's API and MCP tools, without dashboard screens yet; surveys reach the SDKs and their
+> results are in PostHog's API, with their dashboard screens to come.
 > Mobile replays are checked on devices in CI: Android, Flutter and React Native on an emulator, iOS on a simulator.
 
 Oxtrail is not affiliated with PostHog. It implements the API that PostHog's
@@ -219,7 +220,8 @@ old token stops working at once, in the SDKs and the Sentry DSN alike.
 | `/i/v1/logs`, `/v1/logs` | Logs over OTLP (protobuf or JSON): posthog-js and the native SDKs' `captureLog`, Convex's log stream, OpenTelemetry exporters |
 | `/s/` | Session recordings from posthog-js and the mobile SDKs |
 | `/flags/`, `/decide/` | Feature flags, evaluated as PostHog evaluates them ([docs/compat/flags.md](docs/compat/flags.md)) |
-| `/array/<token>/config`, `/config.js` | Remote config: session recording and web vitals as the project sets them, and whether the project has flags; no surveys |
+| `/array/<token>/config`, `/config.js` | Remote config: session recording, web vitals and running surveys as the project sets them, and whether the project has flags |
+| `/api/surveys/` | The project's running surveys, by token ([docs/compat/surveys.md](docs/compat/surveys.md)) |
 | `/static/…` | posthog-js's lazy-loaded scripts: redirected to the same files on npm (jsDelivr), not hosted |
 | `/_health` | `ok` while the database is reachable; 503 when it isn't, or when no database connection comes free within 1 s |
 | Any other `GET` page | The UI |
@@ -268,6 +270,7 @@ need a session.
 | `.../logs/query/`, `count/`, `count-ranges/`, `sparkline/`, `attributes/`, `values/`, `has_logs/` | Logs ([docs/compat/logs.md](docs/compat/logs.md)) |
 | `.../session_recordings/`, `.../:id/`, `snapshots/`, `console_logs/`, `bulk_delete/` | Session recordings, filtered by their session's events, persons and console logs ([docs/compat/replay.md](docs/compat/replay.md)) |
 | `.../feature_flags/` and its actions, `bulk_keys/`, `bulk_delete/`, `bulk_update_tags/` | Feature flags ([docs/compat/flags.md](docs/compat/flags.md)) |
+| `.../surveys/`, `.../:id/`, `launch/`, `stop/`, `stats/`, `responses/`, `GET .../surveys/stats/`, `.../responses_count/` | Surveys, their launch and stop, and their results ([docs/compat/surveys.md](docs/compat/surveys.md)) |
 | `POST /api/projects/:id/query/` | PostHog's typed queries: trends, funnels, retention, web analytics and web vitals, and recordings ([docs/compat/query.md](docs/compat/query.md)) |
 
 A project's `id` is its number (1, 2, …), as PostHog's are, and the one in its Sentry DSN; its
@@ -275,16 +278,16 @@ A project's `id` is its number (1, 2, …), as PostHog's are, and the one in its
 project (with `?token=<project token>`, that token's project); every project path also answers
 under `/api/environments/:id/`, and every `/api/` path with or without its trailing slash, which
 PostHog's CLI leaves out. A path Oxtrail doesn't serve
-answers 404 with a `detail` saying what it doesn't serve yet, such as surveys.
+answers 404 with a `detail` saying what it doesn't serve yet, such as survey summaries.
 
 PostHog's MCP server, built from its source (`services/mcp`) with
 `POSTHOG_API_BASE_URL` set to Oxtrail's address and a personal API key, answers
 its organization, project (switching projects too), persons, groups, event and property
 definitions, `read-data-schema`, insights, dashboards, trends, funnels,
-retention, web analytics, error tracking, logs, session recordings and feature flags tools;
+retention, web analytics, error tracking, logs, session recordings, feature flags and surveys tools;
 `tests/mcp` checks each against PostHog's own server (its group tools need a build
 from 2026-12-01 or later; an older one skips those checks). Its tools for what Oxtrail
-doesn't have yet, such as surveys, tell the agent so.
+doesn't have yet, such as survey summaries, tell the agent so.
 
 ## Examples
 

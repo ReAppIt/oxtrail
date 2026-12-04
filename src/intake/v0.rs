@@ -300,6 +300,8 @@ impl LegacyEvent {
         {
             timestamp_ms = at;
         }
+        let mut person = self.person;
+        crate::surveys::last_seen(&self.name, &mut person, timestamp_ms);
         NewEvent {
             uuid: self.uuid.unwrap_or_else(|| now_v7_at(timestamp_ms)),
             project_id,
@@ -309,7 +311,7 @@ impl LegacyEvent {
             received_at_ms,
             properties: self.properties,
             ip,
-            person: self.person,
+            person,
             exception: self.exception,
         }
     }

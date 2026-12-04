@@ -26,6 +26,7 @@ enum Bind {
     Int(i64),
     Real(f64),
     Uuid(uuid::Uuid),
+    Flag(bool),
 }
 
 /// The parameters of one statement; `?1` is always the project.
@@ -59,6 +60,10 @@ impl Binds {
         self.push(Bind::Uuid(value))
     }
 
+    pub fn flag(&mut self, value: bool) -> String {
+        self.push(Bind::Flag(value))
+    }
+
     /// How many parameters are bound, to [`Binds::rewind`] to.
     pub fn mark(&self) -> usize {
         self.0.len()
@@ -77,12 +82,53 @@ impl Binds {
         sql: &str,
         columns: &[Type],
     ) -> toasty::Result<Vec<Row>> {
+        let (mut db, query) = (db.clone(), self.prepare(sql).column_types(columns.to_vec()));
+        let values = crate::db::statement(async move { query.exec(&mut db).await }).await?;
+        Ok(records(values))
+    }
+
+    /// Runs `sql` on `executor` in place, such as inside a transaction.
+    pub async fn query_on(
+        self,
+        executor: &mut dyn toasty::Executor,
+        sql: &str,
+        columns: &[Type],
+    ) -> toasty::Result<Vec<Row>> {
+        let query = self.prepare(sql).column_types(columns.to_vec());
+        Ok(records(query.exec(executor).await?))
+    }
+
+    /// Runs the write `sql` on `executor`; returns how many rows it changed.
+    pub async fn execute_on(
+        self,
+        executor: &mut dyn toasty::Executor,
+        sql: &str,
+    ) -> toasty::Result<u64> {
+        self.check(sql);
+        let mut statement = toasty::sql::statement(sql);
+        for bind in self.0 {
+            statement = match bind {
+                Bind::Text(value) => statement.bind(value),
+                Bind::Int(value) => statement.bind(value),
+                Bind::Real(value) => statement.bind(value),
+                Bind::Uuid(value) => statement.bind(value.as_bytes().to_vec()),
+                Bind::Flag(value) => statement.bind(value),
+            };
+        }
+        statement.exec(executor).await
+    }
+
+    fn check(&self, sql: &str) {
         debug_assert_eq!(
             placeholders(sql),
             (1..=self.0.len()).collect(),
             "{} values bound, the placeholders of: {sql}",
             self.0.len()
         );
+    }
+
+    fn prepare(self, sql: &str) -> toasty::sql::Query {
+        self.check(sql);
         let mut query = toasty::sql::query(sql);
         for bind in self.0 {
             query = match bind {
@@ -91,18 +137,21 @@ impl Binds {
                 Bind::Real(value) => query.bind(value),
                 // Toasty stores UUIDs as 16-byte blobs; its Turso driver can't bind a Uuid in raw SQL yet.
                 Bind::Uuid(value) => query.bind(value.as_bytes().to_vec()),
+                Bind::Flag(value) => query.bind(value),
             };
         }
-        let (mut db, query) = (db.clone(), query.column_types(columns.to_vec()));
-        let values = crate::db::statement(async move { query.exec(&mut db).await }).await?;
-        Ok(values
-            .into_iter()
-            .filter_map(|value| match value {
-                Cell::Record(record) => Some(Row(record.fields)),
-                _ => None,
-            })
-            .collect())
+        query
     }
+}
+
+fn records(values: Vec<Cell>) -> Vec<Row> {
+    values
+        .into_iter()
+        .filter_map(|value| match value {
+            Cell::Record(record) => Some(Row(record.fields)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The numbers of the `?N` placeholders in `sql`, outside quotes.
@@ -186,6 +235,14 @@ impl Row {
             Cell::F64(number) => Some(*number),
             Cell::I64(number) => Some(*number as f64),
             _ => None,
+        }
+    }
+
+    /// A boolean column; NULL reads as `None`.
+    pub fn optional_flag(&self, index: usize) -> Option<bool> {
+        match self.cell(index) {
+            Cell::Null => None,
+            _ => Some(self.flag(index)),
         }
     }
 
