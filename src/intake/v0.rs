@@ -301,7 +301,13 @@ impl LegacyEvent {
             timestamp_ms = at;
         }
         let mut person = self.person;
-        crate::surveys::last_seen(&self.name, &mut person, timestamp_ms);
+        let mut properties = self.properties;
+        if self.name == "survey shown"
+            && let Ok(mut parsed) = serde_json::from_str::<Map<String, Value>>(&properties)
+        {
+            crate::surveys::last_seen(&self.name, &mut parsed, &mut person, timestamp_ms);
+            properties = Value::Object(parsed).to_string();
+        }
         NewEvent {
             uuid: self.uuid.unwrap_or_else(|| now_v7_at(timestamp_ms)),
             project_id,
@@ -309,7 +315,7 @@ impl LegacyEvent {
             distinct_id: self.distinct_id,
             timestamp_ms,
             received_at_ms,
-            properties: self.properties,
+            properties,
             ip,
             person,
             exception: self.exception,

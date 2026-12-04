@@ -114,3 +114,8 @@ snapshot_name = "0021_snapshot.toml"
 id = 4074143605212313915
 name = "0022_symbol_index_size.sql"
 snapshot_name = "0022_snapshot.toml"
+
+[[migrations]]
+id = 1440282542986907687
+name = "0023_survey_responses.sql"
+snapshot_name = "0023_snapshot.toml"

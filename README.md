@@ -287,7 +287,7 @@ need a session.
 | `.../logs/query/`, `count/`, `count-ranges/`, `sparkline/`, `attributes/`, `values/`, `has_logs/` | Logs ([docs/compat/logs.md](docs/compat/logs.md)) |
 | `.../session_recordings/`, `.../:id/`, `snapshots/`, `console_logs/`, `bulk_delete/` | Session recordings, filtered by their session's events, persons and console logs ([docs/compat/replay.md](docs/compat/replay.md)) |
 | `.../feature_flags/` and its actions, `bulk_keys/`, `bulk_delete/`, `bulk_update_tags/` | Feature flags ([docs/compat/flags.md](docs/compat/flags.md)) |
-| `.../surveys/`, `.../:id/`, `launch/`, `stop/`, `stats/`, `responses/`, `GET .../surveys/stats/`, `.../responses_count/` | Surveys, their launch and stop, and their results ([docs/compat/surveys.md](docs/compat/surveys.md)) |
+| `.../surveys/`, `.../:id/`, `launch/`, `stop/`, `stats/`, `responses/`, `responses/:uuid/archive/`, `GET .../surveys/stats/`, `.../responses_count/`, `.../question_labels/` | Surveys, their launch and stop, their results, archived responses and question labels ([docs/compat/surveys.md](docs/compat/surveys.md)) |
 | `POST /api/projects/:id/query/` | PostHog's typed queries: trends, funnels, retention, web analytics and web vitals, and recordings ([docs/compat/query.md](docs/compat/query.md)) |
 
 A project's `id` is its number (1, 2, …), as PostHog's are, and the one in its Sentry DSN; its

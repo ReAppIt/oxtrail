@@ -11,9 +11,9 @@ use axum::{Json, Router};
 use serde_json::{Map, Value, json};
 use toasty::stmt::Type;
 
-use super::results::{self, Filters, ReadError, Reading};
+use super::results::{self, Filters, ReadError, Scope};
 use super::validate::{self, DEFAULT_LANGUAGE, Refusal};
-use super::{MAX_RUNNING, MAX_SURVEY_BYTES, MAX_SURVEYS};
+use super::{MAX_RUNNING, MAX_RUNNING_BYTES, MAX_SURVEY_BYTES, MAX_SURVEYS};
 use crate::api::insights::{user_basic, users};
 use crate::api::rows::{Binds, Row, iso};
 use crate::api::{find_project, unavailable};
@@ -31,6 +31,14 @@ const DELETE_STEP: u64 = 5_000;
 const MAX_RESPONSES_PAGE: usize = 500;
 /// Survey ids `responses_count` takes.
 const MAX_IDS: usize = MAX_SURVEYS;
+/// Archived responses one survey keeps.
+pub const MAX_ARCHIVED: usize = 100_000;
+/// Bytes of a question's text `question_labels/` answers; longer texts are cut with `…`.
+pub const MAX_LABEL: usize = 200;
+/// Surveys `question_labels/` reads at a time.
+const LABELS_CHUNK: usize = 10;
+/// Bytes of a page's `results` as JSON; the survey or response that would pass it starts the next page.
+pub const MAX_PAGE_BYTES: usize = 8 << 20;
 /// Fields that change what the SDKs show; a running survey keeps them (docs/compat/surveys.md §3.4).
 const LOCKED_WHILE_RUNNING: [&str; 7] = [
     "type",
@@ -52,6 +60,10 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/projects/{project}/surveys/activity/", get(activity))
         .route(
+            "/api/projects/{project}/surveys/question_labels/",
+            get(question_labels),
+        )
+        .route(
             "/api/projects/{project}/surveys/{survey}/",
             get(read).patch(update).put(update).delete(delete),
         )
@@ -67,6 +79,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/projects/{project}/surveys/{survey}/responses/",
             get(responses),
+        )
+        .route(
+            "/api/projects/{project}/surveys/{survey}/responses/{response}/{action}/",
+            post(archive_response),
         )
         .route(
             "/api/projects/{project}/surveys/{survey}/archived-response-uuids/",
@@ -94,7 +110,7 @@ fn refuse(attr: Option<&str>, code: &str, detail: impl Into<String>) -> Refused 
 }
 
 fn refused(refusal: Refusal) -> Response {
-    invalid(Some(refusal.attr), refusal.code, refusal.detail)
+    invalid(Some(&refusal.attr), refusal.code, refusal.detail)
 }
 
 fn not_found() -> Response {
@@ -127,6 +143,57 @@ impl Failure {
 }
 
 type Written<T> = Result<T, Failure>;
+
+/// A page's answer: `results` first, written one item at a time up to [`MAX_PAGE_BYTES`], then the other keys.
+struct Page {
+    text: String,
+    /// Items written.
+    taken: usize,
+}
+
+impl Page {
+    const START: &str = r#"{"results":["#;
+
+    fn new() -> Self {
+        Self {
+            text: Self::START.to_owned(),
+            taken: 0,
+        }
+    }
+
+    /// Writes `item` unless it would take the results past [`MAX_PAGE_BYTES`]; the first item is always written.
+    fn push(&mut self, item: &str) -> bool {
+        let written = self.text.len() - Self::START.len();
+        let comma = usize::from(self.taken > 0);
+        if self.taken > 0 && written + comma + item.len() > MAX_PAGE_BYTES {
+            return false;
+        }
+        if comma == 1 {
+            self.text.push(',');
+        }
+        self.text.push_str(item);
+        self.taken += 1;
+        true
+    }
+
+    /// Skips an item that is gone, so `next` continues past it.
+    fn skip(&mut self) {
+        self.taken += 1;
+    }
+
+    /// The answer, `rest`'s keys after `results`.
+    fn answer(mut self, rest: Value) -> Response {
+        let rest = rest.to_string();
+        self.text.push(']');
+        if rest.len() > 2 {
+            self.text.push(',');
+            self.text.push_str(&rest[1..]);
+        } else {
+            self.text.push('}');
+        }
+        ([(header::CONTENT_TYPE, "application/json")], self.text).into_response()
+    }
+}
 
 /// The query string, the last value of each key kept.
 fn params(query: Option<String>) -> BTreeMap<String, String> {
@@ -178,7 +245,7 @@ fn truthy(params: &BTreeMap<String, String>, key: &str) -> Option<bool> {
 
 const SELECT: &str = "SELECT id, name, description, type, questions, conditions, appearance, schedule, start_date_ms, \
      end_date_ms, archived, responses_limit, enable_partial_responses, translations, base_language, created_by, \
-     created_at_ms, updated_at_ms FROM surveys";
+     created_at_ms, updated_at_ms, submissions FROM surveys";
 /// One survey by its key: Turso's planner otherwise takes the created-at index and filters the project's surveys.
 const BY_KEY: &str = " INDEXED BY sqlite_autoindex_surveys_1 WHERE project_id = ?1 AND id = ?2";
 
@@ -199,6 +266,7 @@ const COLUMNS: &[Type] = &[
     Type::String,
     Type::String,
     Type::Bytes,
+    Type::I64,
     Type::I64,
     Type::I64,
 ];
@@ -224,13 +292,14 @@ fn survey(project: uuid::Uuid, row: &Row) -> Survey {
         created_by: row.optional_uuid(15),
         created_at_ms: row.int(16),
         updated_at_ms: row.int(17),
+        submissions: row.optional_int(18),
     }
 }
 
 /// What the list filters by, newest first, by `index_surveys_by_project_id_and_created_at_ms`.
-const LISTED: &str = "SELECT id, name, description, type, start_date_ms, end_date_ms, archived, created_by, \
-     octet_length(questions) + coalesce(octet_length(conditions), 0) + coalesce(octet_length(appearance), 0) \
-     + coalesce(octet_length(translations), 0) FROM surveys WHERE project_id = ?1 ORDER BY created_at_ms DESC, id DESC";
+/// The list's filter columns; `?2` asks for descriptions, which only a search reads.
+const LISTED: &str = "SELECT id, name, CASE WHEN ?2 THEN description END, type, start_date_ms, end_date_ms, archived, \
+     created_by FROM surveys WHERE project_id = ?1 ORDER BY created_at_ms DESC, id DESC";
 const LISTED_COLUMNS: &[Type] = &[
     Type::Bytes,
     Type::String,
@@ -240,12 +309,9 @@ const LISTED_COLUMNS: &[Type] = &[
     Type::I64,
     Type::Bool,
     Type::Bytes,
-    Type::I64,
 ];
-/// Bytes of a survey's answer in the list beyond its texts and JSON fields.
-const LISTED_OVERHEAD: usize = 2_048;
 /// Surveys of a list page read and written into the answer at once, so a page never holds all its surveys twice.
-const PAGE_CHUNK: usize = 50;
+const PAGE_CHUNK: usize = 10;
 
 /// A survey as the list's filters see it.
 struct Listed {
@@ -257,14 +323,16 @@ struct Listed {
     end_date_ms: Option<i64>,
     archived: bool,
     created_by: Option<uuid::Uuid>,
-    /// Bytes of its stored JSON fields, to size the answer once.
-    json_bytes: usize,
 }
 
-async fn listed(db: &toasty::Db, project: uuid::Uuid) -> toasty::Result<Vec<Listed>> {
-    let rows = Binds::new(project)
-        .query(db, LISTED, LISTED_COLUMNS)
-        .await?;
+async fn listed(
+    db: &toasty::Db,
+    project: uuid::Uuid,
+    descriptions: bool,
+) -> toasty::Result<Vec<Listed>> {
+    let mut binds = Binds::new(project);
+    binds.flag(descriptions);
+    let rows = binds.query(db, LISTED, LISTED_COLUMNS).await?;
     Ok(rows
         .iter()
         .map(|row| Listed {
@@ -276,7 +344,6 @@ async fn listed(db: &toasty::Db, project: uuid::Uuid) -> toasty::Result<Vec<List
             end_date_ms: row.optional_int(5),
             archived: row.flag(6),
             created_by: row.optional_uuid(7),
-            json_bytes: usize::try_from(row.int(8)).unwrap_or(0),
         })
         .collect())
 }
@@ -415,19 +482,20 @@ async fn list(
         (Ok(limit), Ok(offset)) => (limit, offset),
         (Err(response), _) | (_, Err(response)) => return *response,
     };
+    let search = params.get("search").map(|search| search.to_lowercase());
     let mut db = state.db.clone();
-    let (surveys, users) = match (listed(&state.db, project.id).await, users(&mut db).await) {
+    let listed = listed(&state.db, project.id, search.is_some()).await;
+    let (surveys, users) = match (listed, users(&mut db).await) {
         (Ok(surveys), Ok(users)) => (surveys, users),
         (Err(error), _) | (_, Err(error)) => return unavailable(error),
     };
-    let search = params.get("search").map(|search| search.to_lowercase());
     let ids: Option<HashSet<String>> = params
         .get("ids")
         .map(|ids| ids.split(',').map(|id| id.trim().to_lowercase()).collect());
     let creators: Option<HashSet<String>> = params
         .get("created_by")
         .map(|ids| ids.split(',').map(|id| id.trim().to_lowercase()).collect());
-    let kept: Vec<(uuid::Uuid, usize)> = surveys
+    let kept: Vec<uuid::Uuid> = surveys
         .iter()
         .filter(|survey| {
             truthy(&params, "archived").is_none_or(|archived| survey.archived == archived)
@@ -454,10 +522,7 @@ async fn list(
                 })
                 && params.get("linked_flag_id").is_none_or(String::is_empty)
         })
-        .map(|survey| {
-            let texts = survey.name.len() + survey.description.len();
-            (survey.id, texts + survey.json_bytes + LISTED_OVERHEAD)
-        })
+        .map(|survey| survey.id)
         .collect();
     drop(surveys);
     let count = kept.len();
@@ -470,20 +535,9 @@ async fn list(
             .finish();
         format!("/api/projects/{}/surveys/?{query}", project.number)
     };
-    let mut answer = json!({
-        "count": count,
-        "next": (offset.saturating_add(limit) < count).then(|| url(offset + limit)),
-        "previous": (offset > 0).then(|| url(offset.saturating_sub(limit))),
-    })
-    .to_string();
-    let (page, sizes): (Vec<uuid::Uuid>, Vec<usize>) =
-        kept.into_iter().skip(offset).take(limit).unzip();
-    // Sized once: a doubling buffer of a 64 MB page would briefly hold three times that.
-    answer.reserve(sizes.iter().sum::<usize>() + 16);
-    answer.pop();
-    answer.push_str(r#","results":["#);
-    let mut first = true;
-    for chunk in page.chunks(PAGE_CHUNK) {
+    let page_ids: Vec<uuid::Uuid> = kept.into_iter().skip(offset).take(limit).collect();
+    let mut page = Page::new();
+    'chunks: for chunk in page_ids.chunks(PAGE_CHUNK) {
         let mut found: HashMap<uuid::Uuid, Survey> =
             match by_ids(&state.db, project.id, chunk).await {
                 Ok(found) => found
@@ -492,17 +546,23 @@ async fn list(
                     .collect(),
                 Err(error) => return unavailable(error),
             };
-        // A survey deleted since the filters read it is left out.
-        for survey in chunk.iter().filter_map(|id| found.remove(id)) {
-            if !first {
-                answer.push(',');
+        for id in chunk {
+            // A survey deleted since the filters read it is left out.
+            let Some(survey) = found.remove(id) else {
+                page.skip();
+                continue;
+            };
+            if !page.push(&survey_json(&survey, &users).to_string()) {
+                break 'chunks;
             }
-            first = false;
-            answer.push_str(&survey_json(&survey, &users).to_string());
         }
     }
-    answer.push_str("]}");
-    ([(header::CONTENT_TYPE, "application/json")], answer).into_response()
+    let end = offset + page.taken;
+    page.answer(json!({
+        "count": count,
+        "next": (end < count).then(|| url(end)),
+        "previous": (offset > 0).then(|| url(offset.saturating_sub(limit))),
+    }))
 }
 
 async fn read(
@@ -541,6 +601,28 @@ fn with_defaults(appearance: Option<Map<String, Value>>) -> Map<String, Value> {
     );
     merged.extend(appearance.unwrap_or_default());
     merged
+}
+
+/// A widget with no `widgetType` gets the tab and label PostHog's editor gives one, since no SDK shows it otherwise.
+fn widget_defaults(survey: &mut Survey) {
+    if survey.kind != "widget" {
+        return;
+    }
+    let mut appearance = match parsed(survey.appearance.as_deref()) {
+        Value::Object(appearance) => appearance,
+        _ => Map::new(),
+    };
+    if appearance
+        .get("widgetType")
+        .is_some_and(|kind| !kind.is_null())
+    {
+        return;
+    }
+    appearance.insert("widgetType".into(), Value::String("tab".into()));
+    if appearance.get("widgetLabel").is_none_or(Value::is_null) {
+        appearance.insert("widgetLabel".into(), Value::String("Feedback".into()));
+    }
+    survey.appearance = Some(Value::Object(appearance).to_string());
 }
 
 /// The survey as it would be stored: within its bound, not shuffling questions that branch, and with no
@@ -668,32 +750,72 @@ async fn count(
     Ok(rows.first().map_or(0, |row| row.int(0)) as usize)
 }
 
-/// Refuses a survey that would start being served when [`MAX_RUNNING`] already are.
+/// Refuses a survey that would start being served when [`MAX_RUNNING`] already are, or that would take the
+/// project's served texts past [`MAX_RUNNING_BYTES`] by starting or growing.
 async fn room_to_run(
     executor: &mut dyn toasty::Executor,
     before: Option<&Survey>,
     after: &Survey,
 ) -> Written<()> {
-    if !served(after) || before.is_some_and(served) {
+    if !served(after) {
         return Ok(());
     }
-    let running = count(
-        executor,
-        after.project_id,
-        " AND NOT archived AND start_date_ms IS NOT NULL AND end_date_ms IS NULL",
-    )
-    .await?;
-    if running >= MAX_RUNNING {
+    let was = before.filter(|before| served(before));
+    if was.is_none() {
+        let running = count(
+            executor,
+            after.project_id,
+            " AND NOT archived AND start_date_ms IS NOT NULL AND end_date_ms IS NULL",
+        )
+        .await?;
+        if running >= MAX_RUNNING {
+            return Err(Failure::Answer(invalid(
+                None,
+                "invalid_input",
+                format!(
+                    "A project runs at most {MAX_RUNNING} surveys at once, and {running} are running: stop one first."
+                ),
+            )));
+        }
+    }
+    let size = served_bytes(after);
+    if was.is_some_and(|before| served_bytes(before) >= size) {
+        return Ok(());
+    }
+    let mut binds = Binds::new(after.project_id);
+    binds.uuid(after.id);
+    let rows = binds.query_on(executor, SERVED_BYTES, &[Type::I64]).await?;
+    let others = rows.first().map_or(0, |row| row.int(0)) as usize;
+    if others + size > MAX_RUNNING_BYTES {
         return Err(Failure::Answer(invalid(
             None,
             "invalid_input",
             format!(
-                "A project runs at most {MAX_RUNNING} surveys at once, and {running} are running: stop one first."
+                "A project's running surveys are served in at most {MAX_RUNNING_BYTES} bytes of names, questions, \
+                 conditions, appearance and translations; with this one they would take {}. Stop a survey or \
+                 shorten this one.",
+                others + size
             ),
         )));
     }
     Ok(())
 }
+
+/// Bytes of the texts the SDKs are served of `survey`, as [`MAX_RUNNING_BYTES`] counts them.
+fn served_bytes(survey: &Survey) -> usize {
+    survey.name.len()
+        + survey.questions.len()
+        + [&survey.conditions, &survey.appearance, &survey.translations]
+            .iter()
+            .map(|text| text.as_ref().map_or(0, String::len))
+            .sum::<usize>()
+}
+
+/// [`served_bytes`] of the project's running surveys other than `?2`.
+const SERVED_BYTES: &str = "SELECT coalesce(sum(octet_length(name) + octet_length(questions) \
+     + coalesce(octet_length(conditions), 0) + coalesce(octet_length(appearance), 0) \
+     + coalesce(octet_length(translations), 0)), 0) FROM surveys WHERE project_id = ?1 AND id != ?2 AND NOT archived \
+     AND start_date_ms IS NOT NULL AND end_date_ms IS NULL";
 
 /// Whether the survey has a response: a `survey sent`, or a dismissal or abandonment with an answer.
 async fn has_responses(
@@ -881,7 +1003,7 @@ async fn create(
     let mut questions = fields.questions.unwrap_or_default();
     validate::assign_ids(&mut questions);
     let now = now_ms();
-    let survey = Survey {
+    let mut survey = Survey {
         project_id: project.id,
         id: uuid::Uuid::now_v7(),
         name: fields.name.unwrap_or_default(),
@@ -907,7 +1029,9 @@ async fn create(
         created_by: Some(user.id),
         created_at_ms: now,
         updated_at_ms: now,
+        submissions: None,
     };
+    widget_defaults(&mut survey);
     if let Err(response) = fits(&survey) {
         return *response;
     }
@@ -1073,6 +1197,7 @@ async fn update(
         let fields = validate::read(&body, false, &base)
             .map_err(|refusal| Failure::Answer(refused(refusal)))?;
         let mut after = merged(&before, fields, now_ms());
+        widget_defaults(&mut after);
         editable(tx, &before, &after).await?;
         let mut questions = objects(&after.questions);
         validate::assign_ids(&mut questions);
@@ -1204,46 +1329,63 @@ async fn delete(
     crate::db::detached(remove(state, project.id, id)).await
 }
 
-/// Deletes a survey's `survey_events` rows; `limit` such as ` LIMIT 5000`.
-fn rows_of(limit: &str) -> String {
+/// The tables that hold a survey's rows, each with the index its `project_id, survey_id` range is read through.
+const SURVEY_ROWS: [(&str, &str); 3] = [
+    ("survey_events", EVENTS_INDEX),
+    (
+        "survey_submissions",
+        "sqlite_autoindex_survey_submissions_1",
+    ),
+    (
+        "survey_archived_responses",
+        "sqlite_autoindex_survey_archived_responses_1",
+    ),
+];
+
+/// Deletes a survey's rows of `table`; `limit` such as ` LIMIT 5000`.
+fn rows_of(table: &str, index: &str, limit: &str) -> String {
     format!(
-        "DELETE FROM survey_events WHERE rowid IN (SELECT rowid FROM survey_events INDEXED BY {EVENTS_INDEX} \
+        "DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} INDEXED BY {index} \
          WHERE project_id = ?1 AND survey_id = ?2{limit})"
     )
 }
 
-/// Deletes the survey's `survey_events` rows [`DELETE_STEP`] a transaction, so the writer keeps its turns, then the
-/// survey with the rows that arrived meanwhile; a delete cut short leaves the survey with fewer rows.
+/// Deletes the survey's rows [`DELETE_STEP`] a transaction, so the writer keeps its turns, then the survey with the
+/// rows that arrived meanwhile; a delete cut short leaves the survey with fewer rows.
 async fn remove(state: AppState, project: uuid::Uuid, id: uuid::Uuid) -> Response {
     match one(&mut state.db.clone(), project, id).await {
         Ok(Some(_)) => {}
         Ok(None) => return not_found(),
         Err(error) => return unavailable(error),
     }
-    let step = rows_of(&format!(" LIMIT {DELETE_STEP}"));
-    loop {
-        let deleted: Written<u64> = transaction!(state, |tx| async {
-            let mut binds = Binds::new(project);
-            binds.uuid(id);
-            Ok(binds.execute_on(tx, &step).await?)
-        });
-        match deleted {
-            Ok(count) if count < DELETE_STEP => break,
-            Ok(_) => {}
-            Err(failure) => return failure.respond(),
+    for (table, index) in SURVEY_ROWS {
+        let step = rows_of(table, index, &format!(" LIMIT {DELETE_STEP}"));
+        loop {
+            let deleted: Written<u64> = transaction!(state, |tx| async {
+                let mut binds = Binds::new(project);
+                binds.uuid(id);
+                Ok(binds.execute_on(tx, &step).await?)
+            });
+            match deleted {
+                Ok(count) if count < DELETE_STEP => break,
+                Ok(_) => {}
+                Err(failure) => return failure.respond(),
+            }
         }
     }
     let written: Written<Survey> = transaction!(state, |tx| async {
         let Some(survey) = one(tx, project, id).await? else {
             return Err(Failure::Answer(not_found()));
         };
-        for sql in [
-            rows_of(""),
-            "DELETE FROM surveys WHERE project_id = ?1 AND id = ?2".into(),
-        ] {
+        let rest = SURVEY_ROWS.map(|(table, index)| rows_of(table, index, ""));
+        for sql in rest
+            .iter()
+            .map(String::as_str)
+            .chain(["DELETE FROM surveys WHERE project_id = ?1 AND id = ?2"])
+        {
             let mut binds = Binds::new(project);
             binds.uuid(id);
-            binds.execute_on(tx, &sql).await?;
+            binds.execute_on(tx, sql).await?;
         }
         Ok(survey)
     });
@@ -1294,10 +1436,68 @@ fn too_many(keys: &str) -> Response {
         None,
         "invalid_input",
         format!(
-            "This range holds more than {} survey events; ask for a shorter one with {keys}.",
+            "This range holds more than {} survey responses; ask for a shorter one with {keys}.",
             results::MAX_RESULT_EVENTS
         ),
     )
+}
+
+fn read_failed(error: ReadError, keys: &str) -> Response {
+    match error {
+        ReadError::TooMany => too_many(keys),
+        ReadError::TooLarge => invalid(
+            None,
+            "invalid_input",
+            format!(
+                "This range's survey responses hold more than {} MiB, the most one request reads; ask for a shorter \
+                 one with {keys}.",
+                results::MAX_RESULT_BYTES >> 20
+            ),
+        ),
+        ReadError::Database(error) => unavailable(error),
+    }
+}
+
+/// Runs a results request's reads in one heavy-read turn; 429, as a query's, when none comes free in time.
+async fn in_turn(state: &AppState, read: impl std::future::Future<Output = Response>) -> Response {
+    state
+        .reads
+        .run(read)
+        .await
+        .unwrap_or_else(|_| crate::query::Failure::Busy.into_response())
+}
+
+/// The uuids of the survey's archived responses.
+async fn archived(
+    db: &toasty::Db,
+    project: uuid::Uuid,
+    survey: uuid::Uuid,
+) -> toasty::Result<HashSet<uuid::Uuid>> {
+    let mut binds = Binds::new(project);
+    binds.uuid(survey);
+    let rows = binds.query(db, ARCHIVED, &[Type::Bytes]).await?;
+    Ok(rows.iter().map(|row| row.uuid(0)).collect())
+}
+
+const ARCHIVED: &str =
+    "SELECT response_uuid FROM survey_archived_responses WHERE project_id = ?1 AND survey_id = ?2";
+
+/// `{stats, rates}` of `scope` from its counts and response rows, archived ones left out when it asks.
+async fn scope_stats(
+    db: &toasty::Db,
+    project: uuid::Uuid,
+    scope: &Scope,
+) -> Result<Value, ReadError> {
+    let shown = scope.tally(db, project, false).await?;
+    let dismissed = scope.tally(db, project, true).await?;
+    let both = scope.both(db, project).await?;
+    let mut responses = scope.responses(db, project, true, false).await?;
+    if scope.exclude_archived
+        && let Some(survey) = scope.survey
+    {
+        responses.without(&archived(db, project, survey).await?);
+    }
+    Ok(results::stats(shown, dismissed, both, &responses))
 }
 
 async fn stats(
@@ -1316,44 +1516,64 @@ async fn stats(
     };
     let params = params(query);
     let now = now_ms();
-    let (from, to) = match window(&params, ["date_from", "date_to"], now) {
+    let (date_from, date_to) = match window(&params, ["date_from", "date_to"], now) {
         Ok(window) => window,
         Err(response) => return *response,
     };
     let start = survey.start_date_ms.unwrap_or(survey.created_at_ms);
-    let from = from.map_or(start, |from| from.max(start));
-    let end = survey.end_date_ms.unwrap_or(now);
-    let to = to.map_or(end, |to| survey.end_date_ms.map_or(to, |end| to.min(end)));
-    let per_question = truthy(&params, "include_per_question_stats") == Some(true);
-    let reading = Reading {
+    let from = date_from.map_or(start, |from| from.max(start));
+    let to = match (date_to, survey.end_date_ms) {
+        (Some(to), Some(end)) => to.min(end),
+        (to, end) => to.or(end).unwrap_or(i64::MAX),
+    };
+    let scope = Scope {
         survey: Some(survey.id),
         from_ms: from,
         to_ms: to,
-        all_kinds: true,
-        persons: true,
-        answers: per_question,
+        exclude_archived: truthy(&params, "exclude_archived") == Some(true),
     };
-    let events = if from > to {
-        Vec::new()
-    } else {
-        match reading.read(&state.db, project.id).await {
-            Ok(events) => events,
-            Err(ReadError::TooMany) => return too_many("date_from and date_to"),
-            Err(ReadError::Database(error)) => return unavailable(error),
+    let per_question =
+        (truthy(&params, "include_per_question_stats") == Some(true)).then(|| Scope {
+            survey: Some(survey.id),
+            from_ms: date_from.unwrap_or(start),
+            to_ms: date_to.unwrap_or_else(|| survey.end_date_ms.unwrap_or(now)),
+            exclude_archived: false,
+        });
+    in_turn(&state, async {
+        let mut answer = if from > to {
+            results::stats(
+                Default::default(),
+                Default::default(),
+                0,
+                &results::Responses::new(Vec::new()),
+            )
+        } else {
+            match scope_stats(&state.db, project.id, &scope).await {
+                Ok(answer) => answer,
+                Err(error) => return read_failed(error, "date_from and date_to"),
+            }
+        };
+        answer["survey_id"] = json!(survey.id);
+        answer["start_date"] = json!(iso(from));
+        answer["end_date"] = json!(iso(if to == i64::MAX { now } else { to }));
+        if let Some(scope) = per_question {
+            let questions: Vec<Value> = serde_json::from_str(&survey.questions).unwrap_or_default();
+            let responses = if scope.from_ms > scope.to_ms {
+                results::Responses::new(Vec::new())
+            } else {
+                match scope.responses(&state.db, project.id, false, true).await {
+                    Ok(responses) => responses,
+                    Err(error) => return read_failed(error, "date_from and date_to"),
+                }
+            };
+            answer["per_question_stats"] = Value::from(results::per_question(
+                &results::questions(&questions),
+                &responses,
+            ));
         }
-    };
-    let mut answer = results::stats(&events);
-    answer["survey_id"] = json!(survey.id);
-    answer["start_date"] = json!(iso(from));
-    answer["end_date"] = json!(iso(to));
-    if per_question {
-        let questions: Vec<Value> = serde_json::from_str(&survey.questions).unwrap_or_default();
-        answer["per_question_stats"] = Value::from(results::per_question(
-            &results::questions(&questions),
-            &events,
-        ));
-    }
-    Json(answer).into_response()
+        Json(answer).into_response()
+    })
+    .await
 }
 
 async fn global_stats(
@@ -1367,8 +1587,7 @@ async fn global_stats(
         Err(response) => return response,
     };
     let params = params(query);
-    let now = now_ms();
-    let (from, to) = match window(&params, ["date_from", "date_to"], now) {
+    let (from, to) = match window(&params, ["date_from", "date_to"], now_ms()) {
         Ok(window) => window,
         Err(response) => return *response,
     };
@@ -1380,19 +1599,19 @@ async fn global_stats(
         Ok(_) => {}
         Err(error) => return unavailable(error),
     }
-    let reading = Reading {
+    let scope = Scope {
         survey: None,
-        from_ms: from.unwrap_or(0),
-        to_ms: to.unwrap_or(now),
-        all_kinds: true,
-        persons: true,
-        answers: false,
+        from_ms: from.unwrap_or(i64::MIN),
+        to_ms: to.unwrap_or(i64::MAX),
+        exclude_archived: false,
     };
-    match reading.read(&state.db, project.id).await {
-        Ok(events) => Json(results::stats(&events)).into_response(),
-        Err(ReadError::TooMany) => too_many("date_from and date_to"),
-        Err(ReadError::Database(error)) => unavailable(error),
-    }
+    in_turn(&state, async {
+        match scope_stats(&state.db, project.id, &scope).await {
+            Ok(answer) => Json(answer).into_response(),
+            Err(error) => read_failed(error, "date_from and date_to"),
+        }
+    })
+    .await
 }
 
 /// The page's `extra`, from each row's event by its key.
@@ -1417,7 +1636,9 @@ async fn extras(
 
 /// The `extra` properties of the events whose uuids are the placeholders `marks`, by the events' key.
 fn extras_sql(marks: &[String]) -> String {
-    let field = |key: &str| format!("CAST(json_extract(properties, '$.\"{key}\"') AS TEXT)");
+    let field = |key: &str| {
+        format!("substr(CAST(json_extract(properties, '$.\"{key}\"') AS TEXT), 1, {MAX_EXTRA})")
+    };
     let fields: Vec<String> = EXTRA.iter().map(|(_, key)| field(key)).collect();
     format!(
         "SELECT uuid, {} FROM events WHERE uuid IN ({}) AND project_id = ?1",
@@ -1425,6 +1646,11 @@ fn extras_sql(marks: &[String]) -> String {
         marks.join(", ")
     )
 }
+
+/// Characters of each `extra` property a response answers; a longer one is cut.
+pub const MAX_EXTRA: usize = 1_024;
+/// Responses whose `extra` and persons are read at once.
+const EXTRAS_CHUNK: usize = 100;
 
 /// The response's `extra` keys and the event properties they come from; `session_id` first.
 const EXTRA: [(&str, &str); 8] = [
@@ -1437,6 +1663,52 @@ const EXTRA: [(&str, &str); 8] = [
     ("geoip_city_name", "$geoip_city_name"),
     ("current_url", "$current_url"),
 ];
+
+/// The name keys of the page's persons, as [`crate::api::display_name`] reads them, by person id.
+async fn person_names(
+    db: &toasty::Db,
+    project: uuid::Uuid,
+    persons: &[uuid::Uuid],
+) -> toasty::Result<HashMap<uuid::Uuid, Map<String, Value>>> {
+    let mut named = HashMap::new();
+    for chunk in persons.chunks(100) {
+        let mut binds = Binds::new(project);
+        let marks: Vec<String> = chunk.iter().map(|id| binds.uuid(*id)).collect();
+        let mut columns = vec![Type::Bytes];
+        columns.extend(NAME_KEYS.iter().map(|_| Type::String));
+        for row in binds.query(db, &names_sql(&marks), &columns).await? {
+            let keys = NAME_KEYS
+                .iter()
+                .enumerate()
+                .filter_map(|(at, key)| {
+                    Some(((*key).to_owned(), Value::from(row.optional_text(at + 1)?)))
+                })
+                .collect();
+            named.insert(row.uuid(0), keys);
+        }
+    }
+    Ok(named)
+}
+
+/// The person properties a name is read from.
+const NAME_KEYS: [&str; 3] = ["email", "name", "username"];
+
+/// The text name keys of the persons whose ids are the placeholders `marks`.
+fn names_sql(marks: &[String]) -> String {
+    let fields: Vec<String> = NAME_KEYS
+        .iter()
+        .map(|key| {
+            format!(
+                "CASE WHEN json_type(properties, '$.{key}') = 'text' THEN json_extract(properties, '$.{key}') END"
+            )
+        })
+        .collect();
+    format!(
+        "SELECT id, {} FROM people WHERE id IN ({}) AND project_id = ?1",
+        fields.join(", "),
+        marks.join(", ")
+    )
+}
 
 async fn responses(
     _: CurrentUser,
@@ -1485,18 +1757,11 @@ async fn responses(
             }
         }
     }
-    let reading = Reading {
+    let scope = Scope {
         survey: Some(survey.id),
-        from_ms: since.unwrap_or(i64::MIN),
-        to_ms: until.unwrap_or(i64::MAX),
-        all_kinds: false,
-        persons: false,
-        answers: true,
-    };
-    let events = match reading.read(&state.db, project.id).await {
-        Ok(events) => events,
-        Err(ReadError::TooMany) => return too_many("since and until"),
-        Err(ReadError::Database(error)) => return unavailable(error),
+        from_ms: since.unwrap_or(survey.start_date_ms.unwrap_or(survey.created_at_ms)),
+        to_ms: until.unwrap_or_else(|| survey.end_date_ms.unwrap_or(now)),
+        exclude_archived: truthy(&params, "exclude_archived") == Some(true),
     };
     let stored: Vec<Value> = serde_json::from_str(&survey.questions).unwrap_or_default();
     let questions = results::questions(&stored);
@@ -1505,76 +1770,110 @@ async fn responses(
         score_gte: scores[0],
         score_lte: scores[1],
     };
-    let (rows, has_more) = results::responses(&questions, &events, &filters, offset, limit);
-    let uuids: Vec<uuid::Uuid> = rows.iter().map(|row| row.uuid).collect();
-    let extras = match extras(&state.db, project.id, &uuids).await {
-        Ok(extras) => extras,
-        Err(error) => return unavailable(error),
-    };
-    let by_index: HashMap<usize, &results::Question> = questions
-        .iter()
-        .map(|question| (question.index, question))
-        .collect();
-    let results: Vec<Value> = rows
-        .iter()
-        .map(|row| {
-            let extra = extras.get(&row.uuid);
-            let property = |at: usize| extra.and_then(|extra| extra.optional_text(at + 1));
-            let mut details: Map<String, Value> = EXTRA[1..]
+    in_turn(&state, async {
+        let (rows, has_more) = if scope.from_ms > scope.to_ms {
+            (Vec::new(), false)
+        } else {
+            let mut responses = match scope.responses(&state.db, project.id, true, true).await {
+                Ok(responses) => responses,
+                Err(error) => return read_failed(error, "since and until"),
+            };
+            if scope.exclude_archived {
+                match archived(&state.db, project.id, survey.id).await {
+                    Ok(archived) => responses.without(&archived),
+                    Err(error) => return unavailable(error),
+                }
+            }
+            results::responses(&questions, &responses, &filters, offset, limit)
+        };
+        let by_index: HashMap<usize, &results::Question> = questions
+            .iter()
+            .map(|question| (question.index, question))
+            .collect();
+        let mut page = Page::new();
+        'chunks: for chunk in rows.chunks(EXTRAS_CHUNK) {
+            let uuids: Vec<uuid::Uuid> = chunk.iter().map(|row| row.uuid).collect();
+            let extras = match extras(&state.db, project.id, &uuids).await {
+                Ok(extras) => extras,
+                Err(error) => return unavailable(error),
+            };
+            let persons: Vec<uuid::Uuid> = chunk
                 .iter()
-                .enumerate()
-                .map(|(at, (name, _))| ((*name).to_owned(), json!(property(at + 1))))
+                .filter_map(|row| row.person)
+                .collect::<HashSet<_>>()
+                .into_iter()
                 .collect();
-            details.insert("iteration".into(), json!(row.iteration));
-            let answers: Vec<Value> = row
-                .answers
-                .iter()
-                .filter_map(|(index, answer)| {
-                    let question = by_index.get(index)?;
-                    Some(json!({
-                        "question_id": question.id,
-                        "question_index": question.index,
-                        "question_text": question.text,
-                        "question_type": question.kind,
-                        "answer": answer.json(),
-                    }))
-                })
-                .collect();
-            json!({
-                "uuid": row.uuid,
-                "distinct_id": row.distinct_id,
-                "session_id": property(0),
-                "submitted_at": iso(row.submitted_at),
-                "outcome": row.outcome,
-                "answers": answers,
-                "extra": details,
-            })
-        })
-        .collect();
-    let url = |offset: usize| {
-        let mut next = params.clone();
-        next.insert("limit".into(), limit.to_string());
-        next.insert("offset".into(), offset.to_string());
-        let query: String = form_urlencoded::Serializer::new(String::new())
-            .extend_pairs(&next)
-            .finish();
-        format!(
-            "/api/projects/{}/surveys/{}/responses/?{query}",
-            project.number, survey.id
-        )
-    };
-    Json(json!({
-        "results": results,
-        "has_more": has_more,
-        "limit": limit,
-        "offset": offset,
-        "next": has_more.then(|| url(offset + limit)),
-        "previous": (offset > 0).then(|| url(offset.saturating_sub(limit))),
-    }))
-    .into_response()
+            let persons = match person_names(&state.db, project.id, &persons).await {
+                Ok(persons) => persons,
+                Err(error) => return unavailable(error),
+            };
+            for row in chunk {
+                let extra = extras.get(&row.uuid);
+                let property = |at: usize| extra.and_then(|extra| extra.optional_text(at + 1));
+                let mut details: Map<String, Value> = EXTRA[1..]
+                    .iter()
+                    .enumerate()
+                    .map(|(at, (name, _))| ((*name).to_owned(), json!(property(at + 1))))
+                    .collect();
+                details.insert("iteration".into(), json!(row.iteration));
+                let answers: Vec<Value> = row
+                    .answers
+                    .iter()
+                    .filter_map(|(index, answer)| {
+                        let question = by_index.get(index)?;
+                        Some(json!({
+                            "question_id": question.id,
+                            "question_index": question.index,
+                            "question_text": question.text,
+                            "question_type": question.kind,
+                            "answer": answer.json(),
+                        }))
+                    })
+                    .collect();
+                let row = json!({
+                    "uuid": row.uuid,
+                    "distinct_id": row.distinct_id,
+                    "person": row.person.and_then(|id| {
+                        let keys = persons.get(&id)?;
+                        Some(json!({ "id": id, "name": crate::api::display_name(keys, &row.distinct_id) }))
+                    }),
+                    "session_id": property(0),
+                    "submitted_at": iso(row.submitted_at),
+                    "outcome": row.outcome,
+                    "answers": answers,
+                    "extra": details,
+                });
+                if !page.push(&row.to_string()) {
+                    break 'chunks;
+                }
+            }
+        }
+        let url = |offset: usize| {
+            let mut next = params.clone();
+            next.insert("limit".into(), limit.to_string());
+            next.insert("offset".into(), offset.to_string());
+            let query: String = form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(&next)
+                .finish();
+            format!(
+                "/api/projects/{}/surveys/{}/responses/?{query}",
+                project.number, survey.id
+            )
+        };
+        let (taken, more) = (page.taken, has_more || page.taken < rows.len());
+        page.answer(json!({
+            "has_more": more,
+            "limit": limit,
+            "offset": offset,
+            "next": more.then(|| url(offset + taken)),
+            "previous": (offset > 0).then(|| url(offset.saturating_sub(limit))),
+        }))
+    })
+    .await
 }
 
-/// `{survey_id: submissions with a response}`, for the project's surveys not archived or the `survey_ids` named.
+/// `{survey_id: submissions}`: PostHog's count of the submissions with a response since the project's first launch,
+/// of every survey or the `survey_ids` named, by each submission's latest response.
 async fn responses_count(
     _: CurrentUser,
     State(state): State<AppState>,
@@ -1591,7 +1890,7 @@ async fn responses_count(
         .get("survey_ids")
         .filter(|ids| !ids.trim().is_empty())
     {
-        None => " AND NOT s.archived".to_owned(),
+        None => String::new(),
         Some(ids) => {
             let ids: Vec<uuid::Uuid> = ids
                 .split(',')
@@ -1611,41 +1910,46 @@ async fn responses_count(
                 return Json(json!({})).into_response();
             }
             let marks: Vec<String> = ids.iter().map(|id| binds.uuid(*id)).collect();
-            format!(" AND s.id IN ({})", marks.join(", "))
+            format!(" AND s.survey_id IN ({})", marks.join(", "))
         }
     };
-    match binds
-        .query(&state.db, &counted(&scope), &[Type::Bytes, Type::I64])
-        .await
-    {
-        Ok(rows) => Json(Value::Object(
-            rows.iter()
-                .map(|row| (row.uuid(0).to_string(), Value::from(row.int(1))))
-                .collect(),
-        ))
-        .into_response(),
-        Err(error) => unavailable(error),
-    }
+    let archived = if truthy(&params, "exclude_archived") == Some(true) {
+        " AND NOT EXISTS (SELECT 1 FROM survey_archived_responses a WHERE a.project_id = ?1 \
+         AND a.survey_id = s.survey_id AND a.response_uuid = s.latest_uuid)"
+    } else {
+        ""
+    };
+    in_turn(&state, async {
+        match binds
+            .query(
+                &state.db,
+                &counted(&scope, archived),
+                &[Type::Bytes, Type::I64],
+            )
+            .await
+        {
+            Ok(rows) => Json(Value::Object(
+                rows.iter()
+                    .map(|row| (row.uuid(0).to_string(), Value::from(row.int(1))))
+                    .collect(),
+            ))
+            .into_response(),
+            Err(error) => unavailable(error),
+        }
+    })
+    .await
 }
 
-/// Submissions with a response per survey, of the surveys `scope` keeps.
-fn counted(scope: &str) -> String {
-    let branch = |kind: &str, partial: &str| {
-        format!(
-            "SELECT e.survey_id, e.submission FROM surveys s JOIN survey_events e INDEXED BY {EVENTS_INDEX} \
-             ON e.project_id = s.project_id AND e.survey_id = s.id AND e.kind = '{kind}' \
-             WHERE s.project_id = ?1{scope}{partial}"
-        )
-    };
+/// Submissions per survey whose latest response came since the project's first launch, `scope` and `archived` added.
+fn counted(scope: &str, archived: &str) -> String {
     format!(
-        "SELECT survey_id, count(DISTINCT submission) FROM ({} UNION ALL {} UNION ALL {}) GROUP BY survey_id",
-        branch("sent", ""),
-        branch("dismissed", " AND e.partially_completed"),
-        branch("abandoned", " AND e.partially_completed"),
+        "SELECT s.survey_id, count(*) FROM survey_submissions s WHERE s.project_id = ?1 \
+         AND s.latest_ms >= (SELECT min(start_date_ms) FROM surveys WHERE project_id = ?1){scope}{archived} \
+         GROUP BY s.survey_id"
     )
 }
 
-/// Archiving single responses comes with the dashboard round; until then none is archived.
+/// `GET /:id/archived-response-uuids/`: the uuids of the survey's archived responses, as PostHog's.
 async fn archived_responses(
     _: CurrentUser,
     State(state): State<AppState>,
@@ -1655,10 +1959,154 @@ async fn archived_responses(
         Ok(project) => project,
         Err(response) => return response,
     };
-    match find(&state, &project, &id).await {
-        Ok(_) => Json(json!([])).into_response(),
-        Err(response) => response,
+    let survey = match find(&state, &project, &id).await {
+        Ok(survey) => survey,
+        Err(response) => return response,
+    };
+    match archived(&state.db, project.id, survey.id).await {
+        Ok(uuids) => {
+            let mut uuids: Vec<String> = uuids.iter().map(uuid::Uuid::to_string).collect();
+            uuids.sort();
+            Json(uuids).into_response()
+        }
+        Err(error) => unavailable(error),
     }
+}
+
+/// Archives response `?3` of survey `?2` at `?4`.
+const ARCHIVE: &str = "INSERT INTO survey_archived_responses (project_id, survey_id, response_uuid, archived_at_ms) \
+     VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING";
+const UNARCHIVE: &str = "DELETE FROM survey_archived_responses WHERE project_id = ?1 AND survey_id = ?2 AND response_uuid = ?3";
+/// How many responses survey `?2` has archived, and whether `?3` is one.
+const ARCHIVED_COUNT: &str = "SELECT count(*), max(response_uuid = ?3) FROM survey_archived_responses \
+     WHERE project_id = ?1 AND survey_id = ?2";
+
+/// `POST /:id/responses/:uuid/archive/` and `unarchive/`: PostHog's body, the bare `200`.
+async fn archive_response(
+    _: CurrentUser,
+    State(state): State<AppState>,
+    Path((project, id, response, action)): Path<(String, String, String, String)>,
+) -> Response {
+    let archive = match action.as_str() {
+        "archive" => true,
+        "unarchive" => false,
+        _ => return not_found(),
+    };
+    let project = match find_project(&state, &project).await {
+        Ok(project) => project,
+        Err(response) => return response,
+    };
+    let survey = match find(&state, &project, &id).await {
+        Ok(survey) => survey,
+        Err(response) => return response,
+    };
+    let Ok(response) = uuid::Uuid::parse_str(&response) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "detail": "Invalid UUID format" })),
+        )
+            .into_response();
+    };
+    let written: Written<()> = transaction!(state, |tx| async {
+        let mut binds = Binds::new(project.id);
+        binds.uuid(survey.id);
+        binds.uuid(response);
+        if !archive {
+            binds.execute_on(tx, UNARCHIVE).await?;
+            return Ok(());
+        }
+        let rows = binds
+            .clone()
+            .query_on(tx, ARCHIVED_COUNT, &[Type::I64, Type::Bool])
+            .await?;
+        let (archived, already) = rows
+            .first()
+            .map_or((0, false), |row| (row.int(0), row.flag(1)));
+        if already {
+            return Ok(());
+        }
+        if archived >= MAX_ARCHIVED as i64 {
+            return Err(Failure::Answer(invalid(
+                None,
+                "invalid_input",
+                format!(
+                    "A survey keeps at most {MAX_ARCHIVED} archived responses: unarchive one first."
+                ),
+            )));
+        }
+        binds.int(now_ms());
+        binds.execute_on(tx, ARCHIVE).await?;
+        Ok(())
+    });
+    match written {
+        Ok(()) => Json(json!(200)).into_response(),
+        Err(failure) => failure.respond(),
+    }
+}
+
+/// The project's survey ids, oldest first.
+const LABELLED: &str = "SELECT id FROM surveys WHERE project_id = ?1 ORDER BY created_at_ms, id";
+
+/// `text` whole up to [`MAX_LABEL`] bytes, else cut there with `…`.
+fn label(text: &str) -> String {
+    if text.len() <= MAX_LABEL {
+        return text.to_owned();
+    }
+    format!("{}…", super::cut(text, MAX_LABEL - '…'.len_utf8()))
+}
+
+/// `GET /question_labels/`: each question with an id of the project's surveys, its text cut at [`MAX_LABEL`] bytes,
+/// read [`LABELS_CHUNK`] surveys at a time.
+async fn question_labels(
+    _: CurrentUser,
+    State(state): State<AppState>,
+    Path(project): Path<String>,
+) -> Response {
+    let project = match find_project(&state, &project).await {
+        Ok(project) => project,
+        Err(response) => return response,
+    };
+    let ids = match Binds::new(project.id)
+        .query(&state.db, LABELLED, &[Type::Bytes])
+        .await
+    {
+        Ok(rows) => rows.iter().map(|row| row.uuid(0)).collect::<Vec<_>>(),
+        Err(error) => return unavailable(error),
+    };
+    let mut labels = Vec::new();
+    for chunk in ids.chunks(LABELS_CHUNK) {
+        let surveys = match by_ids(&state.db, project.id, chunk).await {
+            Ok(surveys) => surveys,
+            Err(error) => return unavailable(error),
+        };
+        let order: HashMap<uuid::Uuid, usize> =
+            chunk.iter().enumerate().map(|(at, id)| (*id, at)).collect();
+        let mut surveys = surveys;
+        surveys.sort_by_key(|survey| order.get(&survey.id).copied());
+        for survey in surveys {
+            for (index, question) in objects(&survey.questions).iter().enumerate() {
+                let Some(id) = question
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                else {
+                    continue;
+                };
+                let text = question
+                    .get("question")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                labels.push(json!({
+                    "question_id": id,
+                    "question_text": label(text),
+                    "question_index": index,
+                    "survey_id": survey.id.to_string(),
+                    "survey_name": survey.name,
+                }));
+            }
+        }
+    }
+    Json(json!({ "labels": labels })).into_response()
 }
 
 /// Oxtrail keeps no activity log: an empty page.
@@ -1698,6 +2146,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_page_holds_its_bound_and_not_one_byte_more() {
+        let mut page = Page::new();
+        assert!(
+            page.push(&"x".repeat(MAX_PAGE_BYTES + 1)),
+            "the first item is always written"
+        );
+        assert!(!page.push("1"));
+        let mut page = Page::new();
+        assert!(page.push(&"x".repeat(MAX_PAGE_BYTES - 2)));
+        assert!(page.push("2"), "with its comma, exactly the bound");
+        assert!(!page.push("3"));
+        page.skip();
+        assert_eq!(page.taken, 3);
+        let mut page = Page::new();
+        assert!(page.push(&"x".repeat(MAX_PAGE_BYTES - 1)));
+        assert!(!page.push("2"), "one byte past");
+        let answer = Page::new().answer(json!({ "count": 0 }));
+        assert_eq!(answer.status(), StatusCode::OK);
+    }
+
     /// Every statement of the API reads by an index; `cargo test plans -- --nocapture` prints them.
     #[tokio::test]
     async fn statements_read_by_index() {
@@ -1728,6 +2197,7 @@ mod tests {
             created_by: None,
             created_at_ms: 0,
             updated_at_ms: 0,
+            submissions: None,
         };
         let (columns, update) = columns(&survey);
         let set: Vec<String> = columns
@@ -1736,7 +2206,11 @@ mod tests {
             .collect();
         let mut statements = vec![
             ("one survey", format!("{SELECT}{BY_KEY}"), keyed()),
-            ("the list", LISTED.into(), Binds::new(project)),
+            ("the list", LISTED.into(), {
+                let mut binds = Binds::new(project);
+                binds.flag(true);
+                binds
+            }),
             ("a list page", format!("{SELECT}{BY_KEY} UNION ALL {SELECT}{BY_KEY}"), keyed()),
             ("names", "SELECT id, name FROM surveys WHERE project_id = ?1".to_owned(), Binds::new(project)),
             (
@@ -1747,15 +2221,45 @@ mod tests {
                 Binds::new(project),
             ),
             ("save", format!("UPDATE surveys SET {} WHERE project_id = ?1 AND id = ?2", set.join(", ")), update),
-            ("delete rows", rows_of(&format!(" LIMIT {DELETE_STEP}")), keyed()),
-            ("delete the last rows", rows_of(""), keyed()),
             ("responded", responded(), keyed()),
-            ("responses count", counted(" AND NOT s.archived"), Binds::new(project)),
-            ("responses count of ids", counted(" AND s.id IN (?2)"), keyed()),
+            ("served bytes", SERVED_BYTES.into(), keyed()),
+            ("responses count", counted("", ""), Binds::new(project)),
+            (
+                "responses count of ids, archived left out",
+                counted(
+                    " AND s.survey_id IN (?2)",
+                    " AND NOT EXISTS (SELECT 1 FROM survey_archived_responses a WHERE a.project_id = ?1 \
+                     AND a.survey_id = s.survey_id AND a.response_uuid = s.latest_uuid)",
+                ),
+                keyed(),
+            ),
             ("extra", extras_sql(&["?2".into()]), keyed()),
+            ("person names", names_sql(&["?2".into()]), keyed()),
+            ("archived", ARCHIVED.into(), keyed()),
+            ("question labels", LABELLED.into(), Binds::new(project)),
             ("running surveys", super::super::public::RUNNING.into(), Binds::new(project)),
-            ("limit of", super::super::LIMIT_OF.into(), keyed()),
-            ("sent", super::super::SENT.into(), keyed()),
+            ("named", super::super::NAMED.into(), {
+                let mut binds = keyed();
+                binds.flag(true);
+                binds
+            }),
+            ("counted", super::super::COUNTED.into(), {
+                let mut binds = keyed();
+                binds.int(1);
+                binds
+            }),
+            ("latest response", super::super::latest_sql(1), {
+                let mut binds = keyed();
+                binds.text("s");
+                binds.int(0);
+                binds.uuid(project);
+                binds
+            }),
+            ("sent", super::super::sent_sql(1), {
+                let mut binds = keyed();
+                binds.text("s");
+                binds
+            }),
             ("delete survey", "DELETE FROM surveys WHERE project_id = ?1 AND id = ?2".into(), keyed()),
             ("limit reached", super::super::ENDED.into(), {
                 let mut binds = keyed();
@@ -1763,26 +2267,41 @@ mod tests {
                 binds
             }),
         ];
-        for reading in [
-            Reading {
-                survey: Some(project),
+        for (table, index) in SURVEY_ROWS {
+            statements.push((
+                "delete rows",
+                rows_of(table, index, &format!(" LIMIT {DELETE_STEP}")),
+                keyed(),
+            ));
+            statements.push(("delete the last rows", rows_of(table, index, ""), keyed()));
+        }
+        for (archive, at) in [(ARCHIVE, Some(0)), (UNARCHIVE, None)] {
+            let mut binds = keyed();
+            binds.uuid(project);
+            if let Some(at) = at {
+                binds.int(at);
+            }
+            statements.push(("archive", archive.into(), binds));
+        }
+        let mut binds = keyed();
+        binds.uuid(project);
+        statements.push(("archived count", ARCHIVED_COUNT.into(), binds));
+        for survey in [Some(project), None] {
+            let scope = Scope {
+                survey,
                 from_ms: 0,
                 to_ms: 1,
-                all_kinds: true,
-                persons: true,
-                answers: true,
-            },
-            Reading {
-                survey: None,
-                from_ms: 0,
-                to_ms: 1,
-                all_kinds: true,
-                persons: true,
-                answers: false,
-            },
-        ] {
-            let (sql, binds) = reading.statement(project);
-            statements.push(("results", sql, binds));
+                exclude_archived: true,
+            };
+            for dismissed in [false, true] {
+                let (sql, binds) = scope.tally_statement(project, dismissed);
+                statements.push(("tally", sql, binds));
+            }
+            let (sql, binds) = scope.both_statement(project);
+            statements.push(("dismissed and responded", sql, binds));
+            for (sql, binds) in scope.response_statements(project, true, true) {
+                statements.push(("responses", sql, binds));
+            }
         }
         for (name, sql, binds) in statements {
             let plan = binds.plan(&db, &sql).await;

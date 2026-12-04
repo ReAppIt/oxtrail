@@ -297,6 +297,22 @@ describe("where a refusal shows", () => {
       field: "conditions",
       condition: "url",
     });
+    expect(placeOf("questions.3", "Question 4: a question must be an object.")).toEqual({
+      field: "questions",
+      question: 3,
+    });
+    expect(placeOf("conditions.urlMatchType", "urlMatchType must be one of regex")).toEqual({
+      field: "conditions",
+      condition: "url",
+    });
+    expect(placeOf("conditions.seenSurveyWaitPeriodInDays", "at least 1.")).toEqual({
+      field: "conditions",
+      condition: "wait",
+    });
+    expect(placeOf("conditions.actions", "Oxtrail has no actions")).toEqual({
+      field: "conditions",
+      condition: undefined,
+    });
     expect(placeOf(undefined, "Cannot launch an archived survey.")).toEqual({ field: "form" });
     expect(placeOf("appearance", "Appearance must be an object")).toEqual({ field: "form" });
   });

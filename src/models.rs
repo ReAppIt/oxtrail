@@ -955,6 +955,36 @@ pub struct Survey {
     /// Unix time in milliseconds.
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+
+    /// Distinct submissions sent, as the responses limit counts them; written by the writer only, `None` for 0.
+    pub submissions: Option<i64>,
+}
+
+/// A submission with a response event, as the writer keeps it: its latest response, and whether one was sent.
+#[derive(Debug, toasty::Model)]
+#[key(project_id, survey_id, submission)]
+pub struct SurveySubmission {
+    pub project_id: uuid::Uuid,
+    pub survey_id: uuid::Uuid,
+    /// As [`SurveyEvent::submission`].
+    pub submission: String,
+    /// The latest response event, by time then uuid: Unix time in milliseconds, and its uuid.
+    pub latest_ms: i64,
+    pub latest_uuid: uuid::Uuid,
+    /// A `survey sent` came, so the responses limit counts it.
+    pub sent: bool,
+}
+
+/// A survey response a member archived: results leave it out when asked to.
+#[derive(Debug, toasty::Model)]
+#[key(project_id, survey_id, response_uuid)]
+pub struct SurveyArchivedResponse {
+    pub project_id: uuid::Uuid,
+    pub survey_id: uuid::Uuid,
+    /// The uuid of the response's event, as the responses list gives it.
+    pub response_uuid: uuid::Uuid,
+    /// Unix time in milliseconds.
+    pub archived_at_ms: i64,
 }
 
 /// A stored `survey shown`, `survey sent`, `survey dismissed` or `survey abandoned`, as survey results read it.

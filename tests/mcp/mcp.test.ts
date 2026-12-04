@@ -1136,6 +1136,23 @@ describe("surveys", () => {
     expect(results.map((row: { distinct_id: string }) => row.distinct_id)).toEqual(["bob"]);
   });
 
+  test("surveys-responses-list with exclude_archived leaves out an archived response", async () => {
+    const listed = oxtrailSaid(
+      await answers("surveys-responses-list", { id: survey }),
+      /\/responses\//,
+    );
+    const bob = listed.results.find((row: { distinct_id: string }) => row.distinct_id === "bob");
+    const at = `${harness.oxtrail}/api/projects/${harness.seed.project}/surveys/${survey}`;
+    const archived = await fetch(`${at}/responses/${bob.uuid}/archive/`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${harness.seed.key}` },
+    });
+    expect([archived.status, await archived.json()]).toEqual([200, 200]);
+    const answer = await answers("surveys-responses-list", { id: survey, exclude_archived: true });
+    const { results } = oxtrailSaid(answer, /\/responses\//);
+    expect(results.map((row: { distinct_id: string }) => row.distinct_id)).toEqual(["alice"]);
+  });
+
   test("survey-stop", async () => {
     const answer = await answers("survey-stop", { id: survey });
     expect(oxtrailSaid(answer, /\/stop\/$/).end_date).not.toBeNull();
