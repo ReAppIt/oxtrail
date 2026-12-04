@@ -1,6 +1,6 @@
 import { MAX_LINES, TrendsChart } from "@/components/trends-chart";
 import type { FunnelStep, RetentionRow, TrendsRow } from "@/lib/api";
-import { breakdownName, formatDuration, rowName, seriesNames, sourceOf } from "@/lib/insights";
+import { breakdownName, formatDuration, rowName, sourceOf, trendsNames } from "@/lib/insights";
 
 const numberFormat = new Intl.NumberFormat();
 const percent = new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 1 });
@@ -26,7 +26,7 @@ export function InsightResult({
       return <RetentionResult rows={result as RetentionRow[]} label={label} />;
     case "TrendsQuery":
       return (
-        <TrendsResult rows={result as TrendsRow[]} names={seriesNames(source)} label={label} />
+        <TrendsResult rows={result as TrendsRow[]} names={trendsNames(source)} label={label} />
       );
     default:
       return (
@@ -35,13 +35,24 @@ export function InsightResult({
   }
 }
 
+/** A number of an answer; a formula's number that isn't finite is null and shows as a dash. */
+function formatNumber(value: number | null | undefined) {
+  return value === null || value === undefined ? "—" : numberFormat.format(value);
+}
+
+/** A row's total: the sum of its buckets, or the one number of a total display. */
+function rowTotal(row: TrendsRow) {
+  if (row.labels !== undefined || row.aggregated_value === undefined) return row.count;
+  return row.aggregated_value;
+}
+
 export function TrendsResult({
   rows,
   names,
   label,
 }: {
   rows: TrendsRow[];
-  names: string[];
+  names: readonly (string | null)[];
   label: string;
 }) {
   if (rows.length === 0) {
@@ -55,7 +66,7 @@ export function TrendsResult({
         <TrendsChart rows={rows} names={rowNames} />
       ) : (
         <p className="text-3xl font-semibold tabular-nums">
-          {numberFormat.format(rows[0]?.aggregated_value ?? rows[0]?.count ?? 0)}
+          {rows[0] ? formatNumber(rowTotal(rows[0])) : null}
         </p>
       )}
       {rows.length > MAX_LINES ? (
@@ -95,12 +106,10 @@ export function TrendsResult({
                 <th scope="row" className="py-2 pr-4 text-left font-normal">
                   {rowNames[index]}
                 </th>
-                <td className="py-2 pr-4 text-right tabular-nums">
-                  {numberFormat.format(row.aggregated_value ?? row.count)}
-                </td>
-                {row.data.map((value, at) => (
+                <td className="py-2 pr-4 text-right tabular-nums">{formatNumber(rowTotal(row))}</td>
+                {(row.data ?? []).map((value, at) => (
                   <td key={at} className="py-2 pr-4 text-right tabular-nums">
-                    {numberFormat.format(value)}
+                    {formatNumber(value)}
                   </td>
                 ))}
               </tr>

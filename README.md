@@ -364,6 +364,7 @@ vp install
 vp -C tests/sdk exec playwright install chromium
 cargo test --test sdk_node --test sdk_browser -- --ignored
 vp check                               # format, lint and types of the TypeScript
+vp -C apps/app test run                # the dashboard's own logic, under Vitest
 ```
 
 The portal checks (`tests/e2e`) start Oxtrail on a fresh database and drive

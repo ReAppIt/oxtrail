@@ -38,12 +38,16 @@ export function breakdownName(value: string | string[]) {
   return parts.map((part) => BREAKDOWN_NAMES[part] ?? part).join(" · ");
 }
 
-/** A trends row's name: its series, then its breakdown value when there is one. */
-export function rowName(row: TrendsRow, seriesNames: string[]) {
-  const series = row.custom_name ?? seriesNames[row.order] ?? row.label;
-  if (row.breakdown_value === undefined) return series;
-  const value = breakdownName(row.breakdown_value);
-  return seriesNames.length > 1 ? `${series} – ${value}` : value;
+/** A trends row's name: its series or formula, its breakdown value, and the previous period's mark. */
+export function rowName(row: TrendsRow, names: readonly (string | null)[]) {
+  const series = row.custom_name ?? names[row.order] ?? row.label;
+  const name =
+    row.breakdown_value === undefined
+      ? series
+      : names.length > 1
+        ? `${series} – ${breakdownName(row.breakdown_value)}`
+        : breakdownName(row.breakdown_value);
+  return row.compare_label === "previous" ? `${name} (previous period)` : name;
 }
 
 /** The query inside a saved insight's `InsightVizNode`, or the query itself. */
@@ -67,10 +71,40 @@ export function seriesNames(query: Record<string, unknown>) {
   );
 }
 
+/** A trends query's formulas as PostHog reads them: `formulaNodes`, else `formulas`, else `formula`. */
+export function formulasOf(
+  query: Record<string, unknown>,
+): { formula: string; custom_name?: string | null }[] {
+  const filter = (query.trendsFilter ?? {}) as {
+    formula?: string | null;
+    formulas?: string[] | null;
+    formulaNodes?: { formula?: string | null; custom_name?: string | null }[] | null;
+  };
+  if (filter.formulaNodes?.length) {
+    return filter.formulaNodes.map((node) => ({
+      formula: node.formula ?? "",
+      custom_name: node.custom_name,
+    }));
+  }
+  if (filter.formulas?.length) return filter.formulas.map((formula) => ({ formula }));
+  return filter.formula ? [{ formula: filter.formula }] : [];
+}
+
+/** Names for a trends answer's rows by `order`: its events, or null where a formula's own label names it. */
+export function trendsNames(query: Record<string, unknown>): (string | null)[] {
+  const formulas = formulasOf(query);
+  return formulas.length > 0 ? formulas.map(() => null) : seriesNames(query);
+}
+
 /** A name for an unnamed insight, from what it counts. */
 export function describeQuery(query: Record<string, unknown>) {
   const source = sourceOf(query);
   const names = seriesNames(source);
+  const formulas = source.kind === "TrendsQuery" ? formulasOf(source) : [];
+  if (formulas.length > 0) {
+    const named = formulas.map((node) => node.custom_name?.trim() || node.formula.trim());
+    return `${named.filter(Boolean).join(", ")} on ${names.join(", ")}`;
+  }
   switch (source.kind) {
     case "FunnelsQuery":
       return names.join(" → ");
