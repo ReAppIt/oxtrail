@@ -1,11 +1,23 @@
 //! Ported from PostHog's `rust/feature-flags` (`flag_models.rs`, `property_models.rs`, `flag_operations.rs`; MIT),
 //! see THIRD_PARTY_NOTICES.md. A stored flag's `filters` as evaluation reads them.
 
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use serde_json::value::RawValue;
 
-/// Steps a regex condition may take on one value, as PostHog bounds it.
+use super::matching::Prepared;
+
+/// Backtracks a regex with a lookaround or a backreference may take on one value, as PostHog bounds it.
 pub const REGEX_BACKTRACK_LIMIT: usize = 10_000;
+/// Bytes of compiled automaton each part of a regex may hold; a larger pattern is invalid.
+pub const REGEX_SIZE_LIMIT: usize = 1024 * 1024;
+/// Bytes each part's lazy DFA may cache per thread.
+pub const REGEX_DFA_SIZE_LIMIT: usize = 256 * 1024;
+/// A compiled regex weighs this many times its automata: itself and the caches of the threads that match it.
+const REGEX_WEIGHT_FACTOR: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -63,18 +75,78 @@ pub enum PropertyKind {
 /// A regex filter's pattern, compiled once when the snapshot is built.
 #[derive(Debug, Clone)]
 pub enum CompiledRegex {
-    Compiled(fancy_regex::Regex),
-    /// Matches nothing, for `regex` and `not_regex` alike.
+    Compiled {
+        regex: fancy_regex::Regex,
+        /// It has a lookaround or a backreference, so it backtracks: up to [`REGEX_BACKTRACK_LIMIT`] per start.
+        hard: bool,
+        /// Its parts run by the regex crate, each scanning the value from where it starts.
+        parts: usize,
+        /// Bytes it holds with its caches.
+        weight: usize,
+    },
+    /// Matches nothing, for `regex` and `not_regex` alike: it doesn't parse or is past [`REGEX_SIZE_LIMIT`].
     Invalid,
 }
 
 impl CompiledRegex {
     pub fn new(pattern: &str) -> Self {
-        fancy_regex::RegexBuilder::new(pattern)
+        let Ok(regex) = fancy_regex::RegexBuilder::new(pattern)
             .backtrack_limit(REGEX_BACKTRACK_LIMIT)
+            .delegate_size_limit(REGEX_SIZE_LIMIT)
+            .delegate_dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
             .build()
-            .map_or(Self::Invalid, Self::Compiled)
+        else {
+            return Self::Invalid;
+        };
+        let shape = Shape(&regex).to_string();
+        let hard = !shape.starts_with("wrapped Regex");
+        let Some((bytes, parts)) = automata(pattern) else {
+            return Self::Invalid;
+        };
+        Self::Compiled {
+            regex,
+            hard,
+            parts: if hard { parts.max(1) } else { 1 },
+            weight: (bytes + pattern.len()).saturating_mul(REGEX_WEIGHT_FACTOR),
+        }
     }
+
+    /// Bytes it holds, 0 when invalid.
+    pub fn weight(&self) -> usize {
+        match self {
+            Self::Compiled { weight, .. } => *weight,
+            Self::Invalid => 0,
+        }
+    }
+}
+
+/// fancy-regex's own description of a compiled regex; a regex without a lookaround starts with "wrapped Regex".
+struct Shape<'a>(&'a fancy_regex::Regex);
+
+impl std::fmt::Display for Shape<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.debug_print(formatter)
+    }
+}
+
+/// Bytes of the program and automata fancy-regex compiles `pattern` to, and how many automata.
+fn automata(pattern: &str) -> Option<(usize, usize)> {
+    use fancy_regex::internal::{
+        FLAG_UNICODE, Insn, analyze, can_compile_as_anchored, compile, optimize,
+    };
+    let mut tree = fancy_regex::Expr::parse_tree_with_flags(pattern, FLAG_UNICODE).ok()?;
+    let fixup = optimize(&mut tree);
+    let info = analyze(&tree, fixup).ok()?;
+    let program = compile(&info, can_compile_as_anchored(&tree.expr)).ok()?;
+    let mut bytes = program.body.len() * std::mem::size_of::<Insn>();
+    let mut parts = 0;
+    for instruction in &program.body {
+        if let Insn::Delegate(delegate) = instruction {
+            bytes += delegate.inner.memory_usage() + delegate.pattern.len();
+            parts += 1;
+        }
+    }
+    Some((bytes, parts))
 }
 
 /// One condition on a property, a cohort or another flag.
@@ -91,10 +163,25 @@ pub struct Property {
     #[serde(default)]
     pub group_type_index: Option<i32>,
     #[serde(skip)]
-    pub regex: Option<CompiledRegex>,
+    pub prepared: OnceLock<Prepared>,
 }
 
 impl Property {
+    /// Its value as matching reads it, worked out on first use; [`Flag::compile`] does it for the snapshot.
+    pub fn prepared(&self) -> &Prepared {
+        self.prepared.get_or_init(|| Prepared::new(self))
+    }
+
+    /// Whether it is a regex filter whose pattern matches nothing.
+    pub fn refused_regex(&self) -> bool {
+        matches!(self.operator, Some(Operator::Regex | Operator::NotRegex))
+            && self.value.is_some()
+            && self
+                .prepared()
+                .regex()
+                .is_some_and(|regex| matches!(regex, CompiledRegex::Invalid))
+    }
+
     /// The group type a group filter reads: its own index, else the condition's aggregation.
     pub fn group_index(&self, aggregation: Option<i32>) -> Option<i32> {
         (self.kind == PropertyKind::Group).then_some(self.group_type_index.or(aggregation))?
@@ -165,8 +252,9 @@ pub struct Filters {
     pub multivariate: Option<Multivariate>,
     #[serde(default)]
     pub aggregation_group_type_index: Option<i32>,
-    #[serde(default)]
-    pub payloads: Option<Value>,
+    /// The served payload of each value, encoded once for every answer.
+    #[serde(default, deserialize_with = "payloads")]
+    pub payloads: HashMap<String, Payload>,
     #[serde(default)]
     pub feature_enrollment: Option<bool>,
     #[serde(default)]
@@ -191,20 +279,14 @@ pub struct Flag {
 }
 
 impl Flag {
-    /// Compiles every regex filter of `filters`.
-    pub fn compile(mut filters: Filters) -> Filters {
+    /// Prepares every filter of `filters`, its regexes compiled.
+    pub fn compile(filters: Filters) -> Filters {
         for property in filters
             .groups
-            .iter_mut()
-            .flat_map(|condition| condition.properties.iter_mut().flatten())
+            .iter()
+            .flat_map(|condition| condition.properties.iter().flatten())
         {
-            if matches!(
-                property.operator,
-                Some(Operator::Regex | Operator::NotRegex)
-            ) {
-                let pattern = property.value.as_ref().map(super::matching::text);
-                property.regex = pattern.map(|pattern| CompiledRegex::new(&pattern));
-            }
+            property.prepared();
         }
         filters
     }
@@ -220,13 +302,55 @@ impl Flag {
             .map_or(&[], |multivariate| multivariate.variants.as_slice())
     }
 
-    pub fn payload(&self, key: &str) -> Option<Value> {
-        self.filters
+    pub fn payload(&self, key: &str) -> Option<Payload> {
+        self.filters.payloads.get(key).cloned()
+    }
+
+    /// Bytes the flag holds once compiled: its fields, parsed filters, prepared values, regexes and payloads.
+    pub fn weight(&self) -> usize {
+        let text = |text: &String| text.capacity();
+        let strings = |all: &[String]| all.iter().map(|one| STRING + one.capacity()).sum::<usize>();
+        let filters = &self.filters;
+        let conditions: usize = filters
+            .groups
+            .iter()
+            .map(|condition| {
+                let properties = condition.properties.as_deref().unwrap_or_default();
+                size_of::<Condition>()
+                    + condition.variant.as_ref().map_or(0, text)
+                    + properties
+                        .iter()
+                        .map(|property| {
+                            size_of::<Property>()
+                                + size_of::<Prepared>()
+                                + text(&property.key)
+                                + property.value.as_ref().map_or(0, super::size::heap)
+                                + property.prepared().heap_bytes()
+                        })
+                        .sum::<usize>()
+            })
+            .sum();
+        let variants: usize = self
+            .variants()
+            .iter()
+            .map(|variant| size_of::<Variant>() + text(&variant.key))
+            .sum();
+        let payloads: usize = filters
             .payloads
-            .as_ref()?
-            .as_object()?
-            .get(key)
-            .cloned()
+            .iter()
+            .map(|(key, payload)| {
+                2 * (STRING + size_of::<Payload>()) + text(key) + payload.json().len()
+            })
+            .sum();
+        size_of::<Flag>()
+            + text(&self.key)
+            + self.evaluation_runtime.as_ref().map_or(0, text)
+            + self.bucketing_identifier.as_ref().map_or(0, text)
+            + self.creation_context.as_ref().map_or(0, text)
+            + strings(&self.evaluation_contexts)
+            + conditions
+            + variants
+            + payloads
     }
 
     pub fn buckets_on_device_id(&self) -> bool {
@@ -238,6 +362,33 @@ impl Flag {
         self.ensure_experience_continuity
             && self.aggregation().is_none()
             && !self.buckets_on_device_id()
+    }
+
+    /// More than one variant is reachable by the hash (PostHog's `has_hash_dependent_variants`).
+    pub fn has_hash_dependent_variants(&self) -> bool {
+        let mut cumulative = 0.0;
+        let mut reachable = 0;
+        for variant in self.variants() {
+            if cumulative >= 100.0 {
+                break;
+            }
+            if variant.rollout_percentage > 0.0 {
+                reachable += 1;
+                if reachable > 1 {
+                    return true;
+                }
+            }
+            cumulative += variant.rollout_percentage;
+        }
+        false
+    }
+
+    /// Some condition rolls out to less than 100%.
+    pub fn has_partial_rollout(&self) -> bool {
+        self.filters
+            .groups
+            .iter()
+            .any(|condition| condition.rollout() < 100.0)
     }
 
     /// The condition's variant when it names one of the flag's variants.
@@ -324,6 +475,61 @@ impl Flag {
     }
 }
 
+const STRING: usize = size_of::<String>();
+
+/// A payload as answers carry it: the stored text as a JSON string, encoded when the snapshot is built.
+#[derive(Clone)]
+pub struct Payload(Arc<RawValue>);
+
+impl Payload {
+    /// The payload of a stored `payloads` value: a string as it is, anything else as its JSON; `null` has none.
+    pub fn new(value: &Value) -> Option<Self> {
+        let text = match value {
+            Value::Null => return None,
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        let encoded = serde_json::to_string(&Value::String(text)).ok()?;
+        RawValue::from_string(encoded)
+            .ok()
+            .map(|raw| Self(Arc::from(raw)))
+    }
+
+    /// The encoded JSON string.
+    pub fn json(&self) -> &str {
+        self.0.get()
+    }
+
+    pub fn raw(&self) -> &RawValue {
+        &self.0
+    }
+}
+
+impl PartialEq for Payload {
+    fn eq(&self, other: &Self) -> bool {
+        self.json() == other.json()
+    }
+}
+
+impl std::fmt::Debug for Payload {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.json())
+    }
+}
+
+fn payloads<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<HashMap<String, Payload>, D::Error> {
+    let stored = Option::<Value>::deserialize(deserializer)?;
+    let Some(Value::Object(stored)) = stored else {
+        return Ok(HashMap::new());
+    };
+    Ok(stored
+        .iter()
+        .filter_map(|(key, value)| Some((key.clone(), Payload::new(value)?)))
+        .collect())
+}
+
 /// The person property early access enrollment reads.
 pub fn enrollment_key(flag_key: &str) -> String {
     format!("$feature_enrollment/{flag_key}")
@@ -354,6 +560,28 @@ mod tests {
 
     fn condition(value: Value) -> Condition {
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn a_regex_is_bounded_by_the_engine_and_weighs_what_it_compiles_to() {
+        let words = |n: usize| CompiledRegex::new(&format!(r"\w{{{n}}}"));
+        assert!(matches!(
+            words(20),
+            CompiledRegex::Compiled {
+                hard: false,
+                parts: 1,
+                ..
+            }
+        ));
+        assert_eq!(words(21).weight(), 0);
+        assert!(matches!(words(21), CompiledRegex::Invalid));
+        assert!(
+            words(10).weight() > 2 * 1024 * 1024,
+            "Unicode classes compile large"
+        );
+        assert!(CompiledRegex::new("abc").weight() < 16 * 1024);
+        let hard = CompiledRegex::new(r"(?<!\.)\w+@example\.com");
+        assert!(matches!(hard, CompiledRegex::Compiled { hard: true, .. }));
     }
 
     #[test]

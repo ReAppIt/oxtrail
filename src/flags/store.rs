@@ -7,6 +7,7 @@ use serde_json::{Map, Value};
 use toasty::stmt::{Type, Value as Sql};
 use uuid::Uuid;
 
+use super::gate::{self, Gate};
 use super::model::{Filters, Flag};
 use super::snapshot::Snapshot;
 use super::validate::{self, Invalid, Known, Rules};
@@ -17,9 +18,8 @@ use crate::models::FeatureFlag;
 pub const SURVEYS: &str = "surveys";
 /// Snapshots kept at once.
 const MAX_CACHED_PROJECTS: usize = 1_024;
-/// Bytes of `filters` the cached snapshots hold together, each flag counted at least [`FLAG_WEIGHT`].
+/// Bytes the cached snapshots hold together ([`Snapshot::weight`]).
 const MAX_CACHED_BYTES: usize = 64 * 1024 * 1024;
-const FLAG_WEIGHT: usize = 512;
 
 /// Why a flag write was refused.
 #[derive(Debug)]
@@ -98,8 +98,8 @@ pub struct Change {
 const COLUMNS: &str = "id, key, name, CAST(filters AS TEXT), active, archived, version, \
      ensure_experience_continuity, is_remote_configuration, evaluation_runtime, bucketing_identifier, tags, \
      evaluation_contexts, COALESCE(creation_context, ''), creation_context IS NOT NULL, \
-     COALESCE(created_by, X''), COALESCE(last_modified_by, X''), created_at_ms, updated_at_ms";
-const TYPES: [Type; 19] = [
+     COALESCE(created_by, X''), COALESCE(last_modified_by, X''), created_at_ms, updated_at_ms, COALESCE(weight, -1)";
+const TYPES: [Type; 20] = [
     Type::I64,
     Type::String,
     Type::String,
@@ -117,6 +117,7 @@ const TYPES: [Type; 19] = [
     Type::Bool,
     Type::Bytes,
     Type::Bytes,
+    Type::I64,
     Type::I64,
     Type::I64,
 ];
@@ -144,6 +145,7 @@ fn row(project: Uuid, deleted: bool, fields: &[Sql]) -> Option<FeatureFlag> {
             Sql::Bytes(last_modified_by),
             Sql::I64(created_at_ms),
             Sql::I64(updated_at_ms),
+            Sql::I64(weight),
         ] => Some(FeatureFlag {
             id: *id,
             project_id: project,
@@ -165,6 +167,7 @@ fn row(project: Uuid, deleted: bool, fields: &[Sql]) -> Option<FeatureFlag> {
             last_modified_by: user(last_modified_by),
             created_at_ms: *created_at_ms,
             updated_at_ms: *updated_at_ms,
+            weight: (*weight >= 0).then_some(*weight),
         }),
         _ => None,
     }
@@ -311,11 +314,19 @@ fn refused_with_dependents(flags: &[FeatureFlag], id: i64, action: &str) -> Resu
     ))
 }
 
+/// The bytes a stored flag holds once compiled: its stored weight, else worked out now.
+fn weight_of(flag: &FeatureFlag) -> usize {
+    match flag.weight {
+        Some(weight) => usize::try_from(weight).unwrap_or(usize::MAX),
+        None => compiled(flag).map_or(0, |compiled| compiled.weight()),
+    }
+}
+
 fn within_project(
     flags: &[FeatureFlag],
     except: Option<i64>,
     adding: usize,
-    filters_bytes: usize,
+    weight: usize,
 ) -> Result<(), Invalid> {
     let others: Vec<&FeatureFlag> = flags
         .iter()
@@ -334,14 +345,17 @@ fn within_project(
             ),
         ));
     }
-    let total = others.iter().map(|flag| flag.filters.len()).sum::<usize>() + filters_bytes;
-    if total > validate::MAX_PROJECT_FILTERS_BYTES {
+    let total = others
+        .iter()
+        .map(|flag| weight_of(flag))
+        .fold(weight, usize::saturating_add);
+    if total > validate::MAX_PROJECT_WEIGHT {
         return Err(Invalid::new(
             Some("filters"),
             "invalid_input",
             format!(
-                "The project's flags would have {total} bytes of filters in all; a project can have at most {}.",
-                validate::MAX_PROJECT_FILTERS_BYTES
+                "The project's flags would hold {total} bytes once compiled; a project can hold at most {}.",
+                validate::MAX_PROJECT_WEIGHT
             ),
         ));
     }
@@ -439,10 +453,9 @@ pub async fn create(
         rules,
     };
     let filters = Value::Object(validate::filters(&new.filters, &write)?).to_string();
-    within_project(&flags, None, 1, filters.len())?;
-    free_key(executor, project, &new.key, i64::MIN).await?;
     let now = now_ms();
-    let created = toasty::create!(FeatureFlag {
+    let mut draft = FeatureFlag {
+        id: 0,
         project_id: project,
         key: new.key,
         name: new.name,
@@ -462,6 +475,34 @@ pub async fn create(
         last_modified_by: new.created_by,
         created_at_ms: now,
         updated_at_ms: now,
+        weight: None,
+    };
+    let weight = weight_of(&draft);
+    draft.weight = Some(i64::try_from(weight).unwrap_or(i64::MAX));
+    within_project(&flags, None, 1, weight)?;
+    free_key(executor, project, &draft.key, i64::MIN).await?;
+    let new = draft;
+    let created = toasty::create!(FeatureFlag {
+        project_id: project,
+        key: new.key,
+        name: new.name,
+        filters: new.filters,
+        active: new.active,
+        deleted: false,
+        archived: false,
+        version: 1,
+        ensure_experience_continuity: new.ensure_experience_continuity,
+        is_remote_configuration: new.is_remote_configuration,
+        evaluation_runtime: new.evaluation_runtime,
+        bucketing_identifier: new.bucketing_identifier,
+        tags: new.tags,
+        evaluation_contexts: new.evaluation_contexts,
+        creation_context: new.creation_context,
+        created_by: new.created_by,
+        last_modified_by: new.last_modified_by,
+        created_at_ms: now,
+        updated_at_ms: now,
+        weight: new.weight,
     })
     .exec(executor)
     .await?;
@@ -576,12 +617,6 @@ pub async fn update(
         }
         None => flag.filters.clone(),
     };
-    if !deleted {
-        within_project(&flags, Some(flag.id), 1, new_filters.len())?;
-    }
-    if !deleted && key != flag.key {
-        free_key(executor, project, &key, flag.id).await?;
-    }
     let tags = change
         .tags
         .map_or(flag.tags.clone(), |tags| Value::from(tags).to_string());
@@ -590,6 +625,24 @@ pub async fn update(
         .map_or(flag.evaluation_contexts.clone(), |contexts| {
             Value::from(contexts).to_string()
         });
+    let draft = FeatureFlag {
+        key: key.clone(),
+        filters: new_filters.clone(),
+        active,
+        ensure_experience_continuity: continuity,
+        evaluation_runtime: runtime.clone(),
+        bucketing_identifier: bucketing.clone(),
+        evaluation_contexts: contexts.clone(),
+        weight: None,
+        ..flag.clone()
+    };
+    let weight = weight_of(&draft);
+    if !deleted {
+        within_project(&flags, Some(flag.id), 1, weight)?;
+    }
+    if !deleted && key != flag.key {
+        free_key(executor, project, &key, flag.id).await?;
+    }
     toasty::update!(flag {
         key: key,
         name: change.name.unwrap_or_else(|| flag.name.clone()),
@@ -608,6 +661,7 @@ pub async fn update(
         evaluation_contexts: contexts,
         last_modified_by: change.modified_by.or(flag.last_modified_by),
         updated_at_ms: now_ms(),
+        weight: Some(i64::try_from(weight).unwrap_or(i64::MAX)),
     })
     .exec(executor)
     .await?;
@@ -784,12 +838,26 @@ pub fn compiled(flag: &FeatureFlag) -> Option<Flag> {
         }
     };
     let optional = |text: &str| (!text.is_empty()).then(|| text.to_owned());
+    let filters = Flag::compile(filters);
+    let refused = filters
+        .groups
+        .iter()
+        .flat_map(|condition| condition.filters())
+        .filter(|property| property.refused_regex())
+        .count();
+    if refused > 0 {
+        tracing::warn!(
+            flag = flag.id,
+            refused,
+            "a stored flag's regex doesn't compile within the bounds; it matches nothing"
+        );
+    }
     Some(Flag {
         id: flag.id,
         key: flag.key.clone(),
         version: flag.version,
         active: flag.active,
-        filters: Flag::compile(filters),
+        filters,
         ensure_experience_continuity: flag.ensure_experience_continuity,
         evaluation_runtime: optional(&flag.evaluation_runtime),
         bucketing_identifier: optional(&flag.bucketing_identifier),
@@ -798,20 +866,38 @@ pub fn compiled(flag: &FeatureFlag) -> Option<Flag> {
     })
 }
 
+/// Why a project's snapshot couldn't be had.
+#[derive(Debug)]
+pub enum SnapshotError {
+    Database(toasty::Error),
+    /// No turn to build it in ([`gate`]).
+    Busy(gate::Busy),
+}
+
+impl std::fmt::Display for SnapshotError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Database(error) => error.fmt(formatter),
+            Self::Busy(busy) => busy.fmt(formatter),
+        }
+    }
+}
+
 /// The snapshot of each project's live flags `/flags` evaluates, built on first use and kept until a flag of the
-/// project is written. At most [`MAX_CACHED_PROJECTS`] projects and [`MAX_CACHED_BYTES`] of filters are kept.
+/// project is written. At most [`MAX_CACHED_PROJECTS`] projects and [`MAX_CACHED_BYTES`] of snapshots are kept.
 #[derive(Clone)]
 pub struct Snapshots {
     db: toasty::Db,
     state: Arc<Mutex<Cache>>,
+    gate: Arc<Gate>,
 }
 
 #[derive(Default)]
 struct Cache {
     entries: HashMap<Uuid, Entry>,
     bytes: usize,
-    /// Counts every [`Snapshots::forget`]; a load that saw another count before it read is not kept.
-    generation: u64,
+    /// Counts each project's [`Snapshots::forget`]; a load that saw another count before it read is not kept.
+    generations: HashMap<Uuid, u64>,
     tick: u64,
     loading: HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>,
 }
@@ -864,15 +950,19 @@ impl Cache {
         );
     }
 
+    fn generation(&self, project: Uuid) -> u64 {
+        self.generations.get(&project).copied().unwrap_or(0)
+    }
+
     /// Keeps a snapshot loaded after `generation` was read, unless a write forgot the project since.
     fn keep(&mut self, project: Uuid, generation: u64, snapshot: Arc<Snapshot>, bytes: usize) {
-        if self.generation == generation {
+        if self.generation(project) == generation {
             self.insert(project, snapshot, bytes);
         }
     }
 
     fn forget(&mut self, project: Uuid) {
-        self.generation += 1;
+        *self.generations.entry(project).or_insert(0) += 1;
         if let Some(old) = self.entries.remove(&project) {
             self.bytes -= old.bytes;
         }
@@ -881,10 +971,20 @@ impl Cache {
 
 impl Snapshots {
     pub fn new(db: toasty::Db) -> Self {
+        Self::with_gate(db, Gate::for_cores())
+    }
+
+    /// Snapshots whose builds, and the evaluations of `/flags`, take turns of `gate`.
+    pub fn with_gate(db: toasty::Db, gate: Gate) -> Self {
         Self {
             db,
             state: Arc::default(),
+            gate: Arc::new(gate),
         }
+    }
+
+    pub fn gate(&self) -> &Gate {
+        &self.gate
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Cache> {
@@ -893,8 +993,9 @@ impl Snapshots {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The project's snapshot: the cached one, else one read now. Loads of one project wait for each other.
-    pub async fn get(&self, project: Uuid) -> toasty::Result<Arc<Snapshot>> {
+    /// The project's snapshot: the cached one, else one read now and built in a [`gate`] turn. Loads of one
+    /// project wait for each other.
+    pub async fn get(&self, project: Uuid) -> Result<Arc<Snapshot>, SnapshotError> {
         if let Some(snapshot) = self.lock().hit(project) {
             return Ok(snapshot);
         }
@@ -905,30 +1006,28 @@ impl Snapshots {
             if let Some(snapshot) = cache.hit(project) {
                 return Ok(snapshot);
             }
-            cache.generation
+            cache.generation(project)
         };
         let mut db = self.db.clone();
         let loaded = crate::db::detached(async move { live(&mut db, project).await }).await;
-        let built = loaded.map(|flags| {
-            let bytes: usize = flags
-                .iter()
-                .map(|flag| flag.filters.len().max(FLAG_WEIGHT))
-                .sum();
-            (
-                Arc::new(Snapshot::build(flags.iter().filter_map(compiled).collect())),
-                bytes,
-            )
-        });
+        let built = match loaded {
+            Ok(flags) => self
+                .gate
+                .run(move || Arc::new(Snapshot::build(flags.iter().filter_map(compiled).collect())))
+                .await
+                .map_err(SnapshotError::Busy),
+            Err(error) => Err(SnapshotError::Database(error)),
+        };
         let mut cache = self.lock();
         if Arc::ptr_eq(cache.loading.get(&project).unwrap_or(&loader), &loader) {
             cache.loading.remove(&project);
         }
-        let (snapshot, bytes) = built?;
-        cache.keep(project, generation, snapshot.clone(), bytes);
+        let snapshot = built?;
+        cache.keep(project, generation, snapshot.clone(), snapshot.weight());
         Ok(snapshot)
     }
 
-    /// Drops the project's snapshot; every flag write calls it after its transaction commits.
+    /// Drops the project's snapshot; every flag write calls it once its transaction ends, committed or not.
     pub fn forget(&self, project: Uuid) {
         self.lock().forget(project);
     }

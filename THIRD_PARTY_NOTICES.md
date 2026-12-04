@@ -55,7 +55,9 @@ compare period.
 overrides (`flag_matching.rs`, `flag_match_reason.rs`, `handler/properties.rs`), the property operators and
 relative dates (`property_matching.rs`, `relative_date.rs`), the flag models (`flag_models.rs`,
 `property_models.rs`, `flag_operations.rs`), dependency stages (`graph_utils.rs`, `cache_builder.rs`), the
-runtime detection (`handler/flags.rs`, `utils/user_agent.rs`) and their test vectors.
+runtime detection (`handler/flags.rs`, `utils/user_agent.rs`), experience continuity's hash key overrides
+(`flag_matching_utils.rs`, `flag_matching.rs`, `tests/test_experience_continuity.rs`), the busy pool's 504
+(`api/errors.rs`) and their test vectors.
 `src/flags/validate.rs` adapts the flags API's validation (`products/feature_flags/backend/`:
 `api/filters_schema.py`, `filters_validation.py`, `reserved_variant_keys.py`, `api/feature_flag.py`), the tag
 names of `posthog/models/tag.py` and the operators of `posthog/models/property/property.py`: its rules, codes and

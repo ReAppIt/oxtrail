@@ -2,6 +2,7 @@
 //! SDK-wide consistency vectors, see THIRD_PARTY_NOTICES.md.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -51,6 +52,10 @@ fn flag(id: i64, key: &str, filters: Value) -> Flag {
     }
 }
 
+fn build(flags: Vec<Flag>) -> Arc<Snapshot> {
+    Arc::new(Snapshot::build(flags))
+}
+
 fn now() -> DateTime<Utc> {
     DateTime::parse_from_rfc3339("2026-03-31T12:30:00Z")
         .unwrap()
@@ -79,8 +84,8 @@ fn with_person(distinct_id: &str, properties: Value) -> Context {
 }
 
 /// Runs a request with no stored rows, answering each read it asks for with `stored`.
-fn run<'s>(snapshot: &'s Snapshot, ctx: &'s Context, stored: Option<Stored>) -> Evaluation<'s> {
-    let mut matcher = Matcher::new(snapshot, ctx, &RequestFilter::default());
+fn run(snapshot: &Arc<Snapshot>, ctx: &Context, stored: Option<Stored>) -> Evaluation {
+    let mut matcher = Matcher::new(snapshot.clone(), ctx.clone(), &RequestFilter::default());
     if matcher.needs_group_types() {
         matcher.set_group_types(Ok(vec![(0, "company".into()), (1, "team".into())]));
     }
@@ -90,13 +95,16 @@ fn run<'s>(snapshot: &'s Snapshot, ctx: &'s Context, stored: Option<Stored>) -> 
     matcher.evaluate()
 }
 
+fn payload(value: Value) -> Option<Payload> {
+    Payload::new(&value)
+}
+
 fn only<'e>(evaluation: &'e Evaluation, key: &str) -> &'e Result<Match, EvalError> {
-    &evaluation
-        .flags
+    evaluation
         .iter()
-        .find(|evaluated| evaluated.flag.key == key)
+        .find(|(flag, _)| flag.key == key)
         .unwrap_or_else(|| panic!("{key} not evaluated"))
-        .result
+        .1
 }
 
 fn answer(evaluation: &Evaluation, key: &str) -> (bool, Option<String>, Reason, Option<usize>) {
@@ -117,7 +125,7 @@ fn the_1000_user_consistency_vectors() {
     let simple: String = SIMPLE.concat();
     let multivariate: String = MULTIVARIATE.concat();
     assert_eq!((simple.len(), multivariate.len()), (1000, 1000));
-    let snapshot = Snapshot::build(vec![
+    let snapshot = build(vec![
         flag(
             1,
             "simple-flag",
@@ -178,7 +186,7 @@ fn the_1000_user_consistency_vectors() {
 
 #[test]
 fn reasons_take_the_highest_score_and_ties_go_to_the_later_condition() {
-    let snapshot = Snapshot::build(vec![flag(
+    let snapshot = build(vec![flag(
         1,
         "f",
         json!({"groups": [
@@ -208,7 +216,7 @@ fn reasons_take_the_highest_score_and_ties_go_to_the_later_condition() {
 
 #[test]
 fn payloads_follow_the_served_value() {
-    let snapshot = Snapshot::build(vec![
+    let snapshot = build(vec![
         flag(
             1,
             "bool",
@@ -237,12 +245,12 @@ fn payloads_follow_the_served_value() {
     let evaluation = run(&snapshot, &ctx, None);
     assert_eq!(
         only(&evaluation, "bool").as_ref().unwrap().payload,
-        Some(json!("{\"a\": 1}"))
+        payload(json!("{\"a\": 1}"))
     );
     let split = only(&evaluation, "split").as_ref().unwrap();
     assert_eq!(
         (split.variant.as_deref(), split.payload.clone()),
-        (Some("b"), Some(json!("\"B\"")))
+        (Some("b"), payload(json!("\"B\"")))
     );
     let short = only(&evaluation, "short").as_ref().unwrap();
     assert_eq!(
@@ -251,7 +259,7 @@ fn payloads_follow_the_served_value() {
             short.variant.as_deref(),
             short.payload.clone()
         ),
-        (true, None, Some(json!("1")))
+        (true, None, payload(json!("1")))
     );
 }
 
@@ -263,7 +271,7 @@ fn device_id_bucketing_skips_conditions_the_hash_decides() {
         json!({"groups": [{"rollout_percentage": 50}, {"rollout_percentage": 100}]}),
     );
     bucketed.bucketing_identifier = Some("device_id".into());
-    let snapshot = Snapshot::build(vec![bucketed]);
+    let snapshot = build(vec![bucketed]);
     let ctx = context("user");
     let evaluation = run(&snapshot, &ctx, None);
     assert_eq!(
@@ -283,7 +291,7 @@ fn device_id_bucketing_skips_conditions_the_hash_decides() {
 
 #[test]
 fn person_properties_merge_overrides_known_absent_os_and_initial() {
-    let snapshot = Snapshot::build(vec![
+    let snapshot = build(vec![
         flag(
             1,
             "initial",
@@ -322,7 +330,7 @@ fn person_properties_merge_overrides_known_absent_os_and_initial() {
 
 #[test]
 fn a_stored_person_is_read_only_when_needed_and_overrides_win() {
-    let snapshot = Snapshot::build(vec![flag(
+    let snapshot = build(vec![flag(
         1,
         "f",
         json!({"groups": [{"properties": [
@@ -330,7 +338,7 @@ fn a_stored_person_is_read_only_when_needed_and_overrides_win() {
         {"key": "country", "value": "DE", "type": "person"}]}]}),
     )]);
     let ctx = with_person("user", json!({"plan": "pro"}));
-    let mut matcher = Matcher::new(&snapshot, &ctx, &RequestFilter::default());
+    let mut matcher = Matcher::new(snapshot.clone(), ctx.clone(), &RequestFilter::default());
     let reads = matcher.reads().expect("country is not supplied");
     assert!(reads.groups.is_empty());
     let stored = Stored {
@@ -343,7 +351,7 @@ fn a_stored_person_is_read_only_when_needed_and_overrides_win() {
 
 #[test]
 fn a_failed_read_fails_the_flags_that_needed_it_and_fails_closed_elsewhere() {
-    let snapshot = Snapshot::build(vec![
+    let snapshot = build(vec![
         flag(
             1,
             "needs",
@@ -385,7 +393,7 @@ fn depends(id: i64, value: Value) -> Value {
 
 #[test]
 fn flag_dependencies_read_values_and_variants() {
-    let snapshot = Snapshot::build(vec![
+    let snapshot = build(vec![
         flag(
             1,
             "base",
@@ -424,7 +432,8 @@ fn flag_dependencies_read_values_and_variants() {
     let evaluation = run(&snapshot, &ctx, None);
     assert!(!evaluation.errors);
     assert_eq!(
-        evaluation.flags[0].flag.key, "base",
+        evaluation.iter().next().unwrap().0.key,
+        "base",
         "dependencies come first"
     );
     assert!(answer(&evaluation, "on-true").0);
@@ -444,7 +453,7 @@ fn flag_dependencies_read_values_and_variants() {
 
 #[test]
 fn a_failed_dependency_fails_only_dependents_it_could_change() {
-    let snapshot = Snapshot::build(vec![
+    let snapshot = build(vec![
         flag(
             1,
             "needs",
@@ -483,7 +492,7 @@ fn filtered_out_flags_read_as_false_for_dependents() {
         json!({"groups": [{"rollout_percentage": 100}]}),
     );
     server.evaluation_runtime = Some("server".into());
-    let snapshot = Snapshot::build(vec![
+    let snapshot = build(vec![
         server,
         flag(
             2,
@@ -496,7 +505,7 @@ fn filtered_out_flags_read_as_false_for_dependents() {
         runtime: Some(super::super::runtime::Runtime::Client),
         ..RequestFilter::default()
     };
-    let mut matcher = Matcher::new(&snapshot, &ctx, &filter);
+    let mut matcher = Matcher::new(snapshot.clone(), ctx.clone(), &filter);
     assert_eq!(matcher.reads(), None);
     let evaluation = matcher.evaluate();
     assert_eq!(evaluation.flags.len(), 1);
@@ -505,7 +514,7 @@ fn filtered_out_flags_read_as_false_for_dependents() {
 
 #[test]
 fn group_conditions_hash_the_group_key_and_skip_without_one() {
-    let snapshot = Snapshot::build(vec![
+    let snapshot = build(vec![
         flag(
             1,
             "company",
@@ -552,7 +561,7 @@ fn group_conditions_hash_the_group_key_and_skip_without_one() {
 
 #[test]
 fn group_properties_merge_stored_overrides_and_known_absent() {
-    let snapshot = Snapshot::build(vec![flag(
+    let snapshot = build(vec![flag(
         1,
         "f",
         json!({"aggregation_group_type_index": 0, "groups": [{"properties": [
@@ -571,7 +580,7 @@ fn group_properties_merge_stored_overrides_and_known_absent() {
     ctx.known_absent
         .groups
         .insert("company".into(), HashSet::from(["region".to_string()]));
-    let mut matcher = Matcher::new(&snapshot, &ctx, &RequestFilter::default());
+    let mut matcher = Matcher::new(snapshot.clone(), ctx.clone(), &RequestFilter::default());
     assert!(matcher.needs_group_types());
     matcher.set_group_types(Ok(vec![(0, "company".into())]));
     let reads = matcher.reads().expect("tier is not supplied");
@@ -589,7 +598,7 @@ fn group_properties_merge_stored_overrides_and_known_absent() {
 
 #[test]
 fn a_failed_group_type_read_fails_group_flags_only_with_group_context() {
-    let snapshot = Snapshot::build(vec![
+    let snapshot = build(vec![
         flag(
             1,
             "company",
@@ -614,7 +623,7 @@ fn a_failed_group_type_read_fails_group_flags_only_with_group_context() {
         (&with_group, Err(EvalError::Database)),
         (&without, Ok(Reason::NoGroupType)),
     ] {
-        let mut matcher = Matcher::new(&snapshot, ctx, &RequestFilter::default());
+        let mut matcher = Matcher::new(snapshot.clone(), ctx.clone(), &RequestFilter::default());
         matcher.set_group_types(Err(()));
         if let Some(reads) = matcher.reads() {
             matcher.stored(Ok(Stored::default()), &reads);
@@ -635,7 +644,7 @@ fn a_failed_group_type_read_fails_group_flags_only_with_group_context() {
 
 #[test]
 fn early_access_enrollment_and_holdouts_come_first() {
-    let snapshot = Snapshot::build(vec![
+    let snapshot = build(vec![
         flag(
             1,
             "beta",
@@ -655,13 +664,13 @@ fn early_access_enrollment_and_holdouts_come_first() {
         (beta.enabled, beta.reason, beta.condition_index),
         (true, Reason::SuperConditionValue, Some(0))
     );
-    assert_eq!(beta.payload, Some(json!("1")));
+    assert_eq!(beta.payload, payload(json!("1")));
     let held = only(&evaluation, "held").as_ref().unwrap();
     assert_eq!(
         (held.variant.as_deref(), held.reason, held.condition_index),
         (Some("holdout-7"), Reason::HoldoutConditionValue, None)
     );
-    assert_eq!(held.payload, Some(json!("\"h\"")));
+    assert_eq!(held.payload, payload(json!("\"h\"")));
     let ctx = with_person("user", json!({"$feature_enrollment/beta": false}));
     let beta = run(&snapshot, &ctx, None);
     let beta = only(&beta, "beta").as_ref().unwrap();
@@ -678,7 +687,7 @@ fn early_exit_stops_at_the_first_rollout_miss() {
             {"properties": [{"key": "plan", "value": "pro", "type": "person"}], "rollout_percentage": 0},
             {"rollout_percentage": 100}]})
     };
-    let snapshot = Snapshot::build(vec![
+    let snapshot = build(vec![
         flag(1, "exit", filters(true)),
         flag(2, "go-on", filters(false)),
     ]);
@@ -702,7 +711,7 @@ fn continuity_flags_hash_the_anonymous_id() {
         json!({"groups": [{"rollout_percentage": 50}]}),
     );
     continuity.ensure_experience_continuity = true;
-    let snapshot = Snapshot::build(vec![continuity]);
+    let snapshot = build(vec![continuity]);
     let mut ctx = context("false_eval_user");
     let evaluation = run(&snapshot, &ctx, None);
     assert!(!answer(&evaluation, "experience-flag-test").0);
@@ -736,9 +745,9 @@ fn no_selected_flag_means_no_read_and_no_errors() {
         json!({"groups": [{"properties": [depends(1, json!(true))]}]}),
     );
     cyclic.evaluation_runtime = Some("server".into());
-    let snapshot = Snapshot::build(vec![cyclic]);
+    let snapshot = build(vec![cyclic]);
     let ctx = context("user");
-    let mut matcher = Matcher::new(&snapshot, &ctx, &RequestFilter::default());
+    let mut matcher = Matcher::new(snapshot.clone(), ctx.clone(), &RequestFilter::default());
     assert!(matcher.is_empty());
     assert!(!matcher.needs_group_types());
     assert_eq!(matcher.reads(), None);
@@ -748,7 +757,7 @@ fn no_selected_flag_means_no_read_and_no_errors() {
 
 #[test]
 fn supplied_and_known_absent_keys_need_no_read() {
-    let snapshot = Snapshot::build(vec![flag(
+    let snapshot = build(vec![flag(
         1,
         "f",
         json!({"groups": [{"properties": [
@@ -758,13 +767,13 @@ fn supplied_and_known_absent_keys_need_no_read() {
     )]);
     let mut ctx = with_person("user", json!({"$browser": "Chrome", "plan": "pro"}));
     ctx.known_absent.person.insert("plan".into());
-    let mut matcher = Matcher::new(&snapshot, &ctx, &RequestFilter::default());
+    let mut matcher = Matcher::new(snapshot.clone(), ctx.clone(), &RequestFilter::default());
     assert_eq!(matcher.reads(), None);
     assert!(answer(&matcher.evaluate(), "f").0);
 }
 
 #[test]
-fn a_request_reads_at_most_max_matched_bytes_of_property_values() {
+fn a_request_does_at_most_its_work_and_derives_a_value_once() {
     let filter = |id: i64| {
         flag(
             id,
@@ -774,7 +783,7 @@ fn a_request_reads_at_most_max_matched_bytes_of_property_values() {
             ], "rollout_percentage": 100}]}),
         )
     };
-    let per_flag = MAX_MATCHED_BYTES / 4;
+    const BIO: u64 = 1000;
     let mut flags: Vec<Flag> = (1..=4).map(filter).collect();
     flags.push(flag(
         5,
@@ -782,9 +791,20 @@ fn a_request_reads_at_most_max_matched_bytes_of_property_values() {
         json!({"groups": [{"rollout_percentage": 100}]}),
     ));
     flags.push(filter(6));
-    let snapshot = Snapshot::build(flags);
-    let ctx = with_person("ann", json!({"bio": "a".repeat(per_flag)}));
-    let evaluation = run(&snapshot, &ctx, None);
+    let snapshot = build(flags);
+    let ctx = with_person("ann", json!({"bio": "a".repeat(BIO as usize)}));
+    // Each filter: 100, then `contains` over the value and the needle; the lowered value once for all.
+    let five = BIO + 5 * (100 + BIO + 3);
+    let run = |work: u64| {
+        let matcher = Matcher::with_work(
+            snapshot.clone(),
+            ctx.clone(),
+            &RequestFilter::default(),
+            work,
+        );
+        matcher.evaluate()
+    };
+    let evaluation = run(five - 1);
     for key in ["f1", "f2", "f3", "f4"] {
         assert_eq!(
             answer(&evaluation, key).2,
@@ -797,6 +817,9 @@ fn a_request_reads_at_most_max_matched_bytes_of_property_values() {
         "a flag that reads no value is still answered"
     );
     assert_eq!(only(&evaluation, "f6"), &Err(EvalError::Exhausted));
-    assert_eq!(EvalError::Exhausted.code(), "timeout");
     assert!(evaluation.errors);
+    assert_eq!(EvalError::Exhausted.code(), "timeout");
+    let evaluation = run(five);
+    assert_eq!(answer(&evaluation, "f6").2, Reason::NoConditionMatch);
+    assert!(!evaluation.errors);
 }

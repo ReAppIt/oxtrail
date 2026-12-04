@@ -131,7 +131,8 @@ fn created(person: Person, bytes: &mut usize) -> toasty::Result<(Person, bool)> 
     Ok((person, true))
 }
 
-/// `source` joins `target`: its distinct IDs move over, `target`'s properties win, and it's deleted.
+/// `source` joins `target`: its distinct IDs and flag hash keys move over, `target`'s properties and hash keys win,
+/// and it's deleted.
 async fn merge_people(
     db: &mut dyn Executor,
     mut target: Person,
@@ -155,6 +156,7 @@ async fn merge_people(
     toasty::update!(PersonDistinctId::filter_by_person_id(source.id) { person_id: target.id })
         .exec(db)
         .await?;
+    crate::flags::continuity::merge(db, target.project_id, target.id, source.id).await?;
     source.delete().exec(db).await?;
     Ok(target)
 }

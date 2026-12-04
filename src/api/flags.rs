@@ -218,7 +218,8 @@ async fn respond(state: &AppState, flag: &FeatureFlag, status: StatusCode) -> Re
     }
 }
 
-/// Runs `work` in one write transaction and drops the project's snapshot once it has committed.
+/// Runs `work` in one write transaction and drops the project's snapshot once the commit returns, whatever it
+/// returns: a commit that fails may still have landed.
 async fn write<T, F>(state: &AppState, project: Uuid, work: F) -> Result<T, Response>
 where
     F: AsyncFnOnce(&mut toasty::Transaction<'_>) -> Result<T, Response>,
@@ -226,8 +227,9 @@ where
     let mut db = state.db.clone();
     let mut tx = db.transaction().await.map_err(unavailable)?;
     let done = work(&mut tx).await?;
-    tx.commit().await.map_err(unavailable)?;
+    let committed = tx.commit().await;
     state.flags.forget(project);
+    committed.map_err(unavailable)?;
     Ok(done)
 }
 

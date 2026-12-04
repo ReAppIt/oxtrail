@@ -104,3 +104,8 @@ snapshot_name = "0019_snapshot.toml"
 id = 7241057216864886675
 name = "0020_error_issue_management.sql"
 snapshot_name = "0020_snapshot.toml"
+
+[[migrations]]
+id = 7612624726124207671
+name = "0021_flag_weights_and_hash_key_overrides.sql"
+snapshot_name = "0021_snapshot.toml"

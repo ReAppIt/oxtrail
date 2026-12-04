@@ -45,13 +45,13 @@ pub fn validate(token: &str) -> Result<(), InvalidToken> {
     Ok(())
 }
 
-/// Finds projects by API token, remembering the ones it found.
+/// Finds projects by API token, remembering the rows it found.
 #[derive(Clone)]
 pub struct ProjectTokens {
     db: toasty::Db,
     // Only found tokens are kept, so unknown tokens cannot grow it; projects are never deleted yet.
-    known: Arc<RwLock<HashMap<String, uuid::Uuid>>>,
-    /// Bumped by every [`ProjectTokens::forget`], so a lookup that raced it isn't remembered.
+    known: Arc<RwLock<HashMap<String, Arc<Project>>>>,
+    /// Bumped by every [`ProjectTokens::forget_project`], so a lookup that raced it isn't remembered.
     forgotten: Arc<AtomicU64>,
 }
 
@@ -64,46 +64,43 @@ impl ProjectTokens {
         }
     }
 
-    /// Stops answering for `token` at once, as after its project's token is reset.
-    pub fn forget(&self, token: &str) {
+    /// Reads the project again on its next lookup; every write to a project row calls it once it commits.
+    pub fn forget_project(&self, project: uuid::Uuid) {
         self.forgotten.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut known) = self.known.write() {
-            known.remove(token);
+            known.retain(|_, row| row.id != project);
         }
     }
 
     /// The project with this token, settings included, or `None` when there is none.
-    pub async fn project(&self, token: &str) -> toasty::Result<Option<Project>> {
-        let Some(id) = self.project_id(token).await? else {
-            return Ok(None);
-        };
-        let mut db = self.db.clone();
-        Project::filter_by_id(id).first().exec(&mut db).await
-    }
-
-    /// The project with this token, or `None` when there is none.
-    pub async fn project_id(&self, token: &str) -> toasty::Result<Option<uuid::Uuid>> {
-        if let Some(id) = self
+    pub async fn project(&self, token: &str) -> toasty::Result<Option<Arc<Project>>> {
+        if let Some(project) = self
             .known
             .read()
             .ok()
-            .and_then(|known| known.get(token).copied())
+            .and_then(|known| known.get(token).cloned())
         {
-            return Ok(Some(id));
+            return Ok(Some(project));
         }
         let generation = self.forgotten.load(Ordering::SeqCst);
         let mut db = self.db.clone();
         let found = Project::filter_by_api_token(token)
             .first()
             .exec(&mut db)
-            .await?;
+            .await?
+            .map(Arc::new);
         if let Some(project) = &found
             && let Ok(mut known) = self.known.write()
             && self.forgotten.load(Ordering::SeqCst) == generation
         {
-            known.insert(token.to_owned(), project.id);
+            known.insert(token.to_owned(), project.clone());
         }
-        Ok(found.map(|project| project.id))
+        Ok(found)
+    }
+
+    /// The id of the project with this token, or `None` when there is none.
+    pub async fn project_id(&self, token: &str) -> toasty::Result<Option<uuid::Uuid>> {
+        Ok(self.project(token).await?.map(|project| project.id))
     }
 }
 
