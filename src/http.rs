@@ -41,6 +41,8 @@ pub struct AppState {
     pub symbols: Symbols,
     /// `OXTRAIL_GEOIP_DB`, when set.
     pub geoip: crate::geoip::Geoip,
+    /// The bounds on reads: `OXTRAIL_CONCURRENT_QUERIES` turns, and the slots of handlers' statements.
+    pub reads: crate::db::Reads,
 }
 
 impl AppState {
@@ -61,6 +63,7 @@ impl AppState {
             passwords: Gate::default(),
             in_flight: Budget::default(),
             geoip: crate::geoip::Geoip::default(),
+            reads: crate::db::Reads::for_this_machine(None),
         }
     }
 }
@@ -94,9 +97,15 @@ pub fn router(state: AppState) -> Router {
         .route("/_health", get(health))
         .merge(intake)
         .merge(dashboard)
+        .layer(middleware::from_fn_with_state(state.clone(), bounded))
         .layer(catch_panics())
         .with_state(state);
     Router::new().fallback_service(app.map_request(api_path))
+}
+
+/// Runs the request with its statements in the slots of [`crate::db::Reads`].
+async fn bounded(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    state.reads.bound(next.run(request)).await
 }
 
 /// `/api/` paths as the routes are written: with a trailing slash, which PostHog's CLI leaves out,
@@ -177,14 +186,22 @@ fn panicked(panic: Box<dyn std::any::Any + Send + 'static>) -> Response {
 
 /// 200 while a database connection can be taken from the pool, 503 otherwise.
 async fn health(State(state): State<AppState>) -> Result<&'static str, StatusCode> {
-    match state.db.connection().await {
-        Ok(_) => Ok("ok"),
-        Err(error) => {
+    match tokio::time::timeout(HEALTH_WAIT, state.db.connection()).await {
+        Ok(Ok(_)) => Ok("ok"),
+        Ok(Err(error)) => {
             tracing::warn!(%error, "health check failed");
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        }
+        Err(_) => {
+            tracing::warn!(wait = ?HEALTH_WAIT, "health check found no free database connection");
             Err(StatusCode::SERVICE_UNAVAILABLE)
         }
     }
 }
+
+/// How long `/_health` waits for a free connection before it answers 503: within the 2 s that
+/// `oxtrail healthcheck` (the image's HEALTHCHECK, 3 s) waits for an answer.
+const HEALTH_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[cfg(test)]
 mod tests {
@@ -196,6 +213,33 @@ mod tests {
 
     async fn boom() -> &'static str {
         panic!("boom")
+    }
+
+    async fn health_status(app: &Router) -> StatusCode {
+        let request = Request::get("/_health").body(Body::empty()).unwrap();
+        let response = tokio::time::timeout(HANG, app.clone().oneshot(request)).await;
+        response.expect("/_health hung").unwrap().status()
+    }
+
+    /// Only guards against a hang; no outcome depends on it.
+    const HANG: std::time::Duration = std::time::Duration::from_secs(60);
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn health_answers_503_while_every_connection_is_taken() {
+        let db = crate::db::open("turso::memory:").await.unwrap();
+        let (events, _writer) = EventWriter::start(db.clone(), 10);
+        let app = router(AppState::new(db.clone(), events));
+        assert_eq!(health_status(&app).await, StatusCode::OK);
+
+        let mut taken = Vec::new();
+        for _ in 0..db.pool().status().max_size {
+            taken.push(db.connection().await.unwrap());
+        }
+        assert_eq!(db.pool().status().available, 0);
+        assert_eq!(health_status(&app).await, StatusCode::SERVICE_UNAVAILABLE);
+
+        drop(taken);
+        assert_eq!(health_status(&app).await, StatusCode::OK);
     }
 
     #[tokio::test]

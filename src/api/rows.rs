@@ -69,8 +69,8 @@ impl Binds {
         self.0.truncate(mark);
     }
 
-    /// Runs `sql`; debug builds panic unless it uses `?1` to `?n` for its n values, since Turso refuses a value
-    /// beyond the statement's highest placeholder.
+    /// Runs `sql` as one of the request's statements ([`crate::db::statement`]); debug builds panic unless it uses
+    /// `?1` to `?n` for its n values, since Turso refuses a value beyond the statement's highest placeholder.
     pub async fn query(
         self,
         db: &toasty::Db,
@@ -93,8 +93,8 @@ impl Binds {
                 Bind::Uuid(value) => query.bind(value.as_bytes().to_vec()),
             };
         }
-        let mut db = db.clone();
-        let values = query.column_types(columns.to_vec()).exec(&mut db).await?;
+        let (mut db, query) = (db.clone(), query.column_types(columns.to_vec()));
+        let values = crate::db::statement(async move { query.exec(&mut db).await }).await?;
         Ok(values
             .into_iter()
             .filter_map(|value| match value {

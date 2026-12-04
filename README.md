@@ -168,6 +168,7 @@ at a time.
 | `OXTRAIL_TRUSTED_PROXIES` | `auto` | How many proxies append to `X-Forwarded-For`; `auto`: one when the peer is on this machine or a private network, none otherwise |
 | `OXTRAIL_SYMBOL_SETS_MAX_GB` | `10` | GiB that uploaded source maps may take on disk, all projects together |
 | `OXTRAIL_GEOIP_DB` | unset | A MaxMind-format `.mmdb` file (GeoLite, GeoIP or DB-IP Lite, City or Country) events get their location from; none when unset |
+| `OXTRAIL_CONCURRENT_QUERIES` | half the cores, at most one per GiB of memory | Insight queries (trends, funnels, retention, web analytics, web vitals) that run at once; the rest wait in order up to 30 s, then answer 429. Keep it at most half the cores, or lists wait behind them |
 | `RUST_LOG` | `info` | Log filter |
 
 Set the SDK's host to Oxtrail's address and its API key to the project token.
@@ -220,7 +221,7 @@ old token stops working at once, in the SDKs and the Sentry DSN alike.
 | `/flags/`, `/decide/` | Feature flags: always none for now |
 | `/array/<token>/config`, `/config.js` | Remote config: session recording and web vitals as the project sets them; no flags or surveys |
 | `/static/…` | posthog-js's lazy-loaded scripts: redirected to the same files on npm (jsDelivr), not hosted |
-| `/_health` | `ok` while the database is reachable |
+| `/_health` | `ok` while the database is reachable; 503 when it isn't, or when no database connection comes free within 1 s |
 | Any other `GET` page | The UI |
 
 [`docs/compat/intake.md`](docs/compat/intake.md) is the exact contract, taken

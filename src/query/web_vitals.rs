@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use toasty::stmt::Type;
 
+use super::dates::Range;
 use super::filters::{Sql, number_of_json, read_once, text_of_json};
 use super::web::{WebQuery, bounds, periods, web_answer};
 use super::{Answer, Failure, QueryError};
@@ -54,86 +55,113 @@ fn applicable(filters: &Value) -> Result<Value, QueryError> {
     Ok(Value::Array(kept))
 }
 
-/// The metric's percentile per path over the period (both periods when comparing), in three bands.
-pub async fn path_breakdown(
-    db: &toasty::Db,
-    project: uuid::Uuid,
-    source: &Value,
-    now: &ZonedDateTime,
-) -> Result<Answer, Failure> {
-    let breakdown: PathBreakdownQuery = super::parse(source)?;
-    let mut web: WebQuery = super::parse(source)?;
-    let q = quantile_of(&breakdown.percentile)?;
-    if !METRICS.contains(&breakdown.metric.as_str()) {
-        return Err(QueryError::new(format!(
-            "metric must be INP, LCP, CLS or FCP, not {:?}.",
-            breakdown.metric
-        ))
-        .into());
-    }
-    let (good, poor) = breakdown.thresholds;
-    let min_samples = breakdown.min_samples.unwrap_or(1).max(1) as usize;
-    web.properties = web.properties.as_ref().map(applicable).transpose()?;
-    let (range, previous) = periods(&web, now)?;
-    let mut spans = vec![bounds(&range)];
-    spans.extend(previous.as_ref().map(bounds));
+/// A checked `WebVitalsPathBreakdownQuery`: its statement, and what turns the statement's rows into bands.
+pub struct PathBreakdown {
+    sql: Sql,
+    statement: String,
+    q: f64,
+    thresholds: (f64, f64),
+    min_samples: usize,
+    range: Range,
+    previous: Option<Range>,
+}
 
-    let mut sql = Sql::new(project);
-    let metric = format!("$web_vitals_{}_value", breakdown.metric);
-    let read = read_once(&[
-        &sql.property("event", "$pathname")?,
-        &sql.property("event", &metric)?,
-    ]);
-    let [(path_json, true), (value_json, true)] = &read.outer[..] else {
-        return Err(QueryError::new("Web vitals are read from event properties.").into());
-    };
-    let (path, value) = (text_of_json("t.path"), number_of_json("t.value"));
-    let mut conditions = vec![
-        "e.project_id = ?1".to_owned(),
-        "e.event = '$web_vitals'".to_owned(),
-    ];
-    let periods: Vec<String> = spans
-        .iter()
-        .map(|(from, to)| {
-            format!(
-                "(e.timestamp_ms >= {} AND e.timestamp_ms <= {})",
-                sql.binds.int(*from),
-                sql.binds.int(*to)
-            )
-        })
-        .collect();
-    conditions.push(format!("({})", periods.join(" OR ")));
-    if let Some(filters) = &web.properties
-        && let Some(condition) = sql.condition(filters)?
-    {
-        conditions.push(condition);
-    }
-    let person_join = if sql.person {
-        " LEFT JOIN person_distinct_ids d ON d.project_id = e.project_id AND d.distinct_id = e.distinct_id \
+impl PathBreakdown {
+    /// Parses and checks `source` without the database, so a malformed query fails before it takes a turn.
+    pub fn new(project: uuid::Uuid, source: &Value, now: &ZonedDateTime) -> Result<Self, Failure> {
+        let breakdown: PathBreakdownQuery = super::parse(source)?;
+        let mut web: WebQuery = super::parse(source)?;
+        let q = quantile_of(&breakdown.percentile)?;
+        if !METRICS.contains(&breakdown.metric.as_str()) {
+            return Err(QueryError::new(format!(
+                "metric must be INP, LCP, CLS or FCP, not {:?}.",
+                breakdown.metric
+            ))
+            .into());
+        }
+        let (good, poor) = breakdown.thresholds;
+        let min_samples = breakdown.min_samples.unwrap_or(1).max(1) as usize;
+        web.properties = web.properties.as_ref().map(applicable).transpose()?;
+        let (range, previous) = periods(&web, now)?;
+        let mut spans = vec![bounds(&range)];
+        spans.extend(previous.as_ref().map(bounds));
+
+        let mut sql = Sql::new(project);
+        let metric = format!("$web_vitals_{}_value", breakdown.metric);
+        let read = read_once(&[
+            &sql.property("event", "$pathname")?,
+            &sql.property("event", &metric)?,
+        ]);
+        let [(path_json, true), (value_json, true)] = &read.outer[..] else {
+            return Err(QueryError::new("Web vitals are read from event properties.").into());
+        };
+        let (path, value) = (text_of_json("t.path"), number_of_json("t.value"));
+        let mut conditions = vec![
+            "e.project_id = ?1".to_owned(),
+            "e.event = '$web_vitals'".to_owned(),
+        ];
+        let periods: Vec<String> = spans
+            .iter()
+            .map(|(from, to)| {
+                format!(
+                    "(e.timestamp_ms >= {} AND e.timestamp_ms <= {})",
+                    sql.binds.int(*from),
+                    sql.binds.int(*to)
+                )
+            })
+            .collect();
+        conditions.push(format!("({})", periods.join(" OR ")));
+        if let Some(filters) = &web.properties
+            && let Some(condition) = sql.condition(filters)?
+        {
+            conditions.push(condition);
+        }
+        let person_join = if sql.person {
+            " LEFT JOIN person_distinct_ids d ON d.project_id = e.project_id AND d.distinct_id = e.distinct_id \
          LEFT JOIN people p ON p.id = d.person_id"
-    } else {
-        ""
-    };
-    let statement = format!(
-        "SELECT CAST({path} AS TEXT), CAST({value} AS REAL) FROM (SELECT {path_json} AS path, {value_json} AS value \
+        } else {
+            ""
+        };
+        let statement = format!(
+            "SELECT CAST({path} AS TEXT), CAST({value} AS REAL) FROM (SELECT {path_json} AS path, {value_json} AS value \
          FROM (SELECT {} FROM events e{person_join}{} WHERE {}) u) t \
          WHERE NULLIF({path}, '') IS NOT NULL AND {value} IS NOT NULL",
-        read.inner.join(", "),
-        sql.group_joins("e"),
-        conditions.join(" AND ")
-    );
-    let rows = sql
-        .binds
-        .query(db, &statement, &[Type::String, Type::F64])
-        .await?;
-    let mut samples: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-    for row in &rows {
-        if let Some(value) = row.float(1) {
-            samples.entry(row.text(0)).or_default().push(value);
-        }
+            read.inner.join(", "),
+            sql.group_joins("e"),
+            conditions.join(" AND ")
+        );
+        Ok(Self {
+            sql,
+            statement,
+            q,
+            thresholds: (good, poor),
+            min_samples,
+            range,
+            previous,
+        })
     }
-    let results = json!([bands(samples, q, (good, poor), min_samples)]);
-    Ok(web_answer(&range, previous.as_ref(), results, Map::new()))
+
+    /// The metric's percentile per path over the period (both periods when comparing), in three bands.
+    pub async fn run(self, db: &toasty::Db) -> Result<Answer, Failure> {
+        let rows = self
+            .sql
+            .binds
+            .query(db, &self.statement, &[Type::String, Type::F64])
+            .await?;
+        let mut samples: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+        for row in &rows {
+            if let Some(value) = row.float(1) {
+                samples.entry(row.text(0)).or_default().push(value);
+            }
+        }
+        let results = json!([bands(samples, self.q, self.thresholds, self.min_samples)]);
+        Ok(web_answer(
+            &self.range,
+            self.previous.as_ref(),
+            results,
+            Map::new(),
+        ))
+    }
 }
 
 /// `{good, needs_improvements, poor}`: each band's paths, worst first, at most 20.

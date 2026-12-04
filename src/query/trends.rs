@@ -1941,6 +1941,7 @@ pub(crate) mod tests {
             Err(Failure::Invalid(error)) => json!({ "invalid": error.0 }),
             Err(Failure::Database(error)) => json!({ "database": error.to_string() }),
             Err(Failure::Rebuilding(percent)) => json!({ "rebuilding": percent }),
+            Err(Failure::Busy) => json!({ "busy": true }),
         }
     }
 

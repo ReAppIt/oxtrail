@@ -35,7 +35,8 @@ Taken from PostHog's insights and dashboards APIs (`products/product_analytics/b
   response; `created_at`, `created_by` and `last_modified_by` (`{id, uuid, distinct_id, first_name, last_name,
   email, …}`), `description`, `updated_at`, `tags`, `favorited`, `saved`, `is_sample` (false), `last_modified_at`,
   `user_access_level` (`editor`), `is_cached` (false), `query_status` (`{error: true, error_message}` when the query
-  fails; the request still answers 200), `alerts` (`[]`), and nulls for the rest PostHog has.
+  fails, with `error_code: "rate_limited"` when it found too many queries running, [query.md](query.md) §13; the
+  request still answers 200), `alerts` (`[]`), and nulls for the rest PostHog has.
 
 ## Dashboards `dashboards/`
 

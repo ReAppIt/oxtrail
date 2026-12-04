@@ -311,7 +311,8 @@ async fn list(
     for value in binds {
         statement = statement.bind(value);
     }
-    let rows = match statement.exec(&mut state.db.clone()).await {
+    let mut db = state.db.clone();
+    let rows = match crate::db::statement(async move { statement.exec(&mut db).await }).await {
         Ok(rows) => rows,
         Err(error) => return unavailable(error),
     };
@@ -642,7 +643,8 @@ async fn property_values(
     if let Some(wanted) = wanted {
         rows = rows.bind(wanted);
     }
-    let rows = match rows.exec(&mut state.db.clone()).await {
+    let mut db = state.db.clone();
+    let rows = match crate::db::statement(async move { rows.exec(&mut db).await }).await {
         Ok(rows) => rows,
         Err(error) => return unavailable(error),
     };

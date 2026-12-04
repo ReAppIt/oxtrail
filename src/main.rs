@@ -103,10 +103,13 @@ async fn serve(config: Config, db: toasty::Db) -> anyhow::Result<()> {
     });
     let retention = retention::start(db.clone(), events.clone());
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
+    let reads = db::Reads::for_this_machine(config.concurrent_queries);
     tracing::info!(
         listen = %config.listen,
         https = ?config.https,
         trusted_proxies = ?config.proxies,
+        concurrent_queries = reads.size(),
+        statements = reads.statements(),
         "oxtrail started"
     );
     let symbols = Symbols::open(
@@ -119,6 +122,7 @@ async fn serve(config: Config, db: toasty::Db) -> anyhow::Result<()> {
     state.allow_registration = config.allow_registration;
     state.https = config.https;
     state.proxies = config.proxies;
+    state.reads = reads;
     let geoip_refresh = match config.geoip_db {
         Some(path) => {
             state.geoip =
