@@ -10,8 +10,24 @@ use crate::query::filters::Sql;
 const EVENT_SESSION: &str = "CAST(json_extract(e.properties, '$.\"$session_id\"') AS TEXT)";
 /// Events count this far around a recording when `event_match_scope` is `recording`.
 const RECORDING_MARGIN_MS: i64 = 60_000;
-/// The most `events` and `actions` one query filters by: each is a subquery over the window's events.
+/// The most `events` and `actions`, and the most event property filters, one query has: each is a subquery over the
+/// window's events.
 pub const MAX_EVENTS: usize = 32;
+
+/// How many of `properties` are event or group property filters, each a subquery over the window's events.
+pub fn event_filters(properties: Option<&Value>) -> usize {
+    let Some(Value::Array(items)) = properties else {
+        return 0;
+    };
+    items
+        .iter()
+        .filter(|item| {
+            let kind = item.get("type").and_then(Value::as_str).unwrap_or("event");
+            let key = item.get("key").and_then(Value::as_str);
+            kind == "group" || (kind == "event" && key != Some("$lib"))
+        })
+        .count()
+}
 
 /// The filters of one query, as PostHog's list reads them.
 pub struct Filters<'a> {

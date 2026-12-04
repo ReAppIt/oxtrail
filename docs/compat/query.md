@@ -105,6 +105,13 @@ Oxtrail compiles it with Rust's `regex`, as Turso does, not RE2, so a few compil
 `\<` in Rust's only, `\C`, `\Q…\E` and `[[]` in RE2's only. On a column of `web_views` (§10), a pattern is tested
 once per distinct value of the range instead of once per row.
 
+Deviation: each value of a `regex`, `not_regex`, `icontains` or `not_icontains` filter is one test of every row the
+filter reads, and one request makes at most 100 tests of a row (§12): a filter counts once for each trends series or
+funnel step and exclusion it applies to (the query's own `properties` once for each), retention's query `properties`
+twice. PostHog has no such bound; its editor sends one value per filter. A filter's patterns are tested as one
+alternation, `(?:a)|(?:b)`, when each compiles alone and the alternation does (a pattern with the `x` flag stays
+alone), and `icontains` lowers its values once; both match exactly where the filter did before.
+
 ## 5. Breakdowns
 
 - `breakdownFilter.breakdowns: [{property, type}]` (up to 3; what the MCP server sends; `breakdown_value` is an array)
@@ -251,8 +258,14 @@ Taken from PostHog's retention runner (`…/hogql_queries/retention/`).
   event ignoring its filters, kept only if it matches them. Each actor counts at offset 0, and at offset `k` when it
   has a return event `k` periods later (never in the cohort's own period); cumulative also counts every offset
   before its last return.
-- Breakdowns: the first one, event, person or group; a missing value is `""`; values rank by their cohorts' sizes, past
-  `breakdown_limit` (25, at most 10,000) adding up into `$$_posthog_breakdown_other_$$`, last.
+- Breakdowns: the first one, event, person or group; a missing value is `""`. Values rank as PostHog ranks them, by
+  their actors at offset 0 summed over the cohorts, most first, then by value; values past `breakdown_limit` (25, at
+  most 10,000) add up into `$$_posthog_breakdown_other_$$`, last. The ranking is computed in the statement, so only
+  the kept values and Other are read.
+- A `$pageview` or `$screen` target or return entity is read from `web_views` (§10) when its events would be read
+  with their JSON (a breakdown or an event property filter) and that table holds all of it, by §3's rules. The answer
+  is the same, except that a filter compares a value's first 2 KiB; a breakdown value the table may have cut is read
+  from its event. Group retention, and every retention while a fill adds rows, read only the events.
 - `results`: one row per cohort, empty ones included: `{"breakdown_value": null, "date": "2026-11-28T00:00:00Z",
   "label": "Day 0", "values": [{"aggregation_value": null, "count": 2.0, "label": "Day 0"}, …]}`, `totalIntervals`
   values each, counts as floats. With a breakdown, a block of rows per value.
@@ -337,6 +350,7 @@ queries, the events list, logs' `filterGroup` and the recordings list (`properti
 | Values one property filter compares with | 100 | §4 |
 | Property filters in one request's lists and groups | 200 | §4 |
 | Values in all of one request's property filters | 1,000 | §4 |
+| Pattern tests of a row: `regex`, `not_regex`, `icontains`, `not_icontains` values, once per series or step they apply to | 100 | §4 |
 | Property groups nested in one another | 4 deep | §4 |
 | A `regex` / `not_regex` pattern; all of one request's | 1 KiB; 4 KiB | §4 |
 | Trends series | 50 | §3 |
@@ -345,17 +359,25 @@ queries, the events list, logs' `filterGroup` and the recordings list (`properti
 | Buckets of one period | 50,000 | §2 |
 | Breakdown properties (trends `breakdowns`, funnels `breakdown`) | 3 | §5, §8 |
 | `breakdown_limit` (trends, funnels, retention) | 10,000 | §5, §8, §9 |
-| Breakdown values × buckets of one trends series, before `breakdown_limit` keeps its share | 10,000,000 | §5 |
+| Breakdown values × buckets of one trends series, counted in the statement before a value is read | 10,000,000 | §5 |
 | Numbers in one trends answer: rows (series, formulas, breakdown values kept, Other, previous period) × buckets | 1,000,000 | §6 |
 | Rows in one answer: trends and formula rows, retention rows (breakdown values × cohorts), funnel steps × breakdown values | 100,000 | §6, §8, §9 |
 | Funnel steps; exclusions | 32; 32 | §8 |
 | Retention intervals; cohorts | 100; 10,000 | §9 |
 | Counts in one retention answer: breakdown values kept and Other × cohorts × intervals | 250,000 | §9 |
 | Web statistics rows (`limit`, cut to it, not refused) | 50,000 | §10 |
-| Recordings `events` and `actions` together; `session_ids`; `distinct_ids` | 32; 1,000; 1,000 | [replay.md](replay.md) §4.1 |
+| Recordings `events` and `actions` together; event and group property filters; `session_ids`; `distinct_ids` | 32; 32; 1,000; 1,000 | [replay.md](replay.md) §4.1 |
 | Logs `severityLevels`; `serviceNames` | 1,000; 1,000 | [logs.md](logs.md) §2 |
 
 A funnel's `time_to_convert` answer has at most 91 bins, and a web overview five numbers.
+
+**One request's answers together.** A dashboard with `refresh`, `run_insights` and the insights list with `refresh`
+compute their insights one after another, and all the answers one request computes hold at most the numbers, rows
+and retention counts above together. An insight whose answer would pass what is left fails as a failed saved insight
+does (200, `result: null`, and `query_status.error_message` `This request's answers would hold 1000001 numbers in
+all; one request can hold at most 1000000. …`, which the portal shows on the tile); the insights after it are still
+computed if they fit. The insights list computes only the page `limit` and `offset` ask for. So one request's
+answers together are no larger than one answer can be, however many insights it computes.
 
 ## 13. Queries at once
 
@@ -382,7 +404,13 @@ a statement that has started keeps its slot until it ends. Turns are taken first
   the cores: above that, insight queries can hold every statement slot and the lists wait behind them (at 10 on 10
   cores, an events list waited 31 s beside ten slow trends).
 - **The rest wait in order** for a turn, each at most 30 s. A query whose client goes away while it waits leaves
-  the line.
+  the line. The insights one request computes (a dashboard with `refresh`, `run_insights`, an insights list with
+  `refresh`) share that one wait, 30 s from when the first of them asked for a turn: past it, the rest wait no
+  longer, each taking a turn only if one is free at once and otherwise answering `rate_limited`; once one of them
+  found no turn, the rest answer `rate_limited` without asking. Those that got turns keep their results. They run
+  one after another, so the request holds one turn at a time.
+- **Checked first.** A trends, funnels, retention or web analytics query is parsed and its bounds checked before it
+  waits for a turn, so a malformed one answers 400 at once, even when every turn is taken.
 - **Past the wait**, PostHog's answer to a team over its query concurrency limit (`posthog/api/query.py`): 429,
   `Retry-After: 5`, and
 

@@ -204,7 +204,7 @@ async fn newest(
         sql.binds.uuid(issue),
         if ascending { "ASC" } else { "DESC" },
         limit,
-        offset
+        offset.min(i64::MAX as usize)
     );
     let rows = sql
         .binds
@@ -363,7 +363,7 @@ async fn list_issues(
         })
         .then(a.issue.cmp(&b.issue))
     });
-    let has_more = rows.len() > offset + limit;
+    let has_more = rows.len() > offset.saturating_add(limit);
     let page: Vec<&Aggregates> = rows.iter().skip(offset).take(limit).collect();
     let volumes = if resolution > 0 {
         match volume(&state.db, project.id, bounds, resolution).await {
@@ -420,7 +420,7 @@ async fn list_issues(
         "hasMore": has_more,
         "limit": limit,
         "offset": offset,
-        "nextOffset": has_more.then_some(offset + limit),
+        "nextOffset": has_more.then_some(offset.saturating_add(limit)),
     }))
     .into_response()
 }

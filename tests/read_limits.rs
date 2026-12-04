@@ -223,9 +223,13 @@ async fn every_list() {
     assert!(
         refusal(setup.query(brackets(101)).await).contains("a formula can nest at most 100 levels")
     );
-    let chain = |count: usize| formula(vec!["A"; count].join("+"));
-    answered(setup.query(chain(128)).await);
-    assert!(refusal(setup.query(chain(129)).await).contains("a formula can have at most 256"));
+    // A chain of 128 letters is 256 nodes; a negated first letter is one more.
+    let chain = vec!["A"; 128].join("+");
+    answered(setup.query(formula(chain.clone())).await);
+    assert!(
+        refusal(setup.query(formula(format!("-{chain}"))).await)
+            .contains("has 257 numbers, letters and operators; a formula can have at most 256")
+    );
 
     let filters = |filters: Vec<Value>| trends(json!({ "properties": filters }));
     answered(setup.query(filters(vec![exact("plan", 100)])).await);
@@ -259,7 +263,7 @@ async fn every_list() {
                 .query(trends(json!({ "properties": nested(5) })))
                 .await
         ),
-        "Property groups nest more than 4 deep; they can nest at most 4."
+        "Property groups nest 5 deep; they can nest at most 4."
     );
 
     let limit = |limit: usize| json!({ "breakdownFilter": { "breakdown": "$browser", "breakdown_limit": limit } });
@@ -379,7 +383,7 @@ async fn every_list() {
     answered(setup.query(exclusions(32)).await);
     assert_eq!(
         refusal(setup.query(exclusions(33)).await),
-        "Funnels have at most 32 exclusions."
+        "Funnels have 33 exclusions; they can have at most 32."
     );
     let by = |count: usize| {
         let names: Vec<String> = (0..count).map(|n| format!("p{n}")).collect();
@@ -388,8 +392,66 @@ async fn every_list() {
     answered(setup.query(by(3)).await);
     assert_eq!(
         refusal(setup.query(by(4)).await),
-        "A funnel can break down by at most 3 properties."
+        "The funnel breaks down by 4 properties; it can break down by at most 3."
     );
+    let breakdowns = |count: usize| {
+        let items: Vec<Value> = (0..count)
+            .map(|n| json!({ "property": format!("p{n}") }))
+            .collect();
+        trends(json!({ "breakdownFilter": { "breakdowns": items } }))
+    };
+    answered(setup.query(breakdowns(3)).await);
+    assert_eq!(
+        refusal(setup.query(breakdowns(4)).await),
+        "The query breaks down by 4 properties; it can break down by at most 3."
+    );
+
+    let tested = |tests: &str| {
+        format!(
+            "test each row {tests} times (regex, not_regex, icontains and not_icontains values, once for each series or step they apply to); one request can test each row at most 100 times."
+        )
+    };
+    let patterns = |key: &str, count: usize| {
+        let values: Vec<String> = (0..count).map(|n| format!("^p{n}$")).collect();
+        json!({ "key": key, "type": "event", "operator": "regex", "value": values })
+    };
+    let contains =
+        json!({ "key": "$browser", "type": "event", "operator": "icontains", "value": ["x"] });
+    answered(setup.events(&json!([patterns("plan", 100)])).await);
+    assert!(
+        refusal(
+            setup
+                .events(&json!([patterns("plan", 100), contains]))
+                .await
+        )
+        .ends_with(&tested("101"))
+    );
+    let mut series = vec![pageviews()[0].clone(); 2];
+    let global = |series: &Vec<Value>| {
+        trends(json!({ "properties": [patterns("plan", 50)], "series": series }))
+    };
+    answered(setup.query(global(&series)).await);
+    series[1]["properties"] = json!([contains]);
+    assert!(refusal(setup.query(global(&series)).await).ends_with(&tested("101")));
+    let mut steps = funnel(json!({}))["series"].clone();
+    steps[0]["properties"] = json!([patterns("$pathname", 50)]);
+    let global =
+        |steps: &Value| funnel(json!({ "properties": [patterns("plan", 50)], "series": steps }));
+    answered(setup.query(global(&steps)).await);
+    steps[1]["properties"] = json!([contains]);
+    assert!(refusal(setup.query(global(&steps)).await).ends_with(&tested("101")));
+    let retention = |target: Value| {
+        json!({ "kind": "RetentionQuery", "dateRange": { "date_from": "-7d" },
+            "properties": [patterns("plan", 50)],
+            "retentionFilter": { "period": "Day", "totalIntervals": 7, "targetEntity": target } })
+    };
+    answered(
+        setup
+            .query(retention(json!({ "id": "$pageview", "type": "events" })))
+            .await,
+    );
+    let target = json!({ "id": "$pageview", "type": "events", "properties": [contains] });
+    assert!(refusal(setup.query(retention(target)).await).ends_with(&tested("101")));
 
     let recordings = |extra: Value| {
         let mut query = json!({ "kind": "RecordingsQuery", "date_from": "-1d" });
@@ -409,6 +471,15 @@ async fn every_list() {
     assert_eq!(
         refusal(setup.query(events(33)).await),
         "The query filters by 33 events and actions; it can have at most 32."
+    );
+    let event_filters = |count: usize| {
+        let items: Vec<Value> = (0..count).map(|n| exact(&format!("p{n}"), 1)).collect();
+        recordings(json!({ "properties": items }))
+    };
+    answered(setup.query(event_filters(32)).await);
+    assert_eq!(
+        refusal(setup.query(event_filters(33)).await),
+        "The query has 33 event property filters; it can have at most 32."
     );
     for list in ["session_ids", "distinct_ids"] {
         let ids = |count: usize| {
@@ -452,34 +523,71 @@ async fn every_list() {
     assert!(refusal(setup.query(web(201)).await).contains("at most 200"));
 }
 
-/// The tallest filters the bounds allow: four groups, each with 49 `not_regex` filters and the next group, the last
-/// filter with 100 patterns. 197 filters and 296 patterns in all.
+/// The largest offset a number holds answers an empty page, not an overflow.
+#[tokio::test]
+async fn the_largest_offset_answers_an_empty_page() {
+    let setup = Setup::new().await;
+    let most = u64::MAX;
+    for list in ["insights", "dashboards"] {
+        let path = format!("/api/projects/{}/{list}/?offset={most}", setup.project);
+        let (status, page) = setup.call(Method::GET, &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{list} {page}");
+        assert_eq!(
+            (&page["results"], &page["next"]),
+            (&json!([]), &Value::Null),
+            "{list}"
+        );
+    }
+    let path = format!("/api/projects/{}/mcp_tools/read_taxonomy/", setup.project);
+    let read = json!({ "args": { "query": { "kind": "events", "offset": most } } });
+    let (status, answer) = setup.call(Method::POST, &path, Some(read)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["success"], true, "{answer}");
+    let web = json!({ "kind": "WebStatsTableQuery", "breakdownBy": "Browser",
+        "dateRange": { "date_from": "-1d" }, "offset": most });
+    let (status, table) = setup.query(web).await;
+    assert_eq!(status, StatusCode::OK, "{table}");
+    assert_eq!(table["results"], json!([]));
+}
+
+/// The tallest filters the bounds allow: four groups, each with 25 one-pattern `not_regex` filters, 24
+/// `not_starts_with` and the next group, the last filter with 100 values. 197 filters, 296 values, 100 pattern tests.
 fn tallest(key: &str, kind: &str) -> Value {
-    let leaf = |patterns: Vec<String>| json!({ "key": key, "type": kind, "operator": "not_regex", "value": patterns });
-    let leaves = |count: usize| (0..count).map(|n| leaf(vec![format!("^x{n}$")]));
-    let deepest: Vec<Value> = leaves(49)
-        .chain([leaf((0..100).map(|n| format!("^y{n}$")).collect())])
+    let leaf = |operator: &str, values: Vec<String>| json!({ "key": key, "type": kind, "operator": operator, "value": values });
+    let leaves = || {
+        (0..49).map(|n| match n < 25 {
+            true => leaf("not_regex", vec![format!("^x{n}$")]),
+            false => leaf("not_starts_with", vec![format!("y{n}")]),
+        })
+    };
+    let deepest: Vec<Value> = leaves()
+        .chain([leaf(
+            "not_ends_with",
+            (0..100).map(|n| format!("z{n}")).collect(),
+        )])
         .collect();
     (1..4).fold(
         json!({ "type": "AND", "values": deepest }),
         |inner, level| {
-            let mut items: Vec<Value> = leaves(49).collect();
+            let mut items: Vec<Value> = leaves().collect();
             items.push(inner);
             json!({ "type": if level % 2 == 0 { "AND" } else { "OR" }, "values": items })
         },
     )
 }
 
-/// The widest list of filters the bounds allow, for recordings, which take no groups: 200 `not_regex` filters, the
-/// last with 100 patterns.
+/// The widest list of filters the bounds allow, for recordings, which take no groups: 32 `not_regex` event filters
+/// with 100 patterns in all, and 168 person filters.
 fn widest(key: &str) -> Value {
-    let leaf = |patterns: Vec<String>| json!({ "key": key, "type": "event", "operator": "not_regex", "value": patterns });
-    let leaves = (0..199).map(|n| leaf(vec![format!("^x{n}$")]));
-    Value::Array(
-        leaves
-            .chain([leaf((0..100).map(|n| format!("^y{n}$")).collect())])
-            .collect(),
-    )
+    let leaf = |kind: &str, operator: &str, values: Vec<String>| json!({ "key": key, "type": kind, "operator": operator, "value": values });
+    let events = (0..31).map(|n| leaf("event", "not_regex", vec![format!("^x{n}$")]));
+    let last = leaf(
+        "event",
+        "not_regex",
+        (0..69).map(|n| format!("^y{n}$")).collect(),
+    );
+    let persons = (0..168).map(|n| leaf("person", "not_ends_with", vec![format!("z{n}")]));
+    Value::Array(events.chain([last]).chain(persons).collect())
 }
 
 /// Turso refuses an expression over 100 levels, and its debug build parses about 100 KB of stack a level: every
@@ -557,5 +665,139 @@ fn the_tallest_filters_allowed_answer_everywhere() {
             "filterGroup": tallest("message", "log") }))
                 .await,
         );
+    });
+}
+
+/// The review's heavy insight: 40 hourly series of exactly 25,000 buckets, the 1,000,000 numbers one answer may hold.
+fn million_numbers() -> Value {
+    json!({ "kind": "InsightVizNode", "source": { "kind": "TrendsQuery", "interval": "hour",
+        "series": vec![pageviews()[0].clone(); 40],
+        "dateRange": { "date_from": "2024-01-01T00:00:00Z", "date_to": "2026-11-07T15:00:00Z" } } })
+}
+
+/// The numbers in a trends `result`.
+fn numbers(result: &Value) -> usize {
+    (result.as_array().into_iter().flatten())
+        .map(|row| row["data"].as_array().map_or(0, Vec::len))
+        .sum()
+}
+
+#[test]
+fn one_request_computes_at_most_one_answer_of_numbers_for_all_its_insights() {
+    on_server(async {
+        let setup = Setup::new().await;
+        let base = format!("/api/projects/{}", setup.project);
+        let (_, dashboard) = setup
+            .call(
+                Method::POST,
+                &format!("{base}/dashboards/"),
+                Some(json!({ "name": "heavy" })),
+            )
+            .await;
+        let id = dashboard["id"].as_i64().unwrap();
+        for n in 0..8 {
+            let (status, _) = setup
+                .call(
+                    Method::POST,
+                    &format!("{base}/insights/"),
+                    Some(
+                        json!({ "name": format!("heavy {n}"), "query": million_numbers(),
+                        "dashboards": [id] }),
+                    ),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED);
+        }
+        let refused = |insight: &Value| {
+            let message = insight["query_status"]["error_message"].as_str();
+            insight["result"].is_null()
+                && insight["query_status"]["error"] == json!(true)
+                && message.is_some_and(|message| {
+                    message.contains(
+                        "would hold 2000000 numbers in all; one request can hold at most 1000000",
+                    )
+                })
+        };
+
+        // A dashboard opened as the web app opens it: the first tile answers, the seven after it are refused.
+        let (status, opened) = setup
+            .call(
+                Method::GET,
+                &format!("{base}/dashboards/{id}/?refresh=blocking"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let tiles = opened["tiles"].as_array().unwrap();
+        assert_eq!(tiles.len(), 8);
+        assert_eq!(numbers(&tiles[0]["insight"]["result"]), 1_000_000);
+        assert!(
+            tiles[1..].iter().all(|tile| refused(&tile["insight"])),
+            "{:?}",
+            tiles[1]["insight"]["query_status"]
+        );
+        let held: usize = tiles
+            .iter()
+            .map(|tile| numbers(&tile["insight"]["result"]))
+            .sum();
+        assert_eq!(held, 1_000_000);
+
+        let (status, run) = setup
+            .call(
+                Method::GET,
+                &format!("{base}/dashboards/{id}/run_insights/?output_format=json"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let results = run["results"].as_array().unwrap();
+        assert_eq!(numbers(&results[0]["insight"]["result"]), 1_000_000);
+        assert!(
+            results[1..]
+                .iter()
+                .all(|tile| tile["insight"]["result"].is_null())
+        );
+
+        // The list pages before it computes: `limit=1` computes one insight, `limit=2` is refused the second.
+        let (status, listed) = setup
+            .call(
+                Method::GET,
+                &format!("{base}/insights/?refresh=true&limit=1"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listed["count"], json!(8));
+        let page = listed["results"].as_array().unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(numbers(&page[0]["result"]), 1_000_000);
+        let (_, listed) = setup
+            .call(
+                Method::GET,
+                &format!("{base}/insights/?refresh=true&limit=2&offset=6"),
+                None,
+            )
+            .await;
+        let page = listed["results"].as_array().unwrap();
+        assert_eq!(numbers(&page[0]["result"]), 1_000_000);
+        assert!(refused(&page[1]), "{}", page[1]["query_status"]);
+        assert_eq!(
+            listed["previous"],
+            json!(format!(
+                "/api/projects/{}/insights/?limit=2&offset=4",
+                setup.project
+            ))
+        );
+
+        // Each request has its own budget, and one insight alone still answers in full.
+        let (status, alone) = setup
+            .call(
+                Method::GET,
+                &format!("{base}/insights/{}/?refresh=true", page[1]["id"]),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(numbers(&alone["result"]), 1_000_000);
     });
 }

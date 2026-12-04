@@ -300,3 +300,113 @@ async fn past_its_slots_a_statement_waits_and_health_and_intake_do_not() {
         .expect("the events list never got a slot");
     assert_eq!(status, StatusCode::OK, "{body}");
 }
+
+/// A dashboard's tiles share one wait for turns: with every turn taken, the first tile waits out the 2 s and the rest
+/// answer `rate_limited` at once, where each waited 2 s before. Time is paused, so the waits add up exactly.
+#[tokio::test(start_paused = true)]
+async fn the_tiles_of_one_request_wait_for_turns_once_in_all() {
+    let setup = Setup::new(1, 8).await;
+    let base = format!("/api/projects/{}", setup.project);
+    let (_, _, dashboard) = setup
+        .call(
+            Method::POST,
+            &format!("{base}/dashboards/"),
+            Some(json!({ "name": "Board" })),
+        )
+        .await;
+    for n in 0..4 {
+        let (status, _, insight) = setup
+            .call(
+                Method::POST,
+                &format!("{base}/insights/"),
+                Some(json!({ "name": format!("Views {n}"), "dashboards": [dashboard["id"]],
+                    "query": { "kind": "InsightVizNode", "source": {
+                        "kind": "TrendsQuery", "series": [{ "kind": "EventsNode", "event": "$pageview" }] } } })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{insight}");
+    }
+    let releases = setup.take_every_turn().await;
+    let paths = [
+        format!("{base}/dashboards/{}/?refresh=blocking", dashboard["id"]),
+        format!(
+            "{base}/dashboards/{}/run_insights/?output_format=json",
+            dashboard["id"]
+        ),
+        format!("{base}/insights/?refresh=true"),
+    ];
+    for path in paths {
+        let started = tokio::time::Instant::now();
+        let (status, _, body) = setup.call(Method::GET, &path, None).await;
+        let waited = started.elapsed();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let tiles: Vec<&Value> = match (body.get("tiles"), body.get("results")) {
+            (Some(tiles), _) => tiles
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tile| &tile["insight"])
+                .collect(),
+            (None, Some(results)) if path.contains("run_insights") => results
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tile| &tile["insight"])
+                .collect(),
+            (None, Some(results)) => results.as_array().unwrap().iter().collect(),
+            _ => panic!("{body}"),
+        };
+        assert_eq!(tiles.len(), 4, "{path}: {body}");
+        for tile in tiles {
+            assert_eq!(tile["result"], Value::Null, "{path}: {tile}");
+            if !path.contains("run_insights") {
+                assert_eq!(
+                    tile["query_status"]["error_code"], "rate_limited",
+                    "{path}: {tile}"
+                );
+            }
+        }
+        let wait = Duration::from_secs(2);
+        assert!(waited >= wait && waited < wait * 2, "{path}: {waited:?}");
+    }
+    drop(releases);
+}
+
+/// With every turn taken, a query of each kind that is refused for what it asks answers 400 at once, not 429.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_malformed_query_answers_400_without_a_turn() {
+    let setup = Setup::new(1, 8).await;
+    let _releases = setup.take_every_turn().await;
+    let cohort = json!([{ "type": "cohort", "key": "id", "value": 1 }]);
+    let views = json!({ "kind": "EventsNode", "event": "$pageview" });
+    let retention = |filter: Value| json!({ "kind": "RetentionQuery", "retentionFilter": filter });
+    let malformed = [
+        json!({ "kind": "TrendsQuery", "series": [] }),
+        json!({ "kind": "TrendsQuery", "series": [views], "interval": "fortnight" }),
+        json!({ "kind": "TrendsQuery", "series": [views], "properties": cohort }),
+        json!({ "kind": "TrendsQuery", "series": [views], "interval": "minute",
+            "dateRange": { "date_from": "-3650d" } }),
+        json!({ "kind": "FunnelsQuery", "series": [views] }),
+        json!({ "kind": "FunnelsQuery", "series": [views, views], "properties": cohort }),
+        retention(json!({ "period": "Fortnight" })),
+        retention(json!({ "totalIntervals": 101 })),
+        retention(
+            json!({ "targetEntity": { "id": "$pageview", "type": "events", "properties": cohort } }),
+        ),
+        json!({ "kind": "RetentionQuery", "retentionFilter": { "period": "Hour" },
+            "dateRange": { "date_from": "-3650d" } }),
+        json!({ "kind": "WebOverviewQuery", "properties": [], "conversionGoal": { "actionId": 1 } }),
+        json!({ "kind": "WebStatsTableQuery", "properties": [] }),
+        json!({ "kind": "WebStatsTableQuery", "properties": cohort, "breakdownBy": "Page" }),
+    ];
+    for query in malformed {
+        let (status, _, body) = setup
+            .call(
+                Method::POST,
+                &format!("/api/projects/{}/query/", setup.project),
+                Some(json!({ "query": query })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+    }
+}

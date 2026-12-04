@@ -204,11 +204,11 @@ async fn events(
     let mut text = format!(
         "Events of this project, the most recently seen first ({} to {} of {total}). Names \
          starting with $ are the ones PostHog's SDKs send on their own.\n{}",
-        (offset + 1).min(total),
-        (offset + shown.len()).min(total),
+        offset.saturating_add(1).min(total),
+        offset.saturating_add(shown.len()).min(total),
         shown.join("\n")
     );
-    if offset + shown.len() < total {
+    if offset.saturating_add(shown.len()) < total {
         text += &format!("\nMore: read again with offset {}.", offset + shown.len());
     }
     Ok(text)

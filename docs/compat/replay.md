@@ -86,7 +86,8 @@ Each block adds to its recording, as PostHog's `session_replay_events` sums bloc
   `keypress_count`, `mouse_activity_count`, `activity_score`, `recording_ttl`) and `order_direction` (`DESC`),
   `session_ids`, `person_uuid`, `distinct_ids`, `properties`, `events`, `console_log_filters`, `actions`,
   `operand`, `event_match_scope` and `having_predicates`, combined as §4.1 says. `events` and `actions` together are at
-  most 32 and `session_ids` and `distinct_ids` at most 1,000 each, or 400; property filters have the bounds of
+  most 32, event and group property filters in `properties` (each a search of the window's events) at most 32, and
+  `session_ids` and `distinct_ids` at most 1,000 each, or 400; property filters have the bounds of
   [query.md](query.md) §12. Accepted and ignored:
   `filter_test_accounts`, `hide_viewed_recordings`, `comment_text`, `session_recording_id`,
   `user_modified_filters`, `experiment_exposure`, `modifiers`, `tags`.

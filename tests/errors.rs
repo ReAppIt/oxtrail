@@ -503,6 +503,41 @@ async fn each_issue_shows_its_newest_event() {
     );
 }
 
+/// The largest offset a number holds answers an empty page, not an overflow.
+#[tokio::test]
+async fn the_largest_offset_answers_an_empty_page() {
+    let setup = Setup::new().await;
+    let now = jiff::Timestamp::now().as_millisecond();
+    exceptions(&setup, &[(0x10, now - 60_000, "getCart", "web")], json!({})).await;
+    let most = u64::MAX;
+    let cart = &setup.issues(json!({})).await[0];
+    assert!(setup.issues(json!({ "offset": most })).await.is_empty());
+    let path = |rest: &str| format!("/api/projects/{}/error_tracking/{rest}", setup.project);
+    let body =
+        json!({ "issueId": cart["id"], "offset": most, "dateRange": { "date_from": "-1d" } });
+    let (status, events) = setup
+        .call(Method::POST, &path("query/issue_events/"), Some(body), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{events}");
+    assert_eq!(events["results"], json!([]));
+    for list in ["releases/", "symbol_sets/"] {
+        let (status, page) = setup
+            .call(
+                Method::GET,
+                &path(&format!("{list}?offset={most}")),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{list} {page}");
+        assert_eq!(
+            (&page["results"], &page["next"]),
+            (&json!([]), &Value::Null),
+            "{list}"
+        );
+    }
+}
+
 /// With `searchQuery`, an issue's `last_seen` and `library` both come from its newest matching event.
 #[tokio::test]
 async fn a_search_shows_the_newest_matching_event() {

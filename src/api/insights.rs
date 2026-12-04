@@ -124,17 +124,22 @@ fn truthy(value: Option<&str>) -> Option<bool> {
     value.map(|value| matches!(value, "true" | "1" | "yes" | "True"))
 }
 
-/// PostHog's offset-paged list envelope.
-fn page(base: &str, params: &ListParams, all: Vec<Value>) -> Json<Value> {
+/// The `limit` and `offset` of a list request.
+fn window(params: &ListParams) -> (usize, usize) {
     let limit = params.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-    let offset = params.offset.unwrap_or(0);
-    let count = all.len();
+    (limit, params.offset.unwrap_or(0))
+}
+
+/// PostHog's offset-paged list envelope of `count` items, `results` being the page [`window`] asks for.
+fn page(base: &str, params: &ListParams, count: usize, results: Vec<Value>) -> Json<Value> {
+    let (limit, offset) = window(params);
     let url = |offset: usize| format!("{base}?limit={limit}&offset={offset}");
+    let next = offset.saturating_add(limit);
     Json(json!({
         "count": count,
-        "next": (offset + limit < count).then(|| url(offset + limit)),
+        "next": (next < count).then(|| url(next)),
         "previous": (offset > 0).then(|| url(offset.saturating_sub(limit))),
-        "results": all.into_iter().skip(offset).take(limit).collect::<Vec<_>>(),
+        "results": results,
     }))
 }
 
@@ -378,7 +383,7 @@ async fn insight_json(
             &query,
         );
         match run.await {
-            Ok(response) => {
+            Ok(mut response) => {
                 for key in [
                     "last_refresh",
                     "cache_target_age",
@@ -393,7 +398,7 @@ async fn insight_json(
                         object.insert(key.into(), value.clone());
                     }
                 }
-                object.insert("result".into(), response["results"].clone());
+                object.insert("result".into(), response["results"].take());
                 object.insert("filters_hash".into(), response["cache_key"].clone());
             }
             Err(Failure::Invalid(QueryError(detail))) => {
@@ -447,35 +452,38 @@ async fn list_insights(
     };
     let search = params.search.as_deref().map(str::to_lowercase);
     let saved = truthy(params.saved.as_deref());
+    let listed: Vec<&Insight> = insights
+        .iter()
+        .filter(|insight| {
+            let haystack = || {
+                [&insight.name, &insight.derived_name, &insight.description]
+                    .into_iter()
+                    .flatten()
+                    .map(|text| text.to_lowercase())
+                    .chain(std::iter::once(insight.tags.to_lowercase()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            params
+                .short_id
+                .as_deref()
+                .is_none_or(|short_id| short_id == insight.short_id)
+                && (params.favorited.is_none() || insight.favorited)
+                && saved.is_none_or(|saved| saved == insight.saved)
+                && (search.as_ref()).is_none_or(|search| haystack().contains(search.as_str()))
+        })
+        .collect();
+    // Only the page's insights are computed.
+    let (limit, offset) = window(&params);
+    let compute = wants_results(params.refresh.as_deref()).then_some(None);
     let mut rows = Vec::new();
-    for insight in &insights {
-        if params
-            .short_id
-            .as_deref()
-            .is_some_and(|short_id| short_id != insight.short_id)
-            || params.favorited.is_some() && !insight.favorited
-            || saved.is_some_and(|saved| saved != insight.saved)
-        {
-            continue;
-        }
-        if let Some(search) = &search {
-            let haystack = [&insight.name, &insight.derived_name, &insight.description]
-                .into_iter()
-                .flatten()
-                .map(|text| text.to_lowercase())
-                .chain(std::iter::once(insight.tags.to_lowercase()))
-                .collect::<Vec<_>>()
-                .join(" ");
-            if !haystack.contains(search.as_str()) {
-                continue;
-            }
-        }
-        let compute = wants_results(params.refresh.as_deref()).then_some(None);
+    for insight in listed.iter().skip(offset).take(limit) {
         rows.push(insight_json(&state, insight, &context, compute).await);
     }
     page(
         &format!("/api/projects/{}/insights/", project.number),
         &params,
+        listed.len(),
         rows,
     )
     .into_response()
@@ -913,13 +921,17 @@ async fn list_dashboards(
             .then(a.name.cmp(&b.name))
             .then(a.id.cmp(&b.id))
     });
+    let (limit, offset) = window(&params);
     let rows = dashboards
         .iter()
+        .skip(offset)
+        .take(limit)
         .map(|dashboard| dashboard_basic(&project, dashboard, &context))
         .collect();
     page(
         &format!("/api/projects/{}/dashboards/", project.number),
         &params,
+        dashboards.len(),
         rows,
     )
     .into_response()
@@ -1308,7 +1320,7 @@ async fn run_insights(
         {
             continue;
         }
-        let full = insight_json(&state, insight, &context, Some(Some(&filters))).await;
+        let mut full = insight_json(&state, insight, &context, Some(Some(&filters))).await;
         let result = if optimized {
             let text = full["result"].to_string();
             json!(if text.chars().count() > limit {
@@ -1317,7 +1329,7 @@ async fn run_insights(
                 text
             })
         } else {
-            full["result"].clone()
+            full["result"].take()
         };
         let mut summary = Map::new();
         for key in [
