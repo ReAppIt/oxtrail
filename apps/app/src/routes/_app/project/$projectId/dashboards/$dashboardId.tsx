@@ -3,6 +3,7 @@ import { Label } from "@oxtrail/ui/components/label";
 import { NativeSelect, NativeSelectOption } from "@oxtrail/ui/components/native-select";
 import { Link, createFileRoute, useNavigate, useRouter } from "@tanstack/react-router";
 
+import { AnnotationsPlace } from "@/components/annotations";
 import { InsightResult } from "@/components/insight-result";
 import { api } from "@/lib/api";
 import { RANGES, describeQuery } from "@/lib/insights";
@@ -125,7 +126,9 @@ function DashboardPage() {
                     {insight.query_status.error_message}
                   </p>
                 ) : (
-                  <InsightResult query={insight.query} result={insight.result} label={title} />
+                  <AnnotationsPlace place={{ insightId: insight.id, dashboardId: dashboard.id }}>
+                    <InsightResult query={insight.query} result={insight.result} label={title} />
+                  </AnnotationsPlace>
                 )}
               </section>
             );

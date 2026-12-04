@@ -79,6 +79,10 @@ hint and filters.
 (`products/error_tracking/backend/`): the issue, assignment, merge, split, bulk and fingerprint endpoints, their
 validation and messages, the `resolved_until` and merge rules, the release an exception names, the search tokenizer,
 the issue list's filters and orders, and `extract_release`.
+`src/api/annotations.rs` and `tests/annotations.rs` adapt PostHog's annotations (`products/annotations/backend/`:
+`models/annotation.py`, `presentation/serializers.py`, `presentation/views/annotation.py`, `logic/annotations.py`,
+`tests/api/test_annotation.py`): the fields, scopes, filters, rules, messages and tests; `apps/app/src/lib/annotations.ts`
+adapts the chart overlay's rules (`frontend/src/lib/components/AnnotationsOverlay/annotationsOverlayLogic.ts`).
 Nothing comes from
 PostHog's `ee/` directory, which is not under this license.
 

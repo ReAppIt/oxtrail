@@ -1166,6 +1166,51 @@ describe("surveys", () => {
   });
 });
 
+describe("annotations", () => {
+  let id = 0;
+
+  test("annotation-create", async () => {
+    const answer = await answers(
+      "annotation-create",
+      { content: "Shipped the MCP release", date_marker: "2026-12-01T09:30:00Z", scope: "project" },
+      "Shipped the MCP release",
+    );
+    const created = oxtrailSaid(answer, /\/annotations\/$/);
+    expect(created).toMatchObject({ date_marker: "2026-12-01T09:30:00Z", creation_type: "USR" });
+    id = created.id;
+  });
+  test("annotations-list finds it by its words, 100 a page", async () => {
+    const answer = await answers("annotations-list", { search: "MCP release" }, "Shipped");
+    expect(answer.exchanges.some(({ path }) => /limit=100/.test(path))).toBe(true);
+    expect(
+      oxtrailSaid(answer, /\/annotations\/\?/).results.map((row: { id: number }) => row.id),
+    ).toEqual([id]);
+  });
+  test("annotation-retrieve", () =>
+    answers("annotation-retrieve", { id }, "Shipped the MCP release"));
+  test("annotations-partial-update", async () => {
+    const answer = await answers(
+      "annotations-partial-update",
+      { id, content: "Shipped the MCP release to everyone", scope: "organization" },
+      "to everyone",
+    );
+    expect(oxtrailSaid(answer, /\/annotations\/\d+\/$/).scope).toBe("organization");
+  });
+  test("annotation-create with the recording scope is refused as PostHog refuses it", async () => {
+    const answer = await call("annotation-create", { content: "x", scope: "recording" });
+    expect(answer.isError).toBe(true);
+    expect(answer.text).toMatch("Recording scope is deprecated");
+  });
+  test("annotation-delete soft-deletes it", async () => {
+    await answers("annotation-delete", { id });
+    const listed = await answers("annotations-list", { search: "MCP release" });
+    expect(oxtrailSaid(listed, /\/annotations\/\?/).results).toEqual([]);
+    const gone = await call("annotation-retrieve", { id });
+    expect(gone.isError).toBe(true);
+    expect(gone.text).toMatch("No Annotation matches the given query.");
+  });
+});
+
 describe("tools Oxtrail has no endpoint for", () => {
   const id = 1;
   for (const [tool, args, feature] of [
@@ -1193,6 +1238,7 @@ describe("tools Oxtrail has no endpoint for", () => {
       "feature flags user blast radius",
     ],
     ["scheduled-changes-list", {}, "scheduled changes"],
+    ["change-feed-list", {}, "the change feed"],
   ] as const) {
     test(`${tool} says Oxtrail doesn't serve ${feature}`, async () => {
       const answer = await call(tool, args);

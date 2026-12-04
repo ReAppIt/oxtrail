@@ -9,10 +9,9 @@ PostHog's MCP server or Convex's PostHog log streams at Oxtrail's address,
 and they work unchanged.
 
 > **Status:** early development. Events, persons, groups, trends, funnels, retention,
-> dashboards, web analytics, error issues (with source maps and dSYMs uploaded by PostHog's
-> CLI), logs and web session replay work, in the dashboard and through PostHog's API. Feature flags are served to
-> every SDK and through PostHog's API and MCP tools, without dashboard screens yet; surveys reach the SDKs and their
-> results are in PostHog's API, with their dashboard screens to come.
+> dashboards, annotations, web analytics, error issues (with source maps and dSYMs uploaded by PostHog's
+> CLI), logs and web session replay work, in the dashboard and through PostHog's API. Feature flags and surveys are
+> served to every SDK and managed in the dashboard and through PostHog's API and MCP tools.
 > Mobile replays are checked on devices in CI: Android, Flutter and React Native on an emulator, iOS on a simulator.
 
 Oxtrail is not affiliated with PostHog. It implements the API that PostHog's
@@ -288,6 +287,7 @@ need a session.
 | `.../session_recordings/`, `.../:id/`, `snapshots/`, `console_logs/`, `bulk_delete/` | Session recordings, filtered by their session's events, persons and console logs ([docs/compat/replay.md](docs/compat/replay.md)) |
 | `.../feature_flags/` and its actions, `bulk_keys/`, `bulk_delete/`, `bulk_update_tags/` | Feature flags ([docs/compat/flags.md](docs/compat/flags.md)) |
 | `.../surveys/`, `.../:id/`, `launch/`, `stop/`, `stats/`, `responses/`, `responses/:uuid/archive/`, `GET .../surveys/stats/`, `.../responses_count/`, `.../question_labels/` | Surveys, their launch and stop, their results, archived responses and question labels ([docs/compat/surveys.md](docs/compat/surveys.md)) |
+| `.../annotations/`, `.../annotations/:id/` | Notes pinned to a date that show on charts ([docs/compat/annotations.md](docs/compat/annotations.md)) |
 | `POST /api/projects/:id/query/` | PostHog's typed queries: trends, funnels, retention, web analytics and web vitals, and recordings ([docs/compat/query.md](docs/compat/query.md)) |
 
 A project's `id` is its number (1, 2, …), as PostHog's are, and the one in its Sentry DSN; its

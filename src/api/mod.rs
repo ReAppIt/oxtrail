@@ -1,6 +1,7 @@
 //! The dashboard's REST API, in PostHog's shapes: `{ "results": [...], "next": <url or null> }` lists.
 //! Every route needs a signed-in user; every project is visible to every user.
 
+mod annotations;
 pub(crate) mod definitions;
 mod flags;
 pub(crate) mod insights;
@@ -31,6 +32,7 @@ const PERSON_IDS: usize = 1_000;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .merge(insights::routes())
+        .merge(annotations::routes())
         .merge(flags::routes())
         .merge(definitions::routes())
         .merge(crate::groups::api::routes())
@@ -202,6 +204,7 @@ pub fn not_served(path: &str) -> Response {
             None => "surveys".to_owned(),
         },
         Some("external surveys") => "hosted surveys".to_owned(),
+        Some("change feed") => "the change feed".to_owned(),
         Some(_) => words.join(" "),
     };
     (

@@ -1,4 +1,5 @@
 import { MAX_LINES, TrendsChart } from "@/components/trends-chart";
+import { type Interval, intervalOf } from "@/lib/annotations";
 import type { FunnelStep, RetentionRow, TrendsRow } from "@/lib/api";
 import { breakdownName, formatDuration, rowName, sourceOf, trendsNames } from "@/lib/insights";
 
@@ -26,7 +27,12 @@ export function InsightResult({
       return <RetentionResult rows={result as RetentionRow[]} label={label} />;
     case "TrendsQuery":
       return (
-        <TrendsResult rows={result as TrendsRow[]} names={trendsNames(source)} label={label} />
+        <TrendsResult
+          rows={result as TrendsRow[]}
+          names={trendsNames(source)}
+          label={label}
+          interval={intervalOf(source)}
+        />
       );
     default:
       return (
@@ -50,10 +56,13 @@ export function TrendsResult({
   rows,
   names,
   label,
+  interval,
 }: {
   rows: TrendsRow[];
   names: readonly (string | null)[];
   label: string;
+  /** The query's interval, which also puts the annotations of the range on the chart. */
+  interval?: Interval;
 }) {
   if (rows.length === 0) {
     return <p className="text-sm text-muted-foreground">No matching events in this range.</p>;
@@ -63,7 +72,7 @@ export function TrendsResult({
   return (
     <div className="grid gap-3">
       {buckets.length > 0 ? (
-        <TrendsChart rows={rows} names={rowNames} />
+        <TrendsChart rows={rows} names={rowNames} interval={interval} />
       ) : (
         <p className="text-3xl font-semibold tabular-nums">
           {rows[0] ? formatNumber(rowTotal(rows[0])) : null}

@@ -375,6 +375,7 @@ queries, the events list, logs' `filterGroup` and the recordings list (`properti
 | Surveys: questions, choices, texts, a survey's size, surveys per project, result pages and ranges | see table | [surveys.md](surveys.md) §7 |
 | Error tracking: ids of a merge, split or bulk change, fingerprints, issue texts, the issue queries' filters, words and pages | see table | [errors.md](errors.md) §8 |
 | Error tracking: uploaded dSYMs and the Apple frames one event resolves | see table | [errors.md](errors.md) §7 |
+| Annotations: a note, an emoji, live annotations a project, the list's `limit` and `search` | see table | [annotations.md](annotations.md) §5 |
 
 A funnel's `time_to_convert` answer has at most 91 bins, and a web overview five numbers.
 

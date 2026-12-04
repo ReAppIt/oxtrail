@@ -1021,3 +1021,52 @@ pub struct SurveyEvent {
     /// The event's `$survey_response…` properties, a JSON object; `None` when there are none.
     pub answers: Option<String>,
 }
+
+/// A note pinned to a date on charts, as PostHog's `posthog_annotation` keeps it (docs/compat/annotations.md).
+#[derive(Debug, toasty::Model)]
+#[allow(
+    clippy::duplicated_attributes,
+    reason = "two indexes, not one attribute twice"
+)]
+#[index(project_id, deleted, date_marker_ms, id)]
+#[index(project_id, scope, deleted, date_marker_ms, id)]
+pub struct Annotation {
+    #[key]
+    #[auto]
+    pub id: i64,
+
+    /// The project that owns it; an `organization` one shows in every project of its organization.
+    pub project_id: uuid::Uuid,
+
+    pub organization_id: uuid::Uuid,
+
+    /// At most 8,192 characters.
+    pub content: Option<String>,
+
+    /// Where it stands on a time axis; Unix time in milliseconds.
+    pub date_marker_ms: Option<i64>,
+
+    /// `dashboard_item` (an insight), `dashboard`, `project` or `organization`.
+    pub scope: String,
+
+    /// The insight and dashboard it was made from, each of the owning project.
+    pub insight_id: Option<i64>,
+    pub dashboard_id: Option<i64>,
+
+    /// At most 16 characters; never blank.
+    pub emoji: Option<String>,
+
+    /// `USR` or `GIT`.
+    pub creation_type: String,
+
+    /// `true`: kept out of the portal's charts and list, still served by the API.
+    pub hidden_in_user_interface: Option<bool>,
+
+    pub deleted: bool,
+
+    pub created_by: Option<uuid::Uuid>,
+
+    /// Unix time in milliseconds.
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}

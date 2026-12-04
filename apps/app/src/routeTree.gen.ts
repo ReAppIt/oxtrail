@@ -21,6 +21,7 @@ import { Route as AppSettingsApiKeysRouteImport } from './routes/_app/settings/a
 import { Route as AppSettingsPasswordRouteImport } from './routes/_app/settings/password'
 import { Route as AppSettingsTeamRouteImport } from './routes/_app/settings/team'
 import { Route as AppProjectProjectIdIndexRouteImport } from './routes/_app/project/$projectId/index'
+import { Route as AppProjectProjectIdAnnotationsRouteImport } from './routes/_app/project/$projectId/annotations'
 import { Route as AppProjectProjectIdEventsRouteImport } from './routes/_app/project/$projectId/events'
 import { Route as AppProjectProjectIdInsightsRouteImport } from './routes/_app/project/$projectId/insights'
 import { Route as AppProjectProjectIdLogsRouteImport } from './routes/_app/project/$projectId/logs'
@@ -108,6 +109,12 @@ const AppProjectProjectIdIndexRoute =
   AppProjectProjectIdIndexRouteImport.update({
     id: '/',
     path: '/',
+    getParentRoute: () => AppProjectProjectIdRoute,
+  } as any)
+const AppProjectProjectIdAnnotationsRoute =
+  AppProjectProjectIdAnnotationsRouteImport.update({
+    id: '/annotations',
+    path: '/annotations',
     getParentRoute: () => AppProjectProjectIdRoute,
   } as any)
 const AppProjectProjectIdEventsRoute =
@@ -288,6 +295,7 @@ export interface FileRoutesByFullPath {
   '/settings/password': typeof AppSettingsPasswordRoute
   '/settings/team': typeof AppSettingsTeamRoute
   '/settings/': typeof AppSettingsIndexRoute
+  '/project/$projectId/annotations': typeof AppProjectProjectIdAnnotationsRoute
   '/project/$projectId/events': typeof AppProjectProjectIdEventsRoute
   '/project/$projectId/insights': typeof AppProjectProjectIdInsightsRouteWithChildren
   '/project/$projectId/logs': typeof AppProjectProjectIdLogsRoute
@@ -327,6 +335,7 @@ export interface FileRoutesByTo {
   '/settings/password': typeof AppSettingsPasswordRoute
   '/settings/team': typeof AppSettingsTeamRoute
   '/settings': typeof AppSettingsIndexRoute
+  '/project/$projectId/annotations': typeof AppProjectProjectIdAnnotationsRoute
   '/project/$projectId/events': typeof AppProjectProjectIdEventsRoute
   '/project/$projectId/logs': typeof AppProjectProjectIdLogsRoute
   '/project/$projectId/settings': typeof AppProjectProjectIdSettingsRoute
@@ -369,6 +378,7 @@ export interface FileRoutesById {
   '/_app/settings/password': typeof AppSettingsPasswordRoute
   '/_app/settings/team': typeof AppSettingsTeamRoute
   '/_app/settings/': typeof AppSettingsIndexRoute
+  '/_app/project/$projectId/annotations': typeof AppProjectProjectIdAnnotationsRoute
   '/_app/project/$projectId/events': typeof AppProjectProjectIdEventsRoute
   '/_app/project/$projectId/insights': typeof AppProjectProjectIdInsightsRouteWithChildren
   '/_app/project/$projectId/logs': typeof AppProjectProjectIdLogsRoute
@@ -412,6 +422,7 @@ export interface FileRouteTypes {
     | '/settings/password'
     | '/settings/team'
     | '/settings/'
+    | '/project/$projectId/annotations'
     | '/project/$projectId/events'
     | '/project/$projectId/insights'
     | '/project/$projectId/logs'
@@ -451,6 +462,7 @@ export interface FileRouteTypes {
     | '/settings/password'
     | '/settings/team'
     | '/settings'
+    | '/project/$projectId/annotations'
     | '/project/$projectId/events'
     | '/project/$projectId/logs'
     | '/project/$projectId/settings'
@@ -492,6 +504,7 @@ export interface FileRouteTypes {
     | '/_app/settings/password'
     | '/_app/settings/team'
     | '/_app/settings/'
+    | '/_app/project/$projectId/annotations'
     | '/_app/project/$projectId/events'
     | '/_app/project/$projectId/insights'
     | '/_app/project/$projectId/logs'
@@ -613,6 +626,13 @@ declare module '@tanstack/react-router' {
       path: '/'
       fullPath: '/project/$projectId/'
       preLoaderRoute: typeof AppProjectProjectIdIndexRouteImport
+      parentRoute: typeof AppProjectProjectIdRoute
+    }
+    '/_app/project/$projectId/annotations': {
+      id: '/_app/project/$projectId/annotations'
+      path: '/annotations'
+      fullPath: '/project/$projectId/annotations'
+      preLoaderRoute: typeof AppProjectProjectIdAnnotationsRouteImport
       parentRoute: typeof AppProjectProjectIdRoute
     }
     '/_app/project/$projectId/events': {
@@ -860,6 +880,7 @@ const AppProjectProjectIdInsightsRouteWithChildren =
   )
 
 interface AppProjectProjectIdRouteChildren {
+  AppProjectProjectIdAnnotationsRoute: typeof AppProjectProjectIdAnnotationsRoute
   AppProjectProjectIdEventsRoute: typeof AppProjectProjectIdEventsRoute
   AppProjectProjectIdInsightsRoute: typeof AppProjectProjectIdInsightsRouteWithChildren
   AppProjectProjectIdLogsRoute: typeof AppProjectProjectIdLogsRoute
@@ -887,6 +908,7 @@ interface AppProjectProjectIdRouteChildren {
 }
 
 const AppProjectProjectIdRouteChildren: AppProjectProjectIdRouteChildren = {
+  AppProjectProjectIdAnnotationsRoute: AppProjectProjectIdAnnotationsRoute,
   AppProjectProjectIdEventsRoute: AppProjectProjectIdEventsRoute,
   AppProjectProjectIdInsightsRoute:
     AppProjectProjectIdInsightsRouteWithChildren,

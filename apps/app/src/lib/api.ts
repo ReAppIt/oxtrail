@@ -1,3 +1,5 @@
+import type { Annotation } from "@/lib/annotations";
+
 export type User = { id: string; email: string; name: string; is_admin: boolean };
 
 export type AuthState = { user: User | null; has_users: boolean; sign_up_open: boolean };
@@ -840,6 +842,17 @@ export const api = {
       `/api/projects/${project}/error_tracking/stack_frames/batch_get/`,
       { raw_ids: rawIds },
     ),
+  /** This project's annotations and its organization's, undated first, then newest first. */
+  annotations: (project: string, filters: Record<string, string | undefined>) =>
+    request<CountedPage<Annotation>>(
+      "GET",
+      `/api/projects/${project}/annotations/${query(filters)}`,
+    ),
+  createAnnotation: (project: string, body: Record<string, unknown>) =>
+    request<Annotation>("POST", `/api/projects/${project}/annotations/`, body),
+  /** Changes the fields `body` has; `{deleted: true}` deletes it. */
+  updateAnnotation: (project: string, id: number, body: Record<string, unknown>) =>
+    request<Annotation>("PATCH", `/api/projects/${project}/annotations/${id}/`, body),
   /** The page after this one: `next` from a counted page. */
   nextCounted: <T>(next: string) => request<CountedPage<T>>("GET", next),
   logs: (project: string, body: Record<string, unknown>, signal?: AbortSignal) =>
