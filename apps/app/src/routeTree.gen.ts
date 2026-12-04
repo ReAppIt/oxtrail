@@ -40,7 +40,11 @@ import { Route as AppProjectProjectIdPersonsIndexRouteImport } from './routes/_a
 import { Route as AppProjectProjectIdPersonsPersonIdRouteImport } from './routes/_app/project/$projectId/persons/$personId'
 import { Route as AppProjectProjectIdReplaysIndexRouteImport } from './routes/_app/project/$projectId/replays/index'
 import { Route as AppProjectProjectIdReplaysSessionIdRouteImport } from './routes/_app/project/$projectId/replays/$sessionId'
+import { Route as AppProjectProjectIdSurveysIndexRouteImport } from './routes/_app/project/$projectId/surveys/index'
+import { Route as AppProjectProjectIdSurveysNewRouteImport } from './routes/_app/project/$projectId/surveys/new'
 import { Route as AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRouteImport } from './routes/_app/project/$projectId/groups/$groupTypeIndex/$groupKey'
+import { Route as AppProjectProjectIdSurveysSurveyIdIndexRouteImport } from './routes/_app/project/$projectId/surveys/$surveyId/index'
+import { Route as AppProjectProjectIdSurveysSurveyIdEditRouteImport } from './routes/_app/project/$projectId/surveys/$surveyId/edit'
 
 const AppRoute = AppRouteImport.update({
   id: '/_app',
@@ -214,10 +218,34 @@ const AppProjectProjectIdReplaysSessionIdRoute =
     path: '/replays/$sessionId',
     getParentRoute: () => AppProjectProjectIdRoute,
   } as any)
+const AppProjectProjectIdSurveysIndexRoute =
+  AppProjectProjectIdSurveysIndexRouteImport.update({
+    id: '/surveys/',
+    path: '/surveys/',
+    getParentRoute: () => AppProjectProjectIdRoute,
+  } as any)
+const AppProjectProjectIdSurveysNewRoute =
+  AppProjectProjectIdSurveysNewRouteImport.update({
+    id: '/surveys/new',
+    path: '/surveys/new',
+    getParentRoute: () => AppProjectProjectIdRoute,
+  } as any)
 const AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRoute =
   AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRouteImport.update({
     id: '/groups/$groupTypeIndex/$groupKey',
     path: '/groups/$groupTypeIndex/$groupKey',
+    getParentRoute: () => AppProjectProjectIdRoute,
+  } as any)
+const AppProjectProjectIdSurveysSurveyIdIndexRoute =
+  AppProjectProjectIdSurveysSurveyIdIndexRouteImport.update({
+    id: '/surveys/$surveyId/',
+    path: '/surveys/$surveyId/',
+    getParentRoute: () => AppProjectProjectIdRoute,
+  } as any)
+const AppProjectProjectIdSurveysSurveyIdEditRoute =
+  AppProjectProjectIdSurveysSurveyIdEditRouteImport.update({
+    id: '/surveys/$surveyId/edit',
+    path: '/surveys/$surveyId/edit',
     getParentRoute: () => AppProjectProjectIdRoute,
   } as any)
 
@@ -246,13 +274,17 @@ export interface FileRoutesByFullPath {
   '/project/$projectId/insights/trends': typeof AppProjectProjectIdInsightsTrendsRoute
   '/project/$projectId/persons/$personId': typeof AppProjectProjectIdPersonsPersonIdRoute
   '/project/$projectId/replays/$sessionId': typeof AppProjectProjectIdReplaysSessionIdRoute
+  '/project/$projectId/surveys/new': typeof AppProjectProjectIdSurveysNewRoute
   '/project/$projectId/dashboards/': typeof AppProjectProjectIdDashboardsIndexRoute
   '/project/$projectId/errors/': typeof AppProjectProjectIdErrorsIndexRoute
   '/project/$projectId/groups/': typeof AppProjectProjectIdGroupsIndexRoute
   '/project/$projectId/insights/': typeof AppProjectProjectIdInsightsIndexRoute
   '/project/$projectId/persons/': typeof AppProjectProjectIdPersonsIndexRoute
   '/project/$projectId/replays/': typeof AppProjectProjectIdReplaysIndexRoute
+  '/project/$projectId/surveys/': typeof AppProjectProjectIdSurveysIndexRoute
   '/project/$projectId/groups/$groupTypeIndex/$groupKey': typeof AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRoute
+  '/project/$projectId/surveys/$surveyId/edit': typeof AppProjectProjectIdSurveysSurveyIdEditRoute
+  '/project/$projectId/surveys/$surveyId/': typeof AppProjectProjectIdSurveysSurveyIdIndexRoute
 }
 export interface FileRoutesByTo {
   '/login': typeof LoginRoute
@@ -276,13 +308,17 @@ export interface FileRoutesByTo {
   '/project/$projectId/insights/trends': typeof AppProjectProjectIdInsightsTrendsRoute
   '/project/$projectId/persons/$personId': typeof AppProjectProjectIdPersonsPersonIdRoute
   '/project/$projectId/replays/$sessionId': typeof AppProjectProjectIdReplaysSessionIdRoute
+  '/project/$projectId/surveys/new': typeof AppProjectProjectIdSurveysNewRoute
   '/project/$projectId/dashboards': typeof AppProjectProjectIdDashboardsIndexRoute
   '/project/$projectId/errors': typeof AppProjectProjectIdErrorsIndexRoute
   '/project/$projectId/groups': typeof AppProjectProjectIdGroupsIndexRoute
   '/project/$projectId/insights': typeof AppProjectProjectIdInsightsIndexRoute
   '/project/$projectId/persons': typeof AppProjectProjectIdPersonsIndexRoute
   '/project/$projectId/replays': typeof AppProjectProjectIdReplaysIndexRoute
+  '/project/$projectId/surveys': typeof AppProjectProjectIdSurveysIndexRoute
   '/project/$projectId/groups/$groupTypeIndex/$groupKey': typeof AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRoute
+  '/project/$projectId/surveys/$surveyId/edit': typeof AppProjectProjectIdSurveysSurveyIdEditRoute
+  '/project/$projectId/surveys/$surveyId': typeof AppProjectProjectIdSurveysSurveyIdIndexRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -311,13 +347,17 @@ export interface FileRoutesById {
   '/_app/project/$projectId/insights/trends': typeof AppProjectProjectIdInsightsTrendsRoute
   '/_app/project/$projectId/persons/$personId': typeof AppProjectProjectIdPersonsPersonIdRoute
   '/_app/project/$projectId/replays/$sessionId': typeof AppProjectProjectIdReplaysSessionIdRoute
+  '/_app/project/$projectId/surveys/new': typeof AppProjectProjectIdSurveysNewRoute
   '/_app/project/$projectId/dashboards/': typeof AppProjectProjectIdDashboardsIndexRoute
   '/_app/project/$projectId/errors/': typeof AppProjectProjectIdErrorsIndexRoute
   '/_app/project/$projectId/groups/': typeof AppProjectProjectIdGroupsIndexRoute
   '/_app/project/$projectId/insights/': typeof AppProjectProjectIdInsightsIndexRoute
   '/_app/project/$projectId/persons/': typeof AppProjectProjectIdPersonsIndexRoute
   '/_app/project/$projectId/replays/': typeof AppProjectProjectIdReplaysIndexRoute
+  '/_app/project/$projectId/surveys/': typeof AppProjectProjectIdSurveysIndexRoute
   '/_app/project/$projectId/groups/$groupTypeIndex/$groupKey': typeof AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRoute
+  '/_app/project/$projectId/surveys/$surveyId/edit': typeof AppProjectProjectIdSurveysSurveyIdEditRoute
+  '/_app/project/$projectId/surveys/$surveyId/': typeof AppProjectProjectIdSurveysSurveyIdIndexRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -346,13 +386,17 @@ export interface FileRouteTypes {
     | '/project/$projectId/insights/trends'
     | '/project/$projectId/persons/$personId'
     | '/project/$projectId/replays/$sessionId'
+    | '/project/$projectId/surveys/new'
     | '/project/$projectId/dashboards/'
     | '/project/$projectId/errors/'
     | '/project/$projectId/groups/'
     | '/project/$projectId/insights/'
     | '/project/$projectId/persons/'
     | '/project/$projectId/replays/'
+    | '/project/$projectId/surveys/'
     | '/project/$projectId/groups/$groupTypeIndex/$groupKey'
+    | '/project/$projectId/surveys/$surveyId/edit'
+    | '/project/$projectId/surveys/$surveyId/'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/login'
@@ -376,13 +420,17 @@ export interface FileRouteTypes {
     | '/project/$projectId/insights/trends'
     | '/project/$projectId/persons/$personId'
     | '/project/$projectId/replays/$sessionId'
+    | '/project/$projectId/surveys/new'
     | '/project/$projectId/dashboards'
     | '/project/$projectId/errors'
     | '/project/$projectId/groups'
     | '/project/$projectId/insights'
     | '/project/$projectId/persons'
     | '/project/$projectId/replays'
+    | '/project/$projectId/surveys'
     | '/project/$projectId/groups/$groupTypeIndex/$groupKey'
+    | '/project/$projectId/surveys/$surveyId/edit'
+    | '/project/$projectId/surveys/$surveyId'
   id:
     | '__root__'
     | '/_app'
@@ -410,13 +458,17 @@ export interface FileRouteTypes {
     | '/_app/project/$projectId/insights/trends'
     | '/_app/project/$projectId/persons/$personId'
     | '/_app/project/$projectId/replays/$sessionId'
+    | '/_app/project/$projectId/surveys/new'
     | '/_app/project/$projectId/dashboards/'
     | '/_app/project/$projectId/errors/'
     | '/_app/project/$projectId/groups/'
     | '/_app/project/$projectId/insights/'
     | '/_app/project/$projectId/persons/'
     | '/_app/project/$projectId/replays/'
+    | '/_app/project/$projectId/surveys/'
     | '/_app/project/$projectId/groups/$groupTypeIndex/$groupKey'
+    | '/_app/project/$projectId/surveys/$surveyId/edit'
+    | '/_app/project/$projectId/surveys/$surveyId/'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -644,11 +696,39 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppProjectProjectIdReplaysSessionIdRouteImport
       parentRoute: typeof AppProjectProjectIdRoute
     }
+    '/_app/project/$projectId/surveys/': {
+      id: '/_app/project/$projectId/surveys/'
+      path: '/surveys'
+      fullPath: '/project/$projectId/surveys/'
+      preLoaderRoute: typeof AppProjectProjectIdSurveysIndexRouteImport
+      parentRoute: typeof AppProjectProjectIdRoute
+    }
+    '/_app/project/$projectId/surveys/new': {
+      id: '/_app/project/$projectId/surveys/new'
+      path: '/surveys/new'
+      fullPath: '/project/$projectId/surveys/new'
+      preLoaderRoute: typeof AppProjectProjectIdSurveysNewRouteImport
+      parentRoute: typeof AppProjectProjectIdRoute
+    }
     '/_app/project/$projectId/groups/$groupTypeIndex/$groupKey': {
       id: '/_app/project/$projectId/groups/$groupTypeIndex/$groupKey'
       path: '/groups/$groupTypeIndex/$groupKey'
       fullPath: '/project/$projectId/groups/$groupTypeIndex/$groupKey'
       preLoaderRoute: typeof AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRouteImport
+      parentRoute: typeof AppProjectProjectIdRoute
+    }
+    '/_app/project/$projectId/surveys/$surveyId/': {
+      id: '/_app/project/$projectId/surveys/$surveyId/'
+      path: '/surveys/$surveyId'
+      fullPath: '/project/$projectId/surveys/$surveyId/'
+      preLoaderRoute: typeof AppProjectProjectIdSurveysSurveyIdIndexRouteImport
+      parentRoute: typeof AppProjectProjectIdRoute
+    }
+    '/_app/project/$projectId/surveys/$surveyId/edit': {
+      id: '/_app/project/$projectId/surveys/$surveyId/edit'
+      path: '/surveys/$surveyId/edit'
+      fullPath: '/project/$projectId/surveys/$surveyId/edit'
+      preLoaderRoute: typeof AppProjectProjectIdSurveysSurveyIdEditRouteImport
       parentRoute: typeof AppProjectProjectIdRoute
     }
   }
@@ -710,12 +790,16 @@ interface AppProjectProjectIdRouteChildren {
   AppProjectProjectIdErrorsIssueIdRoute: typeof AppProjectProjectIdErrorsIssueIdRoute
   AppProjectProjectIdPersonsPersonIdRoute: typeof AppProjectProjectIdPersonsPersonIdRoute
   AppProjectProjectIdReplaysSessionIdRoute: typeof AppProjectProjectIdReplaysSessionIdRoute
+  AppProjectProjectIdSurveysNewRoute: typeof AppProjectProjectIdSurveysNewRoute
   AppProjectProjectIdDashboardsIndexRoute: typeof AppProjectProjectIdDashboardsIndexRoute
   AppProjectProjectIdErrorsIndexRoute: typeof AppProjectProjectIdErrorsIndexRoute
   AppProjectProjectIdGroupsIndexRoute: typeof AppProjectProjectIdGroupsIndexRoute
   AppProjectProjectIdPersonsIndexRoute: typeof AppProjectProjectIdPersonsIndexRoute
   AppProjectProjectIdReplaysIndexRoute: typeof AppProjectProjectIdReplaysIndexRoute
+  AppProjectProjectIdSurveysIndexRoute: typeof AppProjectProjectIdSurveysIndexRoute
   AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRoute: typeof AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRoute
+  AppProjectProjectIdSurveysSurveyIdEditRoute: typeof AppProjectProjectIdSurveysSurveyIdEditRoute
+  AppProjectProjectIdSurveysSurveyIdIndexRoute: typeof AppProjectProjectIdSurveysSurveyIdIndexRoute
 }
 
 const AppProjectProjectIdRouteChildren: AppProjectProjectIdRouteChildren = {
@@ -733,14 +817,20 @@ const AppProjectProjectIdRouteChildren: AppProjectProjectIdRouteChildren = {
     AppProjectProjectIdPersonsPersonIdRoute,
   AppProjectProjectIdReplaysSessionIdRoute:
     AppProjectProjectIdReplaysSessionIdRoute,
+  AppProjectProjectIdSurveysNewRoute: AppProjectProjectIdSurveysNewRoute,
   AppProjectProjectIdDashboardsIndexRoute:
     AppProjectProjectIdDashboardsIndexRoute,
   AppProjectProjectIdErrorsIndexRoute: AppProjectProjectIdErrorsIndexRoute,
   AppProjectProjectIdGroupsIndexRoute: AppProjectProjectIdGroupsIndexRoute,
   AppProjectProjectIdPersonsIndexRoute: AppProjectProjectIdPersonsIndexRoute,
   AppProjectProjectIdReplaysIndexRoute: AppProjectProjectIdReplaysIndexRoute,
+  AppProjectProjectIdSurveysIndexRoute: AppProjectProjectIdSurveysIndexRoute,
   AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRoute:
     AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRoute,
+  AppProjectProjectIdSurveysSurveyIdEditRoute:
+    AppProjectProjectIdSurveysSurveyIdEditRoute,
+  AppProjectProjectIdSurveysSurveyIdIndexRoute:
+    AppProjectProjectIdSurveysSurveyIdIndexRoute,
 }
 
 const AppProjectProjectIdRouteWithChildren =

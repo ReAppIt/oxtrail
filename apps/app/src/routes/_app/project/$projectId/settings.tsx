@@ -439,6 +439,23 @@ function Switches({ project: current }: { project: Project }) {
           <Label htmlFor="web-vitals-on">Capture web vitals</Label>
         </div>
       </section>
+      <section aria-labelledby="surveys">
+        <h2 id="surveys" className="text-lg font-semibold">
+          Surveys
+        </h2>
+        <p className="mt-1 text-sm text-muted-foreground">
+          The SDKs learn of running surveys from the project's config, which lists them only when
+          this is on. A launch or a stop reaches apps within five minutes.
+        </p>
+        <div className="mt-3 flex items-center gap-2">
+          <Checkbox
+            id="surveys-on"
+            checked={current.surveys_opt_in}
+            onCheckedChange={(checked) => void change({ surveys_opt_in: checked })}
+          />
+          <Label htmlFor="surveys-on">Show surveys in your apps</Label>
+        </div>
+      </section>
       <section aria-labelledby="logs">
         <h2 id="logs" className="text-lg font-semibold">
           Logs

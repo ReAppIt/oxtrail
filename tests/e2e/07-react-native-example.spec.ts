@@ -4,7 +4,7 @@ import { promisify } from "node:util";
 import { expect } from "@playwright/test";
 
 import { createProject, signIn, test } from "./admin.ts";
-import { expectShop, tab, unreachableAtFirst } from "./mobile-shop.ts";
+import { expectShop, launchedSurvey, tab, unreachableAtFirst } from "./mobile-shop.ts";
 
 test("posthog-react-native and Sentry's React Native SDK: the shop's events, person, group, screens, logs and one error issue show in the dashboard", async ({
   page,
@@ -75,4 +75,24 @@ test("posthog-react-native and Sentry's React Native SDK: the shop's events, per
   await issue.getByRole("link").click();
   await expect(page.getByRole("heading", { name: "Error", exact: true })).toBeVisible();
   await expect(page.getByRole("list", { name: "Error stack trace" })).toContainText("chargeCard");
+});
+
+test("posthog-react-native: a launched survey comes with the remote config", async ({
+  page,
+  baseURL,
+}) => {
+  test.setTimeout(180_000); // Jest compiles React Native and the SDK again when its cache is cold
+  await signIn(page);
+  const token = await createProject(page, "React Native survey");
+  const { id } = await launchedSurvey(page);
+  await promisify(execFile)(
+    process.execPath,
+    ["node_modules/jest/bin/jest.js", "--runInBand", "--ci", "--testPathPatterns", "survey-runner"],
+    {
+      cwd: fileURLToPath(new URL("../../examples/react-native/", import.meta.url)),
+      env: { ...process.env, OXTRAIL_HOST: baseURL, OXTRAIL_TOKEN: token, SURVEY_ID: id },
+      maxBuffer: 64 * 1024 * 1024,
+      timeout: 150_000,
+    },
+  );
 });
