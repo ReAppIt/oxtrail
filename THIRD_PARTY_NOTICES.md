@@ -50,6 +50,17 @@ filters (`posthog/session_recordings/queries/`). `src/geoip.rs` adapts the GeoIP
 `products/product_analytics/backend/hogql_queries/trends/trends_query_runner.py`): the arithmetic a
 formula allows, its refusals and their messages, and the rows a formula gives per breakdown value and
 compare period.
+`src/flags/` adapts the flags service (`rust/feature-flags`): the hashing and bucketing
+(`flag_matching_utils.rs`, `v1_bucketing.rs`), the condition walk, reasons and property
+overrides (`flag_matching.rs`, `flag_match_reason.rs`, `handler/properties.rs`), the property operators and
+relative dates (`property_matching.rs`, `relative_date.rs`), the flag models (`flag_models.rs`,
+`property_models.rs`, `flag_operations.rs`), dependency stages (`graph_utils.rs`, `cache_builder.rs`), the
+runtime detection (`handler/flags.rs`, `utils/user_agent.rs`) and their test vectors.
+`src/flags/validate.rs` adapts the flags API's validation (`products/feature_flags/backend/`:
+`api/filters_schema.py`, `filters_validation.py`, `reserved_variant_keys.py`, `api/feature_flag.py`), the tag
+names of `posthog/models/tag.py` and the operators of `posthog/models/property/property.py`: its rules, codes and
+messages. `src/api/flags.rs` adapts the flags API (`products/feature_flags/backend/api/feature_flag.py`) and the
+bulk tag endpoint (`posthog/api/tagged_item.py`): their fields, filters, actions and messages.
 Nothing comes from
 PostHog's `ee/` directory, which is not under this license.
 

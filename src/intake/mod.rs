@@ -76,6 +76,8 @@ pub fn routes() -> Router<AppState> {
                 flags::config,
             ),
         )
+        .route("/flags/definitions", get(flags::definitions))
+        .route("/flags/definitions/", get(flags::definitions))
         .route("/s", recordings())
         .route("/s/", recordings())
         .route("/static/{*file}", get(scripts::redirect))
@@ -103,8 +105,14 @@ fn legacy(route: v0::Route) -> MethodRouter<AppState> {
 
 fn flags_route(route: flags::Route) -> MethodRouter<AppState> {
     any(
-        move |state: State<AppState>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes| async move {
-            let response: Response = flags::flags(route, state, method, uri, headers, body).await;
+        move |state: State<AppState>,
+              method: Method,
+              uri: Uri,
+              headers: HeaderMap,
+              address: ClientAddress,
+              body: Bytes| async move {
+            let response: Response =
+                flags::flags(route, state, method, uri, headers, address.0, body).await;
             response
         },
     )

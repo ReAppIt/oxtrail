@@ -99,7 +99,13 @@ pub async fn hold_body(State(state): State<AppState>, request: Request, next: Ne
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<usize>().ok());
-    if declared.is_some_and(|length| length > MAX_BODY_BYTES) {
+    let path = request.uri().path();
+    let bound = if path.starts_with("/flags") || path.starts_with("/decide") {
+        super::flags::MAX_BODY_BYTES
+    } else {
+        MAX_BODY_BYTES
+    };
+    if declared.is_some_and(|length| length > bound) {
         return too_large();
     }
     let (parts, mut body) = request.into_parts();
@@ -118,11 +124,11 @@ pub async fn hold_body(State(state): State<AppState>, request: Request, next: Ne
             continue;
         };
         let needed = buffer.len() + data.len();
-        if needed > MAX_BODY_BYTES {
+        if needed > bound {
             return too_large();
         }
         if needed > buffer.capacity() {
-            let target = needed.max(buffer.capacity() * 2).min(MAX_BODY_BYTES);
+            let target = needed.max(buffer.capacity() * 2).min(bound);
             if held.take(target - buffer.capacity()).is_err() {
                 return busy();
             }

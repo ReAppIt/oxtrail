@@ -396,7 +396,8 @@ async fn request_bodies_in_flight_share_one_budget() {
         .unwrap();
     drop(sender);
     let finished = slow.await.unwrap().unwrap();
-    assert_eq!(finished.status(), StatusCode::UNAUTHORIZED);
+    // Decoding its body counts too, and doesn't fit beside the body in this budget.
+    assert_eq!(finished.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
         setup.within(10, post("/batch/", second)).await.0,
         StatusCode::OK

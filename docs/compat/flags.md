@@ -1,0 +1,203 @@
+# Feature flags
+
+Taken from PostHog's flags service (`rust/feature-flags`: hashing, bucketing, the condition walk, property
+matching, dependencies, the request and its answers), its flags API (`products/feature_flags/backend/`:
+`api/feature_flag.py`, `api/filters_schema.py`, `filters_validation.py`, `reserved_variant_keys.py`; the bulk tags
+of `posthog/api/tagged_item.py`) and its MCP server's flag tools (`services/mcp`), all MIT, read at `5519d05`
+(2026-12-01). Oxtrail's code: `src/flags/` (evaluation, storage, validation, the per-project snapshot),
+`src/api/flags.rs` (the API) and `src/intake/flags.rs` (`/flags`, `/decide` and remote config). Checked by the unit tests in `src/flags/`, `tests/flags.rs`, the SDK tests
+in `tests/sdk` (posthog-js and posthog-node read flags from `/flags`) and PostHog's MCP server in `tests/mcp`.
+
+## 1. A flag
+
+A flag belongs to one project and is stored as PostHog's `posthog_featureflag` keeps it: an integer `id` (unique
+across the instance), a `key` unique in the project (deleted flags included), `name` (its description), the v1
+targeting `filters`, `active`, `deleted`, `archived`, `version` (1 on create, one more on every change),
+`ensure_experience_continuity`, `is_remote_configuration`, `evaluation_runtime` (`all`, `client`, `server`),
+`bucketing_identifier` (`distinct_id`, `device_id`), `tags`, `evaluation_contexts`, who created and last changed
+it, and when. `creation_context` marks flags another part of Oxtrail made (`surveys`); the API never shows it.
+
+`filters` is normalised on write as PostHog's serializer normalises it: unknown keys are dropped,
+`aggregation_group_type_index` is written out on the flag and on each condition, a group filter without
+`group_type_index` takes its condition's group type before the rules run, property keys become text, legacy
+operators get their names (`min` → `gte`), and a payload sent as JSON is kept as its JSON text.
+
+A deleted flag gives up its key: it becomes `<key>:deleted:<id>`, and restoring it takes the key back, or
+`<key>-2`, `<key>-3`… when another flag holds it meanwhile.
+
+## 2. `/flags` and `/decide`
+
+Routes, query parameters, body encodings and the shape each SDK asks for are in [intake.md](intake.md) §3.
+
+**Order of work.** The body is bounded before it is read (2 MiB on the wire, from `Content-Length` and while it
+arrives; 4 MiB once decoded) and decoded inside intake's memory budget (503 when the budget is spent). Then the
+known-absent lists are checked (400), the token is checked (401), `distinct_id` is required unless
+`disable_flags` is true (400), and the project's flags are read from its snapshot. A project without flags, or a
+request with `disable_flags: true`, gets the empty answer without any other read. Nothing is written: a request
+reads the snapshot, the group types (only when a flag aggregates by group), and the stored person and groups
+(only when a flag reads a property the request doesn't carry), each read off the request's task.
+
+**Evaluation** is PostHog's, step for step:
+
+- The bucketing hash is SHA-1 of `<flag key>.<id>` (`<id>` the distinct id, the device id with
+  `bucketing_identifier: device_id`, or the group key for a group flag), its first 15 hex digits over
+  `0xfffffffffffffff`. Variants hash with the salt `variant`. Every user is in the same rollout group and variant
+  as in PostHog; the SDKs' shared consistency vectors pin it (`src/flags/eval/tests.rs`).
+- Conditions are tried in order, super conditions (early access) and holdouts first; the answer's reason is
+  PostHog's (`condition_match`, `out_of_rollout_bound`, `no_condition_match`, `no_group_type`,
+  `super_condition_value`, `holdout_condition_value`, `missing_dependency`), with its condition index and text.
+- Properties come from the request (`person_properties`, `group_properties`; `distinct_id` and each group's
+  `$group_key` added as PostHog adds them), then from the stored person and groups for the keys the request lacks,
+  unless the request names the key in `person_property_keys_known_absent` or `group_property_keys_known_absent`,
+  or sends `only_use_override_person_properties`. `$initial_*` and `$os` fall back as PostHog's do.
+- Matching follows PostHog's legacy rules: `exact` is truthy-equal (`"true"` matches `true`, numbers match their
+  text), a property set to `null` counts as set, and dates (`is_date_before`, `is_date_after`, `is_date_exact`,
+  relative `-7d`) are read in UTC. `regex` uses `fancy_regex` with a 10,000-step backtrack limit, as PostHog does.
+- A flag that depends on another (`type: "flag"`) sees that flag's answer for this request; dependencies are
+  evaluated in stages computed when the snapshot is built.
+- A condition on a group type whose key the request doesn't send (`groups`) is skipped; a flag left with no
+  other match answers `false` with `no_group_type`.
+- GeoIP: when `OXTRAIL_GEOIP_DB` is set, a flag reads a `$geoip_*` property and the request doesn't send
+  `geoip_disable: true`, the client's public address (as [intake.md](intake.md) §7 finds it) fills the eleven
+  `$geoip_*` person properties the request lacks, as PostHog's flags service fills them.
+- `flag_keys` / `flag_keys_to_evaluate` limit the answer to those flags (and the flags they depend on);
+  `evaluation_contexts` (`evaluation_environments`) keeps flags without contexts and flags sharing one;
+  `evaluation_runtime` (else the caller's user agent and headers, as PostHog detects them) leaves out `client`
+  flags for server SDKs and `server` flags for browsers and apps, and a caller that is neither gets only `all`
+  flags; `only_evaluate_survey_feature_flags` keeps only survey flags. Inactive and deleted flags are never
+  evaluated or listed.
+- Experience continuity: a continuity flag hashes on `$anon_distinct_id` when the request sends one, else on the
+  distinct id. Overrides are not stored yet (§5).
+
+**Answers.** Every shape of [intake.md](intake.md) §3, with the project's flags:
+
+```json
+{"errorsWhileComputingFlags": false,
+ "flags": {"simple-flag": {"key": "simple-flag", "enabled": true, "variant": null,
+   "reason": {"code": "condition_match", "condition_index": 0, "description": "Matched condition set 1"},
+   "metadata": {"id": 1, "version": 1, "description": null, "payload": "{\"limit\": 5}", "has_experiment": false}}},
+ "requestId": "019a…", "evaluatedAt": 1764583200000}
+```
+
+- v2 (`/flags?v=2`, `v=4`, `/decide?v=4`): `flags`, one entry per evaluated flag. A payload is the stored JSON text
+  of the value served (`"true"` for a boolean flag, the variant's key otherwise), only while the flag is enabled.
+- Legacy (`/flags?v=1`, `/decide?v=3`): `featureFlags` (the variant, else `true`/`false`) and
+  `featureFlagPayloads` (enabled flags with a payload only).
+- `/decide?v=2`: `featureFlags`, enabled flags only; `/decide` without `v`: the list of enabled keys.
+- A flag that can't be evaluated is `failed: true`, `enabled: false`, with `errorsWhileComputingFlags: true`:
+  `database_error` when the person or groups couldn't be read, `dependency_failed` when a flag it depends on
+  failed, and `timeout` past the matching budget (§7). The other flags still answer.
+- `config=true` and `/decide` merge the project's remote config, as [intake.md](intake.md) §3 describes.
+
+**Remote config.** `hasFeatureFlags` is true when the project has at least one active, undeleted flag (survey flags
+included), in `/array/<token>/config`, `/array/<token>/config.js` and every `/flags` or `/decide` answer that
+carries the config. One function decides it, from the same snapshot `/flags` evaluates.
+
+**`/flags/definitions`** (local evaluation for server SDKs) answers a JSON 404, `Oxtrail doesn't serve feature
+flag local evaluation yet.`, as `/api/feature_flag/local_evaluation/` does; server SDKs then ask `/flags` for every
+flag, which works.
+
+## 3. The flags API
+
+Under `/api/projects/<id>/feature_flags/` (also `/api/environments/<id>/…`), with a personal API key or the
+dashboard's session. `@current` with `?token=<project token>` (or `api_key`) names that token's project.
+
+| Request | Answer |
+|---|---|
+| `GET /` | PostHog's page `{count, next, previous, results}`; `limit` (default 100, at most 1,000) and `offset`; filters `search` (key or name, spaces, `_` and `-` alike), `active` (`true`, `false`, `STALE`), `archived`, `created_by_id`, `key`, `type` (`boolean`, `multivariant`, `experiment`, `remote_config`), `evaluation_runtime`, `tags`, `excluded_tags`, `excluded_properties`, `ids`, `deleted`; `order` by `key`, `name`, `created_at`, `updated_at`, `active` (`-` for descending). Survey flags never show; archived ones only when `archived` is sent |
+| `POST /` | 201, the flag as PostHog's serializer writes it; 400 as PostHog refuses (below) |
+| `GET /<id>/` | the flag, deleted ones included; 404 for another project's id |
+| `PATCH /<id>/`, `PUT /<id>/` | the changed flag. `version` older than the stored one: 409 only when a field both sides changed differs, else the stale fields are dropped. `{"deleted": true}` soft-deletes, `{"deleted": false}` restores |
+| `DELETE /<id>/` | 405, empty (PostHog deletes by `PATCH`) |
+| `POST /<id>/enable/`, `/disable/` | the flag; `version` checked (409); a no-op when already so |
+| `POST /<id>/archive/`, `/unarchive/` | the flag; archiving an enabled flag is refused (400) |
+| `POST /<id>/set_release_condition_rollout/` | `{"condition_index", "rollout_percentage", "version"}`: one condition's rollout |
+| `POST /<id>/roll_out_to_everyone/` | `{"version", "variant_key"}` (`variant_key` required for a multivariate flag, refused for a boolean one): that variant at 100%, and a first condition for everyone at 100% unless the flag starts with one |
+| `GET /<id>/dependent_flags/` | the active flags that depend on it, `[{id, key, name}]` |
+| `GET /activity/`, `GET /<id>/activity/` | an empty page `{results: [], next: null, previous: null, total_count: 0}` (§6) |
+| `POST /bulk_keys/` | `{"keys": {"<id>": "<key>"}}`, with PostHog's `warning` for ids it can't read |
+| `POST /bulk_delete/` | by `ids` or by the list's `filters`; `{"deleted": [...], "errors": [...]}`, one transaction |
+| `POST /bulk_update_tags/` | `{"ids", "action": "add" \| "remove" \| "set", "tags"}`; `{"updated": [...], "skipped": [...]}`, one transaction |
+
+**Refusals** are DRF's `{"type": "validation_error", "code", "detail", "attr"}`: PostHog's codes and messages for
+its own rules (the serde guard, every cross-field rule with its `cross_field.*` code, reserved variant keys, the
+2,000-flag limit, dependencies: missing, self, cycles, disabling or deleting a flag others depend on), and
+`invalid_input` for Oxtrail's bounds (§7). A deleted flag's actions answer `{"success": false, "error": …}` as
+PostHog's do; the bulk endpoints answer `{"error": …}`.
+
+Other paths under `feature_flags/` answer 404 `Oxtrail doesn't serve feature flags <what> yet.` (§5).
+
+## 4. What the MCP server's tools get
+
+`create-feature-flag` (its follow-up `releases/flag_suggestions/` lookup 404s, which it ignores),
+`feature-flag-get-all`, `feature-flag-get-definition`, `feature-flag-get-definition-by-key`, `update-feature-flag`
+(its read-then-PATCH keeps group targeting; a group filter of another group type gets the
+`cross_field.group_property_type_index_mismatch` 400, which it turns into guidance), `feature-flag-enable`,
+`-disable`, `-archive`, `-unarchive`, `feature-flag-set-release-condition-rollout`,
+`feature-flag-roll-out-to-everyone`, `delete-feature-flag`, `feature-flag-restore`,
+`feature-flags-dependent-flags-retrieve`, `feature-flags-activity-retrieve` and the three bulk tools work.
+`feature-flag-rules-update` gets PostHog's `filters.version is reserved` 400. The rest are §5's 404s.
+
+## 5. Not served yet
+
+| What | Answer today |
+|---|---|
+| `evaluation_reasons/`, `my_flags/`, `<id>/test_evaluation/` | 404 `Oxtrail doesn't serve feature flags … yet.` |
+| `/flags/definitions`, `/api/feature_flag/local_evaluation/`, `remote_config/` | 404, JSON |
+| `<id>/status/`, `<id>/versions/…`, `user_blast_radius/`, `copy_flags/`, `scheduled_changes/` | 404 |
+| Experience-continuity overrides (`$anon_distinct_id` stored per person) | not stored; see §2 |
+| `last_called_at`, usage | `null`, none |
+| Cohort filters, holdouts, rules v2 (`filters.version`) | 400 at write time |
+| The dashboard's flag screens | none |
+
+## 6. Where Oxtrail differs
+
+- Rules: every PostHog cross-field rule is enforced, as PostHog's tests run them (PostHog production enforces only
+  its serde guard today). Group type indexes are 0 to 4, the five types Oxtrail stores; PostHog accepts any.
+- `filters.version` (rules v2), `type: "cohort"` filters and `holdout` are refused with 400: Oxtrail has no
+  cohorts, experiments or v2 rules yet.
+- Bulk delete keeps a flag that an active flag staying after the request depends on, also when that dependent was
+  in the request but is kept itself; PostHog ignores every dependent in the request, which can leave a kept flag
+  depending on a deleted one.
+- `bulk_keys` reads deleted flags too, as PostHog does.
+- The activity log is always empty, and `last_called_at` always `null`.
+- An unknown `evaluation_runtime` in a `/flags` request reads as `all`.
+- A request whose matching passes the budget (§7) gets `failed` flags; PostHog has no such bound.
+- A body whose decoding doesn't fit intake's memory budget answers 503, which the SDKs retry.
+
+## 7. Limits
+
+Every size a flag write can set has a bound, so `/flags` never meets an unbounded flag. Past one, the write answers
+400 (`invalid_input`, the `detail` naming the number and the bound; PostHog's own messages where PostHog has the
+bound). Each is tested at its value and one past it (`src/flags/validate/tests.rs`, `tests/flags.rs`,
+`src/flags/eval/tests.rs`).
+
+| What | At most | Past it |
+|---|---|---|
+| Live flags in one project | 2,000 | 400, PostHog's message |
+| `filters` of one flag, as compact JSON | 512 KiB | 400, PostHog's message |
+| `filters` of all of a project's live flags | 8 MiB | 400 |
+| Conditions of one flag | 100 | 400 |
+| Property filters of one condition | 50 | 400 |
+| Values of one property filter | 1,000 | 400 |
+| Variants | 100 | 400 |
+| One payload, as JSON text | 256 KiB | 400 |
+| A `regex` / `not_regex` pattern; all of one flag's | 1 KiB; 4 KiB | 400 |
+| Steps in the longest chain of flag dependencies | 20 | 400 |
+| Key; variant key | 400 characters | 400 |
+| `name` | 4,000 characters | 400 |
+| `tags`; `evaluation_contexts` | 100; 100 | 400 |
+| One tag or context | 255 characters | 400 |
+| Group type index | 0 to 4 | 400 |
+| `search` in the list | 200 characters | 400, PostHog's message |
+| `limit` in the list | 1,000 | cut to it |
+| `bulk_delete` ids; `bulk_keys` ids | 2,000; 2,000 | 400 |
+| `bulk_update_tags` ids; tags; ids × tags | 500; 100; 10,000 | 400 |
+| A flag's tags after `bulk_update_tags` | 100 | that flag is skipped with the reason |
+| `/flags` body: on the wire; decoded | 2 MiB; 4 MiB | 413 |
+| `person_property_keys_known_absent`; each group type's `group_property_keys_known_absent` | 1,000; 1,000 | 400, PostHog's text |
+| `distinct_id` | 200 characters | cut to it |
+| Property values one `/flags` request matches, summed over every flag's property filters | 32 MiB | the flag that passes it and every later flag with filters answer `failed` (`timeout`) |
+| A regex's backtracking while matching | 10,000 steps | the filter doesn't match, as in PostHog |
+
+The snapshot cache keeps at most 1,024 projects' flags and 64 MiB of them, dropping the least used.

@@ -33,7 +33,7 @@ implementation is in `ee/hogai/`: Oxtrail writes its own text. Oxtrail's code: `
   `…/data_catalog/metric_availability/` (`has_metrics` false), `…/mcp_server_installations/available_tools/`
   (`servers: []`).
 - Any other `/api/` path answers 404 `{"type": "invalid_request", "code": "not_found", "detail": "Oxtrail doesn't
-  serve feature flags yet.", "attr": null}`, naming what the path is for from its words after the project or
+  serve surveys yet.", "attr": null}`, naming what the path is for from its words after the project or
   organization; the MCP server shows the agent that `detail`.
 
 ## 2. What an event defines

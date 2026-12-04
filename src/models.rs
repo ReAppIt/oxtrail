@@ -791,3 +791,55 @@ pub struct Group {
     /// The earliest event timestamp that set it; Unix time in milliseconds.
     pub created_at_ms: i64,
 }
+
+/// A feature flag, as PostHog's `posthog_featureflag` keeps it.
+#[derive(Debug, Clone, toasty::Model)]
+#[unique(project_id, key)]
+pub struct FeatureFlag {
+    #[key]
+    #[auto]
+    pub id: i64,
+
+    pub project_id: uuid::Uuid,
+
+    /// Unique in the project, soft-deleted flags included.
+    pub key: String,
+
+    /// PostHog's `name`: the flag's description.
+    pub name: String,
+
+    /// The v1 targeting as a JSON object, normalised on write.
+    pub filters: String,
+
+    pub active: bool,
+    pub deleted: bool,
+    pub archived: bool,
+
+    /// 1 on create, one more on every change.
+    pub version: i64,
+
+    pub ensure_experience_continuity: bool,
+    pub is_remote_configuration: bool,
+
+    /// `all`, `client` or `server`.
+    pub evaluation_runtime: String,
+
+    /// `distinct_id` or `device_id`.
+    pub bucketing_identifier: String,
+
+    /// Tag names as a JSON array.
+    pub tags: String,
+
+    /// Evaluation context names as a JSON array.
+    pub evaluation_contexts: String,
+
+    /// What created it, such as `surveys`; the API never shows it.
+    pub creation_context: Option<String>,
+
+    pub created_by: Option<uuid::Uuid>,
+    pub last_modified_by: Option<uuid::Uuid>,
+
+    /// Unix time in milliseconds.
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}

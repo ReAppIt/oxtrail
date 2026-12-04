@@ -40,3 +40,23 @@ test("posthog-js events reach Oxtrail", async () => {
   expect(traffic.problems).toEqual([]);
   await commands.saveSentEvents();
 });
+
+// The project has PostHog's consistency flags: `simple-flag` 45% with a payload, `multivariate-flag` 55%.
+test("posthog-js reads flags from /flags", async () => {
+  const { host, token } = await commands.watchOxtrail();
+  posthog.init(token, {
+    api_host: host,
+    opt_out_useragent_filter: true,
+    bootstrap: { distinctID: "distinct_id_1" },
+  });
+  await expect
+    .poll(() => posthog.getFeatureFlag("multivariate-flag"), { timeout: 15_000 })
+    .toBe("second-variant");
+  expect(posthog.getFeatureFlag("simple-flag")).toBe(true);
+  expect(posthog.getFeatureFlagPayload("simple-flag")).toEqual({ limit: 5 });
+  expect(posthog.getFeatureFlagPayload("multivariate-flag")).toBe("blue");
+  await expect.poll(sentNames, { timeout: 15_000 }).toContain("$feature_flag_called");
+  posthog.opt_out_capturing();
+
+  expect((await commands.oxtrailTraffic()).problems).toEqual([]);
+});

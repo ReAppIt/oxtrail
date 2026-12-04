@@ -2,6 +2,7 @@
 //! Every route needs a signed-in user; every project is visible to every user.
 
 pub(crate) mod definitions;
+mod flags;
 mod insights;
 pub(crate) mod rows;
 pub(crate) mod taxonomy;
@@ -30,6 +31,7 @@ const PERSON_IDS: usize = 1_000;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .merge(insights::routes())
+        .merge(flags::routes())
         .merge(definitions::routes())
         .merge(crate::groups::api::routes())
         .route("/api/organizations/", get(list_organizations))
@@ -166,9 +168,16 @@ pub fn not_served(path: &str) -> Response {
         ["projects" | "environments" | "organizations", _, rest @ ..] if !rest.is_empty() => rest,
         rest => rest,
     };
+    // A flag's id or key sits between `feature_flags` and what is asked of it.
+    let flag_key = match rest {
+        ["feature_flags", key, _, ..] if *key != "copy_flags" => Some(1),
+        _ => None,
+    };
     let words: Vec<String> = rest
         .iter()
-        .filter(|segment| !is_identifier(segment))
+        .enumerate()
+        .filter(|(index, segment)| Some(*index) != flag_key && !is_identifier(segment))
+        .map(|(_, segment)| segment)
         .map(|segment| segment.replace(['_', '-'], " "))
         .collect();
     let feature = match words.first().map(String::as_str) {
@@ -470,6 +479,50 @@ async fn reset_token(
         }
         Err(error) => unavailable(error),
     }
+}
+
+/// `@current` in a project path with `?token=` (or `api_key`) is that token's project, as PostHog scopes the
+/// SDKs' requests; a token of no project answers 404. Runs before routing.
+pub async fn current_by_token(
+    State(state): State<AppState>,
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let uri = request.uri();
+    let mut segments: Vec<&str> = uri.path().split('/').collect();
+    let current = matches!(
+        segments.as_slice(),
+        ["", "api", "projects" | "environments", "@current", ..]
+    );
+    let token = uri.query().filter(|_| current).and_then(|query| {
+        form_urlencoded::parse(query.as_bytes())
+            .find(|(key, _)| key == "token" || key == "api_key")
+            .map(|(_, token)| token.into_owned())
+    });
+    let Some(token) = token else {
+        return next.run(request).await;
+    };
+    let project = match state.tokens.project_id(&token).await {
+        Ok(Some(project)) => project.to_string(),
+        Ok(None) => {
+            return problem(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "There is no such project.",
+            );
+        }
+        Err(error) => return unavailable(error),
+    };
+    segments[3] = &project;
+    let path = segments.join("/");
+    let target = match uri.query() {
+        Some(query) => format!("{path}?{query}"),
+        None => path,
+    };
+    if let Ok(target) = target.parse() {
+        *request.uri_mut() = target;
+    }
+    next.run(request).await
 }
 
 /// The project a path names: by its number, its UUID, or `@current` (the first, `@me`'s `team`).
