@@ -167,7 +167,7 @@ Other paths under `feature_flags/` answer 404 `Oxtrail doesn't serve feature fla
 | `<id>/status/`, `<id>/versions/…`, `user_blast_radius/`, `copy_flags/`, `scheduled_changes/` | 404 |
 | `last_called_at`, usage | `null`, none |
 | Cohort filters, holdouts, rules v2 (`filters.version`) | 400 at write time |
-| The dashboard's flag screens | none |
+| The dashboard's per-user test and usage panel | none: the flag page leaves a place for each |
 
 ## 6. Where Oxtrail differs
 

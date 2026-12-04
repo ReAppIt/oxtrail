@@ -10,6 +10,7 @@ const TABS = [
   { to: "/project/$projectId/errors", label: "Errors" },
   { to: "/project/$projectId/logs", label: "Logs" },
   { to: "/project/$projectId/replays", label: "Replays" },
+  { to: "/project/$projectId/flags", label: "Feature flags" },
   { to: "/project/$projectId/surveys", label: "Surveys" },
   { to: "/project/$projectId/persons", label: "Persons" },
   { to: "/project/$projectId/groups", label: "Groups" },

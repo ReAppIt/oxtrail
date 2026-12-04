@@ -30,6 +30,8 @@ import { Route as AppProjectProjectIdDashboardsIndexRouteImport } from './routes
 import { Route as AppProjectProjectIdDashboardsDashboardIdRouteImport } from './routes/_app/project/$projectId/dashboards/$dashboardId'
 import { Route as AppProjectProjectIdErrorsIndexRouteImport } from './routes/_app/project/$projectId/errors/index'
 import { Route as AppProjectProjectIdErrorsIssueIdRouteImport } from './routes/_app/project/$projectId/errors/$issueId'
+import { Route as AppProjectProjectIdFlagsIndexRouteImport } from './routes/_app/project/$projectId/flags/index'
+import { Route as AppProjectProjectIdFlagsNewRouteImport } from './routes/_app/project/$projectId/flags/new'
 import { Route as AppProjectProjectIdGroupsIndexRouteImport } from './routes/_app/project/$projectId/groups/index'
 import { Route as AppProjectProjectIdInsightsIndexRouteImport } from './routes/_app/project/$projectId/insights/index'
 import { Route as AppProjectProjectIdInsightsShortIdRouteImport } from './routes/_app/project/$projectId/insights/$shortId'
@@ -42,6 +44,8 @@ import { Route as AppProjectProjectIdReplaysIndexRouteImport } from './routes/_a
 import { Route as AppProjectProjectIdReplaysSessionIdRouteImport } from './routes/_app/project/$projectId/replays/$sessionId'
 import { Route as AppProjectProjectIdSurveysIndexRouteImport } from './routes/_app/project/$projectId/surveys/index'
 import { Route as AppProjectProjectIdSurveysNewRouteImport } from './routes/_app/project/$projectId/surveys/new'
+import { Route as AppProjectProjectIdFlagsFlagIdIndexRouteImport } from './routes/_app/project/$projectId/flags/$flagId/index'
+import { Route as AppProjectProjectIdFlagsFlagIdEditRouteImport } from './routes/_app/project/$projectId/flags/$flagId/edit'
 import { Route as AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRouteImport } from './routes/_app/project/$projectId/groups/$groupTypeIndex/$groupKey'
 import { Route as AppProjectProjectIdSurveysSurveyIdIndexRouteImport } from './routes/_app/project/$projectId/surveys/$surveyId/index'
 import { Route as AppProjectProjectIdSurveysSurveyIdEditRouteImport } from './routes/_app/project/$projectId/surveys/$surveyId/edit'
@@ -158,6 +162,18 @@ const AppProjectProjectIdErrorsIssueIdRoute =
     path: '/errors/$issueId',
     getParentRoute: () => AppProjectProjectIdRoute,
   } as any)
+const AppProjectProjectIdFlagsIndexRoute =
+  AppProjectProjectIdFlagsIndexRouteImport.update({
+    id: '/flags/',
+    path: '/flags/',
+    getParentRoute: () => AppProjectProjectIdRoute,
+  } as any)
+const AppProjectProjectIdFlagsNewRoute =
+  AppProjectProjectIdFlagsNewRouteImport.update({
+    id: '/flags/new',
+    path: '/flags/new',
+    getParentRoute: () => AppProjectProjectIdRoute,
+  } as any)
 const AppProjectProjectIdGroupsIndexRoute =
   AppProjectProjectIdGroupsIndexRouteImport.update({
     id: '/groups/',
@@ -230,6 +246,18 @@ const AppProjectProjectIdSurveysNewRoute =
     path: '/surveys/new',
     getParentRoute: () => AppProjectProjectIdRoute,
   } as any)
+const AppProjectProjectIdFlagsFlagIdIndexRoute =
+  AppProjectProjectIdFlagsFlagIdIndexRouteImport.update({
+    id: '/flags/$flagId/',
+    path: '/flags/$flagId/',
+    getParentRoute: () => AppProjectProjectIdRoute,
+  } as any)
+const AppProjectProjectIdFlagsFlagIdEditRoute =
+  AppProjectProjectIdFlagsFlagIdEditRouteImport.update({
+    id: '/flags/$flagId/edit',
+    path: '/flags/$flagId/edit',
+    getParentRoute: () => AppProjectProjectIdRoute,
+  } as any)
 const AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRoute =
   AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRouteImport.update({
     id: '/groups/$groupTypeIndex/$groupKey',
@@ -268,6 +296,7 @@ export interface FileRoutesByFullPath {
   '/project/$projectId/': typeof AppProjectProjectIdIndexRoute
   '/project/$projectId/dashboards/$dashboardId': typeof AppProjectProjectIdDashboardsDashboardIdRoute
   '/project/$projectId/errors/$issueId': typeof AppProjectProjectIdErrorsIssueIdRoute
+  '/project/$projectId/flags/new': typeof AppProjectProjectIdFlagsNewRoute
   '/project/$projectId/insights/$shortId': typeof AppProjectProjectIdInsightsShortIdRoute
   '/project/$projectId/insights/funnels': typeof AppProjectProjectIdInsightsFunnelsRoute
   '/project/$projectId/insights/retention': typeof AppProjectProjectIdInsightsRetentionRoute
@@ -277,13 +306,16 @@ export interface FileRoutesByFullPath {
   '/project/$projectId/surveys/new': typeof AppProjectProjectIdSurveysNewRoute
   '/project/$projectId/dashboards/': typeof AppProjectProjectIdDashboardsIndexRoute
   '/project/$projectId/errors/': typeof AppProjectProjectIdErrorsIndexRoute
+  '/project/$projectId/flags/': typeof AppProjectProjectIdFlagsIndexRoute
   '/project/$projectId/groups/': typeof AppProjectProjectIdGroupsIndexRoute
   '/project/$projectId/insights/': typeof AppProjectProjectIdInsightsIndexRoute
   '/project/$projectId/persons/': typeof AppProjectProjectIdPersonsIndexRoute
   '/project/$projectId/replays/': typeof AppProjectProjectIdReplaysIndexRoute
   '/project/$projectId/surveys/': typeof AppProjectProjectIdSurveysIndexRoute
+  '/project/$projectId/flags/$flagId/edit': typeof AppProjectProjectIdFlagsFlagIdEditRoute
   '/project/$projectId/groups/$groupTypeIndex/$groupKey': typeof AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRoute
   '/project/$projectId/surveys/$surveyId/edit': typeof AppProjectProjectIdSurveysSurveyIdEditRoute
+  '/project/$projectId/flags/$flagId/': typeof AppProjectProjectIdFlagsFlagIdIndexRoute
   '/project/$projectId/surveys/$surveyId/': typeof AppProjectProjectIdSurveysSurveyIdIndexRoute
 }
 export interface FileRoutesByTo {
@@ -302,6 +334,7 @@ export interface FileRoutesByTo {
   '/project/$projectId': typeof AppProjectProjectIdIndexRoute
   '/project/$projectId/dashboards/$dashboardId': typeof AppProjectProjectIdDashboardsDashboardIdRoute
   '/project/$projectId/errors/$issueId': typeof AppProjectProjectIdErrorsIssueIdRoute
+  '/project/$projectId/flags/new': typeof AppProjectProjectIdFlagsNewRoute
   '/project/$projectId/insights/$shortId': typeof AppProjectProjectIdInsightsShortIdRoute
   '/project/$projectId/insights/funnels': typeof AppProjectProjectIdInsightsFunnelsRoute
   '/project/$projectId/insights/retention': typeof AppProjectProjectIdInsightsRetentionRoute
@@ -311,13 +344,16 @@ export interface FileRoutesByTo {
   '/project/$projectId/surveys/new': typeof AppProjectProjectIdSurveysNewRoute
   '/project/$projectId/dashboards': typeof AppProjectProjectIdDashboardsIndexRoute
   '/project/$projectId/errors': typeof AppProjectProjectIdErrorsIndexRoute
+  '/project/$projectId/flags': typeof AppProjectProjectIdFlagsIndexRoute
   '/project/$projectId/groups': typeof AppProjectProjectIdGroupsIndexRoute
   '/project/$projectId/insights': typeof AppProjectProjectIdInsightsIndexRoute
   '/project/$projectId/persons': typeof AppProjectProjectIdPersonsIndexRoute
   '/project/$projectId/replays': typeof AppProjectProjectIdReplaysIndexRoute
   '/project/$projectId/surveys': typeof AppProjectProjectIdSurveysIndexRoute
+  '/project/$projectId/flags/$flagId/edit': typeof AppProjectProjectIdFlagsFlagIdEditRoute
   '/project/$projectId/groups/$groupTypeIndex/$groupKey': typeof AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRoute
   '/project/$projectId/surveys/$surveyId/edit': typeof AppProjectProjectIdSurveysSurveyIdEditRoute
+  '/project/$projectId/flags/$flagId': typeof AppProjectProjectIdFlagsFlagIdIndexRoute
   '/project/$projectId/surveys/$surveyId': typeof AppProjectProjectIdSurveysSurveyIdIndexRoute
 }
 export interface FileRoutesById {
@@ -341,6 +377,7 @@ export interface FileRoutesById {
   '/_app/project/$projectId/': typeof AppProjectProjectIdIndexRoute
   '/_app/project/$projectId/dashboards/$dashboardId': typeof AppProjectProjectIdDashboardsDashboardIdRoute
   '/_app/project/$projectId/errors/$issueId': typeof AppProjectProjectIdErrorsIssueIdRoute
+  '/_app/project/$projectId/flags/new': typeof AppProjectProjectIdFlagsNewRoute
   '/_app/project/$projectId/insights/$shortId': typeof AppProjectProjectIdInsightsShortIdRoute
   '/_app/project/$projectId/insights/funnels': typeof AppProjectProjectIdInsightsFunnelsRoute
   '/_app/project/$projectId/insights/retention': typeof AppProjectProjectIdInsightsRetentionRoute
@@ -350,13 +387,16 @@ export interface FileRoutesById {
   '/_app/project/$projectId/surveys/new': typeof AppProjectProjectIdSurveysNewRoute
   '/_app/project/$projectId/dashboards/': typeof AppProjectProjectIdDashboardsIndexRoute
   '/_app/project/$projectId/errors/': typeof AppProjectProjectIdErrorsIndexRoute
+  '/_app/project/$projectId/flags/': typeof AppProjectProjectIdFlagsIndexRoute
   '/_app/project/$projectId/groups/': typeof AppProjectProjectIdGroupsIndexRoute
   '/_app/project/$projectId/insights/': typeof AppProjectProjectIdInsightsIndexRoute
   '/_app/project/$projectId/persons/': typeof AppProjectProjectIdPersonsIndexRoute
   '/_app/project/$projectId/replays/': typeof AppProjectProjectIdReplaysIndexRoute
   '/_app/project/$projectId/surveys/': typeof AppProjectProjectIdSurveysIndexRoute
+  '/_app/project/$projectId/flags/$flagId/edit': typeof AppProjectProjectIdFlagsFlagIdEditRoute
   '/_app/project/$projectId/groups/$groupTypeIndex/$groupKey': typeof AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRoute
   '/_app/project/$projectId/surveys/$surveyId/edit': typeof AppProjectProjectIdSurveysSurveyIdEditRoute
+  '/_app/project/$projectId/flags/$flagId/': typeof AppProjectProjectIdFlagsFlagIdIndexRoute
   '/_app/project/$projectId/surveys/$surveyId/': typeof AppProjectProjectIdSurveysSurveyIdIndexRoute
 }
 export interface FileRouteTypes {
@@ -380,6 +420,7 @@ export interface FileRouteTypes {
     | '/project/$projectId/'
     | '/project/$projectId/dashboards/$dashboardId'
     | '/project/$projectId/errors/$issueId'
+    | '/project/$projectId/flags/new'
     | '/project/$projectId/insights/$shortId'
     | '/project/$projectId/insights/funnels'
     | '/project/$projectId/insights/retention'
@@ -389,13 +430,16 @@ export interface FileRouteTypes {
     | '/project/$projectId/surveys/new'
     | '/project/$projectId/dashboards/'
     | '/project/$projectId/errors/'
+    | '/project/$projectId/flags/'
     | '/project/$projectId/groups/'
     | '/project/$projectId/insights/'
     | '/project/$projectId/persons/'
     | '/project/$projectId/replays/'
     | '/project/$projectId/surveys/'
+    | '/project/$projectId/flags/$flagId/edit'
     | '/project/$projectId/groups/$groupTypeIndex/$groupKey'
     | '/project/$projectId/surveys/$surveyId/edit'
+    | '/project/$projectId/flags/$flagId/'
     | '/project/$projectId/surveys/$surveyId/'
   fileRoutesByTo: FileRoutesByTo
   to:
@@ -414,6 +458,7 @@ export interface FileRouteTypes {
     | '/project/$projectId'
     | '/project/$projectId/dashboards/$dashboardId'
     | '/project/$projectId/errors/$issueId'
+    | '/project/$projectId/flags/new'
     | '/project/$projectId/insights/$shortId'
     | '/project/$projectId/insights/funnels'
     | '/project/$projectId/insights/retention'
@@ -423,13 +468,16 @@ export interface FileRouteTypes {
     | '/project/$projectId/surveys/new'
     | '/project/$projectId/dashboards'
     | '/project/$projectId/errors'
+    | '/project/$projectId/flags'
     | '/project/$projectId/groups'
     | '/project/$projectId/insights'
     | '/project/$projectId/persons'
     | '/project/$projectId/replays'
     | '/project/$projectId/surveys'
+    | '/project/$projectId/flags/$flagId/edit'
     | '/project/$projectId/groups/$groupTypeIndex/$groupKey'
     | '/project/$projectId/surveys/$surveyId/edit'
+    | '/project/$projectId/flags/$flagId'
     | '/project/$projectId/surveys/$surveyId'
   id:
     | '__root__'
@@ -452,6 +500,7 @@ export interface FileRouteTypes {
     | '/_app/project/$projectId/'
     | '/_app/project/$projectId/dashboards/$dashboardId'
     | '/_app/project/$projectId/errors/$issueId'
+    | '/_app/project/$projectId/flags/new'
     | '/_app/project/$projectId/insights/$shortId'
     | '/_app/project/$projectId/insights/funnels'
     | '/_app/project/$projectId/insights/retention'
@@ -461,13 +510,16 @@ export interface FileRouteTypes {
     | '/_app/project/$projectId/surveys/new'
     | '/_app/project/$projectId/dashboards/'
     | '/_app/project/$projectId/errors/'
+    | '/_app/project/$projectId/flags/'
     | '/_app/project/$projectId/groups/'
     | '/_app/project/$projectId/insights/'
     | '/_app/project/$projectId/persons/'
     | '/_app/project/$projectId/replays/'
     | '/_app/project/$projectId/surveys/'
+    | '/_app/project/$projectId/flags/$flagId/edit'
     | '/_app/project/$projectId/groups/$groupTypeIndex/$groupKey'
     | '/_app/project/$projectId/surveys/$surveyId/edit'
+    | '/_app/project/$projectId/flags/$flagId/'
     | '/_app/project/$projectId/surveys/$surveyId/'
   fileRoutesById: FileRoutesById
 }
@@ -626,6 +678,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppProjectProjectIdErrorsIssueIdRouteImport
       parentRoute: typeof AppProjectProjectIdRoute
     }
+    '/_app/project/$projectId/flags/': {
+      id: '/_app/project/$projectId/flags/'
+      path: '/flags'
+      fullPath: '/project/$projectId/flags/'
+      preLoaderRoute: typeof AppProjectProjectIdFlagsIndexRouteImport
+      parentRoute: typeof AppProjectProjectIdRoute
+    }
+    '/_app/project/$projectId/flags/new': {
+      id: '/_app/project/$projectId/flags/new'
+      path: '/flags/new'
+      fullPath: '/project/$projectId/flags/new'
+      preLoaderRoute: typeof AppProjectProjectIdFlagsNewRouteImport
+      parentRoute: typeof AppProjectProjectIdRoute
+    }
     '/_app/project/$projectId/groups/': {
       id: '/_app/project/$projectId/groups/'
       path: '/groups'
@@ -710,6 +776,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppProjectProjectIdSurveysNewRouteImport
       parentRoute: typeof AppProjectProjectIdRoute
     }
+    '/_app/project/$projectId/flags/$flagId/': {
+      id: '/_app/project/$projectId/flags/$flagId/'
+      path: '/flags/$flagId'
+      fullPath: '/project/$projectId/flags/$flagId/'
+      preLoaderRoute: typeof AppProjectProjectIdFlagsFlagIdIndexRouteImport
+      parentRoute: typeof AppProjectProjectIdRoute
+    }
+    '/_app/project/$projectId/flags/$flagId/edit': {
+      id: '/_app/project/$projectId/flags/$flagId/edit'
+      path: '/flags/$flagId/edit'
+      fullPath: '/project/$projectId/flags/$flagId/edit'
+      preLoaderRoute: typeof AppProjectProjectIdFlagsFlagIdEditRouteImport
+      parentRoute: typeof AppProjectProjectIdRoute
+    }
     '/_app/project/$projectId/groups/$groupTypeIndex/$groupKey': {
       id: '/_app/project/$projectId/groups/$groupTypeIndex/$groupKey'
       path: '/groups/$groupTypeIndex/$groupKey'
@@ -788,17 +868,21 @@ interface AppProjectProjectIdRouteChildren {
   AppProjectProjectIdIndexRoute: typeof AppProjectProjectIdIndexRoute
   AppProjectProjectIdDashboardsDashboardIdRoute: typeof AppProjectProjectIdDashboardsDashboardIdRoute
   AppProjectProjectIdErrorsIssueIdRoute: typeof AppProjectProjectIdErrorsIssueIdRoute
+  AppProjectProjectIdFlagsNewRoute: typeof AppProjectProjectIdFlagsNewRoute
   AppProjectProjectIdPersonsPersonIdRoute: typeof AppProjectProjectIdPersonsPersonIdRoute
   AppProjectProjectIdReplaysSessionIdRoute: typeof AppProjectProjectIdReplaysSessionIdRoute
   AppProjectProjectIdSurveysNewRoute: typeof AppProjectProjectIdSurveysNewRoute
   AppProjectProjectIdDashboardsIndexRoute: typeof AppProjectProjectIdDashboardsIndexRoute
   AppProjectProjectIdErrorsIndexRoute: typeof AppProjectProjectIdErrorsIndexRoute
+  AppProjectProjectIdFlagsIndexRoute: typeof AppProjectProjectIdFlagsIndexRoute
   AppProjectProjectIdGroupsIndexRoute: typeof AppProjectProjectIdGroupsIndexRoute
   AppProjectProjectIdPersonsIndexRoute: typeof AppProjectProjectIdPersonsIndexRoute
   AppProjectProjectIdReplaysIndexRoute: typeof AppProjectProjectIdReplaysIndexRoute
   AppProjectProjectIdSurveysIndexRoute: typeof AppProjectProjectIdSurveysIndexRoute
+  AppProjectProjectIdFlagsFlagIdEditRoute: typeof AppProjectProjectIdFlagsFlagIdEditRoute
   AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRoute: typeof AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRoute
   AppProjectProjectIdSurveysSurveyIdEditRoute: typeof AppProjectProjectIdSurveysSurveyIdEditRoute
+  AppProjectProjectIdFlagsFlagIdIndexRoute: typeof AppProjectProjectIdFlagsFlagIdIndexRoute
   AppProjectProjectIdSurveysSurveyIdIndexRoute: typeof AppProjectProjectIdSurveysSurveyIdIndexRoute
 }
 
@@ -813,6 +897,7 @@ const AppProjectProjectIdRouteChildren: AppProjectProjectIdRouteChildren = {
   AppProjectProjectIdDashboardsDashboardIdRoute:
     AppProjectProjectIdDashboardsDashboardIdRoute,
   AppProjectProjectIdErrorsIssueIdRoute: AppProjectProjectIdErrorsIssueIdRoute,
+  AppProjectProjectIdFlagsNewRoute: AppProjectProjectIdFlagsNewRoute,
   AppProjectProjectIdPersonsPersonIdRoute:
     AppProjectProjectIdPersonsPersonIdRoute,
   AppProjectProjectIdReplaysSessionIdRoute:
@@ -821,14 +906,19 @@ const AppProjectProjectIdRouteChildren: AppProjectProjectIdRouteChildren = {
   AppProjectProjectIdDashboardsIndexRoute:
     AppProjectProjectIdDashboardsIndexRoute,
   AppProjectProjectIdErrorsIndexRoute: AppProjectProjectIdErrorsIndexRoute,
+  AppProjectProjectIdFlagsIndexRoute: AppProjectProjectIdFlagsIndexRoute,
   AppProjectProjectIdGroupsIndexRoute: AppProjectProjectIdGroupsIndexRoute,
   AppProjectProjectIdPersonsIndexRoute: AppProjectProjectIdPersonsIndexRoute,
   AppProjectProjectIdReplaysIndexRoute: AppProjectProjectIdReplaysIndexRoute,
   AppProjectProjectIdSurveysIndexRoute: AppProjectProjectIdSurveysIndexRoute,
+  AppProjectProjectIdFlagsFlagIdEditRoute:
+    AppProjectProjectIdFlagsFlagIdEditRoute,
   AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRoute:
     AppProjectProjectIdGroupsGroupTypeIndexGroupKeyRoute,
   AppProjectProjectIdSurveysSurveyIdEditRoute:
     AppProjectProjectIdSurveysSurveyIdEditRoute,
+  AppProjectProjectIdFlagsFlagIdIndexRoute:
+    AppProjectProjectIdFlagsFlagIdIndexRoute,
   AppProjectProjectIdSurveysSurveyIdIndexRoute:
     AppProjectProjectIdSurveysSurveyIdIndexRoute,
 }
