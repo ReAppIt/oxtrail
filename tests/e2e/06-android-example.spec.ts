@@ -5,12 +5,12 @@ import { promisify } from "node:util";
 import { expect } from "@playwright/test";
 
 import { createProject, signIn, test } from "./admin.ts";
-import { expectShop, tab, unreachableAtFirst } from "./mobile-shop.ts";
+import { expectShop, launchedSurvey, tab, unreachableAtFirst } from "./mobile-shop.ts";
 
-const project = fileURLToPath(new URL("../../examples/android/", import.meta.url));
+const androidProject = fileURLToPath(new URL("../../examples/android/", import.meta.url));
 
 test.skip(
-  !process.env.ANDROID_HOME && !existsSync(`${project}local.properties`),
+  !process.env.ANDROID_HOME && !existsSync(`${androidProject}local.properties`),
   "needs the Android SDK: set ANDROID_HOME",
 );
 
@@ -31,7 +31,7 @@ test(
         process.platform === "win32" ? "gradlew.bat" : "./gradlew",
         ["--quiet", ":app:testDebugUnitTest", "--tests", "com.oxtrail.shop.ShopRunner"],
         {
-          cwd: project,
+          cwd: androidProject,
           env: {
             ...process.env,
             OXTRAIL_HOST: oxtrail.url,
@@ -88,5 +88,62 @@ test(
     await expect(
       page.getByRole("list", { name: "IllegalStateException stack trace" }),
     ).toContainText("chargeCard");
+  },
+);
+
+test(
+  "posthog-android: a launched survey reaches a surveys delegate, and its answers show in the survey's results",
+  { tag: "@robolectric" },
+  async ({ page, baseURL }) => {
+    test.setTimeout(600_000); // a Gradle run, warm after the shop's, cold without it
+    await signIn(page);
+    const token = await createProject(page, "Android survey");
+    const { project, id } = await launchedSurvey(page);
+
+    const oxtrail = await unreachableAtFirst(baseURL ?? "", {
+      logs: false,
+      sends: { "survey shown": 1, "survey sent": 1 },
+    });
+    try {
+      await promisify(execFile)(
+        process.platform === "win32" ? "gradlew.bat" : "./gradlew",
+        ["--quiet", ":app:testDebugUnitTest", "--tests", "com.oxtrail.shop.SurveyRunner"],
+        {
+          cwd: androidProject,
+          env: {
+            ...process.env,
+            OXTRAIL_HOST: oxtrail.url,
+            OXTRAIL_TOKEN: token,
+            SURVEY_ID: id,
+            SURVEY_ANSWER: "A darker mug",
+            OXTRAIL_DELIVERED: oxtrail.delivered,
+          },
+          maxBuffer: 64 * 1024 * 1024,
+          timeout: 540_000,
+        },
+      );
+    } finally {
+      await oxtrail.close();
+    }
+
+    await page.goto(`/project/${project}/surveys/${id}`);
+    const total = (term: string) =>
+      page
+        .locator("dl > div")
+        .filter({ has: page.getByRole("term").getByText(term, { exact: true }) });
+    await expect(async () => {
+      await page.reload();
+      await expect(total("Sent")).toContainText("1 person", { timeout: 1_000 });
+    }).toPass({ timeout: 30_000 });
+    await expect(total("Shown")).toContainText("1 person");
+    await expect(
+      page
+        .getByRole("region", { name: "Answers to question 1" })
+        .getByRole("row", { name: /^4 / })
+        .getByRole("cell"),
+    ).toHaveText(["", "1", "100%"]);
+    await expect(
+      page.getByRole("list", { name: "Answers to question 2, newest first" }),
+    ).toContainText("A darker mug");
   },
 );

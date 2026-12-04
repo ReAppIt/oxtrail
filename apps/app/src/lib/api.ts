@@ -79,6 +79,8 @@ export type Project = {
   autocapture_web_vitals_opt_in: boolean;
   /** `null`: all four metrics. */
   autocapture_web_vitals_allowed_metrics: ("LCP" | "CLS" | "FCP" | "INP")[] | null;
+  /** Remote config lists the running surveys only when this is true. */
+  surveys_opt_in: boolean;
 };
 
 export type RecordingRetention = "30d" | "90d" | "1y" | "5y";
@@ -322,6 +324,109 @@ export type LogRow = {
 
 export type LogsPage = { results: LogRow[]; hasMore: boolean; nextCursor: string | null };
 
+export type SurveyType = "popover" | "widget" | "api";
+
+export type QuestionType = "open" | "link" | "rating" | "single_choice" | "multiple_choice";
+
+/** A question as stored; fields the portal doesn't edit, such as `branching`, are kept as they are. */
+export type SurveyQuestion = {
+  id?: string;
+  type: QuestionType;
+  question: string;
+  description?: string | null;
+  optional?: boolean;
+  buttonText?: string;
+  choices?: string[];
+  /** The last choice takes typed text. */
+  hasOpenChoice?: boolean;
+  display?: "number" | "emoji";
+  scale?: number;
+  lowerBoundLabel?: string;
+  upperBoundLabel?: string;
+  link?: string | null;
+  isNpsQuestion?: boolean;
+  branching?: {
+    type: string;
+    index?: number;
+    responseValues?: Record<string, number | string>;
+  } | null;
+  [key: string]: unknown;
+};
+
+/** PostHog's survey display conditions; the SDKs read them. */
+export type SurveyConditions = {
+  url?: string;
+  urlMatchType?: string;
+  deviceTypes?: string[];
+  deviceTypesMatchType?: string;
+  seenSurveyWaitPeriodInDays?: number | null;
+  events?: { values?: { name: string; [key: string]: unknown }[]; repeatedActivation?: boolean };
+  [key: string]: unknown;
+};
+
+/** A survey as PostHog's `SurveySerializer` answers it, the fields the portal reads. */
+export type Survey = {
+  id: string;
+  name: string;
+  description: string;
+  type: SurveyType;
+  questions: SurveyQuestion[];
+  conditions: SurveyConditions | null;
+  appearance: Record<string, unknown> | null;
+  created_at: string;
+  created_by: UserBasic;
+  start_date: string | null;
+  end_date: string | null;
+  archived: boolean;
+  responses_limit: number | null;
+  enable_partial_responses: boolean | null;
+};
+
+export type SurveyEventStats = {
+  total_count: number;
+  total_count_only_seen: number;
+  unique_persons: number;
+  unique_persons_only_seen: number;
+  first_seen: string | null;
+  last_seen: string | null;
+};
+
+/** One answerable question's results; `distribution` counts each value or choice. */
+export type QuestionStats = {
+  question_id: string;
+  question_index: number;
+  question_text: string;
+  question_type: QuestionType;
+  response_count: number;
+  distribution: Record<string, number>;
+  average: number | null;
+};
+
+export type SurveyStats = {
+  /** Empty while nothing was recorded in the range. */
+  stats: Partial<Record<"survey shown" | "survey dismissed" | "survey sent", SurveyEventStats>>;
+  /** Percentages, rounded to two decimals. */
+  rates: {
+    response_rate: number;
+    dismissal_rate: number;
+    unique_users_response_rate: number;
+    unique_users_dismissal_rate: number;
+  };
+  start_date?: string;
+  end_date?: string;
+  per_question_stats?: QuestionStats[];
+};
+
+export type SurveyResponse = {
+  uuid: string;
+  distinct_id: string;
+  submitted_at: string;
+  outcome: "completed" | "dismissed" | "abandoned";
+  answers: { question_id: string; question_index: number; answer: string | string[] }[];
+};
+
+export type SurveyResponsePage = { results: SurveyResponse[]; has_more: boolean };
+
 /** The `OXTRAIL_GEOIP_DB` file in use. */
 export type GeoipDatabase = {
   database_type: string;
@@ -377,9 +482,49 @@ export const api = {
         | "logs_settings"
         | "autocapture_web_vitals_opt_in"
         | "autocapture_web_vitals_allowed_metrics"
+        | "surveys_opt_in"
       >
     >,
   ) => request<Project>("PATCH", `/api/projects/${id}/`, changes),
+  /** Newest first; `status` is `draft`, `running` or `complete`. */
+  surveys: (
+    project: string,
+    filters: { status?: string; archived?: string; search?: string; limit?: string },
+  ) => request<CountedPage<Survey>>("GET", `/api/projects/${project}/surveys/${query(filters)}`),
+  survey: (project: string, id: string) =>
+    request<Survey>("GET", `/api/projects/${project}/surveys/${id}/`),
+  createSurvey: (project: string, body: Record<string, unknown>) =>
+    request<Survey>("POST", `/api/projects/${project}/surveys/`, body),
+  updateSurvey: (project: string, id: string, body: Record<string, unknown>) =>
+    request<Survey>("PATCH", `/api/projects/${project}/surveys/${id}/`, body),
+  /** Deletes the survey and its stored answers. */
+  deleteSurvey: (project: string, id: string) =>
+    request<void>("DELETE", `/api/projects/${project}/surveys/${id}/`),
+  launchSurvey: (project: string, id: string) =>
+    request<Survey>("POST", `/api/projects/${project}/surveys/${id}/launch/`),
+  stopSurvey: (project: string, id: string) =>
+    request<Survey>("POST", `/api/projects/${project}/surveys/${id}/stop/`),
+  /** Submissions with a response, by survey id; surveys without one are left out. */
+  surveyResponseCounts: (project: string, ids: string[]) =>
+    request<Record<string, number>>(
+      "GET",
+      `/api/projects/${project}/surveys/responses_count/${query({ survey_ids: ids.join(",") })}`,
+    ),
+  surveyStats: (project: string, id: string, dateFrom?: string) =>
+    request<SurveyStats>(
+      "GET",
+      `/api/projects/${project}/surveys/${id}/stats/${query({ include_per_question_stats: "true", date_from: dateFrom })}`,
+    ),
+  /** One row per submission that answered `question_id`, newest first. */
+  surveyResponses: (
+    project: string,
+    id: string,
+    filters: { question_id: string; since?: string; limit: string; offset: string },
+  ) =>
+    request<SurveyResponsePage>(
+      "GET",
+      `/api/projects/${project}/surveys/${id}/responses/${query(filters)}`,
+    ),
   /** `events` and `console_log_filters` are JSON lists, as PostHog's list takes them. */
   recordings: (
     project: string,

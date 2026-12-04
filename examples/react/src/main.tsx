@@ -6,6 +6,8 @@ import posthog from "posthog-js";
 import "posthog-js/dist/lazy-recorder";
 // Web vitals' measuring, bundled too, for when the project's settings turn web vitals on.
 import "posthog-js/dist/web-vitals-with-attribution";
+// Surveys' renderer, bundled too, for when the project's settings turn surveys on.
+import "posthog-js/dist/surveys";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 

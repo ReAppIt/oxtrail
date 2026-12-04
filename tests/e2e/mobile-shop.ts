@@ -252,13 +252,17 @@ type Sent = {
 };
 
 /**
- * Oxtrail at `target` behind a proxy that answers every event batch 503 for `outageMs` from the first one, as a
- * server that can't be reached would. Its `delivered` URL answers "delivered" once Oxtrail has accepted a whole
- * run (`logs`: the SDK sends logs), else what it still waits for: the runner polls it before exiting.
+ * Oxtrail at `target` behind a proxy that answers every event batch 503 for `outageMs` from the first one, as an
+ * unreachable server would. Its `delivered` URL answers "delivered" once Oxtrail has accepted a run (`sends`: events
+ * by name; `logs`: the SDK sends logs), else what it still waits for: the runner polls it before exiting.
  */
 export async function unreachableAtFirst(
   target: string,
-  { logs = true, outageMs = 5_000 }: { logs?: boolean; outageMs?: number } = {},
+  {
+    logs = true,
+    outageMs = 5_000,
+    sends = SHOP_DELIVERY.events,
+  }: { logs?: boolean; outageMs?: number; sends?: Record<string, number> } = {},
 ) {
   const upstream = new URL(target);
   let downAt: number | undefined;
@@ -283,7 +287,7 @@ export async function unreachableAtFirst(
   const waitingFor = () => {
     const names = [...events.values()];
     const expected = [
-      ...Object.entries(SHOP_DELIVERY.events).map(([name, count]) => [name, names, count] as const),
+      ...Object.entries(sends).map(([name, count]) => [name, names, count] as const),
       ...(logs ? Object.entries(SHOP_DELIVERY.logs) : []).map(
         ([body, count]) => [body, lines, count] as const,
       ),
@@ -419,4 +423,31 @@ export async function expectCheckoutReports(page: Page) {
   }).toPass({ timeout: 60_000 });
   console.log(`the failed checkout's reports are in ${await issues.count()} issue(s)`);
   await issues.first().getByRole("link").click();
+}
+
+/**
+ * From a new project's settings page: turns surveys on, then creates and launches a popover of a rating (1 to 5)
+ * and an open question through the API. Returns its project id and survey id.
+ */
+export async function launchedSurvey(page: Page) {
+  const project = /\/project\/(\d+)\//.exec(page.url())?.[1] ?? "";
+  await page.getByRole("checkbox", { name: "Show surveys in your apps" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Saved." })).toBeVisible();
+  const created = await page.request.post(`/api/projects/${project}/surveys/`, {
+    data: {
+      name: "Mobile survey",
+      type: "popover",
+      questions: [
+        { type: "rating", question: "How was it?", display: "number", scale: 5 },
+        { type: "open", question: "What should we change?" },
+      ],
+    },
+  });
+  expect(created.ok()).toBe(true);
+  const { id } = (await created.json()) as { id: string };
+  const launched = await page.request.post(`/api/projects/${project}/surveys/${id}/launch/`, {
+    data: {},
+  });
+  expect(launched.ok()).toBe(true);
+  return { project, id };
 }
