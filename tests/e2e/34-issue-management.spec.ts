@@ -66,7 +66,9 @@ test("error issues: assign, resolve until the next release, reopen from a newer 
   await payment.getByRole("link").click();
   await expect(page.getByRole("region", { name: "Fingerprints" })).toBeVisible();
   const assignee = page.getByLabel("Assignee");
+  const assigned = page.waitForResponse((response) => response.url().endsWith("/assign/"));
   await assignee.selectOption({ label: admin.name });
+  expect((await assigned).ok()).toBe(true);
   await page.reload();
   await expect(assignee.locator("option:checked")).toHaveText(admin.name);
 
