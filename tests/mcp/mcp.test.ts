@@ -454,6 +454,9 @@ describe("queries", () => {
 });
 
 describe("error tracking", () => {
+  const auth = () => ({ authorization: `Bearer ${harness.seed.key}` });
+  const at = (path: string) => `${harness.oxtrail}/api/projects/${harness.seed.project}/${path}`;
+
   test("query-error-tracking-issues-list", () =>
     answers("query-error-tracking-issues-list", {}, "TypeError", harness.seed.issue));
   test("query-error-tracking-issue", () =>
@@ -468,6 +471,80 @@ describe("error tracking", () => {
       "resolved",
     );
     await answers("query-error-tracking-issues-list", { status: "resolved" }, harness.seed.issue);
+  });
+
+  test("error-tracking-issues-assign-partial-update", async () => {
+    const me = await (await fetch(`${harness.oxtrail}/api/users/@me/`, { headers: auth() })).json();
+    const assignee = { type: "user", id: me.id };
+    const assigned = await answers("error-tracking-issues-assign-partial-update", {
+      id: harness.seed.issue,
+      assignee,
+    });
+    expect(oxtrailSaid(assigned, /\/assign\/$/)).toEqual({ success: true });
+    await answers(
+      "query-error-tracking-issues-list",
+      { status: "all", assignee },
+      harness.seed.issue,
+    );
+    const unassigned = await answers("error-tracking-issues-assign-partial-update", {
+      id: harness.seed.issue,
+      assignee: null,
+    });
+    expect(oxtrailSaid(unassigned, /\/assign\/$/)).toEqual({ success: true });
+  });
+
+  test("error-tracking-issues-merge-create, then error-tracking-issues-split-create", async () => {
+    const project = await (await fetch(at(""), { headers: auth() })).json();
+    const exception = {
+      event: "$exception",
+      distinct_id: "bob",
+      properties: {
+        $exception_fingerprint: "mcp-split",
+        $exception_list: [{ type: "RangeError", value: "Invalid array length" }],
+      },
+    };
+    await fetch(`${harness.oxtrail}/batch/`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ api_key: project.api_token, batch: [exception] }),
+    });
+    let other: string | undefined;
+    for (let tries = 0; tries < 100 && !other; tries++) {
+      const found = await fetch(at("error_tracking/fingerprints/resolve/?fingerprint=mcp-split"), {
+        headers: auth(),
+      });
+      if (found.ok) other = (await found.json()).issue_id;
+      else await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    expect(other, "the second issue").toBeDefined();
+    const merged = await answers("error-tracking-issues-merge-create", {
+      id: harness.seed.issue,
+      ids: [other],
+    });
+    expect(oxtrailSaid(merged, /\/merge\/$/)).toEqual({ success: true });
+    const split = await answers("error-tracking-issues-split-create", {
+      id: harness.seed.issue,
+      fingerprints: [{ fingerprint: "mcp-split", name: "Split by MCP" }],
+    });
+    const { new_issue_ids } = oxtrailSaid(split, /\/split\/$/);
+    expect(new_issue_ids).toHaveLength(1);
+    await answers("query-error-tracking-issue", { issueId: new_issue_ids[0] }, "Split by MCP");
+  });
+
+  test("error-tracking-releases-list and error-tracking-releases-retrieve", async () => {
+    const created = await fetch(at("error_tracking/releases/"), {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: JSON.stringify({ project: "shop", version: "2.0.0" }),
+    });
+    const release = await created.json();
+    await answers("error-tracking-releases-list", {}, "2.0.0");
+    await answers("error-tracking-releases-retrieve", { id: release.id }, "shop");
+  });
+
+  test("error-tracking-issues-tag-definitions-retrieve", async () => {
+    const answer = await answers("error-tracking-issues-tag-definitions-retrieve", {});
+    expect(oxtrailSaid(answer, /\/tag_definitions\/$/)).toEqual({ results: [] });
   });
 
   test("error-tracking-symbol-sets-list", () =>
@@ -991,5 +1068,10 @@ describe("tools Oxtrail has no endpoint for", () => {
     });
     expect(answer.isError).toBe(true);
     expect(answer.text).toMatch("Oxtrail doesn't serve survey summaries yet.");
+  });
+  test("error-tracking-suppression-rules-list says Oxtrail doesn't serve them", async () => {
+    const answer = await call("error-tracking-suppression-rules-list");
+    expect(answer.isError).toBe(true);
+    expect(answer.text).toMatch("Oxtrail doesn't serve error tracking suppression rules yet.");
   });
 });

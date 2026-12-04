@@ -240,6 +240,18 @@ export type ErrorIssue = {
   status: IssueStatus;
   severity: string | null;
   first_seen: string | null;
+  /** A user of the organization, by their id. */
+  assignee: { id: string; type: "user" } | null;
+  /** How a resolved issue reopens: on any occurrence, or on one from a newer release. */
+  resolved_until: "next_occurrence" | "new_release" | null;
+};
+
+/** A fingerprint that groups exceptions into the issue. */
+export type IssueFingerprint = {
+  id: string;
+  fingerprint: string;
+  issue_id: string;
+  created_at: string;
 };
 
 export type ErrorIssueRow = ErrorIssue & {
@@ -647,6 +659,33 @@ export const api = {
     ),
   updateIssue: (project: string, id: string, body: Record<string, unknown>) =>
     request<ErrorIssue>("PATCH", `/api/projects/${project}/error_tracking/issues/${id}/`, body),
+  /** Assigns the issue to a user of the organization, or unassigns it with `null`. */
+  assignIssue: (project: string, id: string, user: string | null) =>
+    request<{ success: boolean }>(
+      "PATCH",
+      `/api/projects/${project}/error_tracking/issues/${id}/assign/`,
+      { assignee: user ? { type: "user", id: user } : null },
+    ),
+  /** Moves the fingerprints of `ids` to `target` and deletes those issues. */
+  mergeIssues: (project: string, target: string, ids: string[]) =>
+    request<{ success: boolean }>(
+      "POST",
+      `/api/projects/${project}/error_tracking/issues/${target}/merge/`,
+      { ids },
+    ),
+  /** Moves each fingerprint to a new issue of its own. */
+  splitIssue: (project: string, id: string, fingerprints: string[]) =>
+    request<{ success: boolean; new_issue_ids: string[] }>(
+      "POST",
+      `/api/projects/${project}/error_tracking/issues/${id}/split/`,
+      { fingerprints: fingerprints.map((fingerprint) => ({ fingerprint })) },
+    ),
+  /** The issue's fingerprints, first seen first. */
+  issueFingerprints: (project: string, issueId: string) =>
+    request<CountedPage<IssueFingerprint>>(
+      "GET",
+      `/api/projects/${project}/error_tracking/fingerprints/${query({ issue_id: issueId, limit: "100" })}`,
+    ),
   symbolSets: (project: string) =>
     request<CountedPage<SymbolSet>>(
       "GET",

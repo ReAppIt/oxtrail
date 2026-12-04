@@ -297,7 +297,7 @@ pub struct DashboardTile {
 
 /// An error-tracking issue: the errors that share its fingerprints.
 #[derive(Debug, toasty::Model)]
-#[index(project_id)]
+#[index(project_id, created_at_ms, id)]
 pub struct ErrorIssue {
     #[key]
     #[auto]
@@ -317,12 +317,31 @@ pub struct ErrorIssue {
 
     /// Unix time in milliseconds.
     pub created_at_ms: i64,
+
+    /// When it was last resolved, set only while it is; Unix time in milliseconds.
+    pub resolved_at_ms: Option<i64>,
+
+    /// What reopens it while resolved: `next_occurrence` or `new_release`; unset reads as `next_occurrence`.
+    pub resolved_until: Option<String>,
+
+    /// The newest release, by creation time, that an event of it came from while it was active.
+    pub latest_release_id: Option<uuid::Uuid>,
+    pub latest_release_created_at_ms: Option<i64>,
+
+    /// The earliest `first_seen_ms` of its fingerprints; unset when it has none.
+    pub first_seen_ms: Option<i64>,
 }
 
 /// Which issue a fingerprint belongs to; events find their issue through it.
 #[derive(Debug, toasty::Model)]
+#[allow(
+    clippy::duplicated_attributes,
+    reason = "two indexes, not one attribute twice"
+)]
 #[key(project_id, fingerprint)]
-#[index(issue_id)]
+#[index(project_id, issue_id)]
+#[index(project_id, first_seen_ms)]
+#[unique(project_id, id)]
 pub struct ErrorFingerprint {
     pub project_id: uuid::Uuid,
 
@@ -332,6 +351,24 @@ pub struct ErrorFingerprint {
 
     /// When the first event with it happened; Unix time in milliseconds.
     pub first_seen_ms: i64,
+
+    /// PostHog's fingerprint id; set on every row, the migration gave existing rows one.
+    pub id: Option<uuid::Uuid>,
+}
+
+/// The one user an issue is assigned to.
+#[derive(Debug, toasty::Model)]
+#[key(project_id, issue_id)]
+#[index(project_id, user_id)]
+pub struct ErrorIssueAssignment {
+    pub project_id: uuid::Uuid,
+
+    pub issue_id: uuid::Uuid,
+
+    pub user_id: uuid::Uuid,
+
+    /// Unix time in milliseconds.
+    pub created_at_ms: i64,
 }
 
 /// A release of a project's app, as PostHog's error tracking keeps it: a name and a version,

@@ -519,6 +519,28 @@ fn to_event(
             properties.insert(key.into(), json!(value));
         }
     }
+    // Sentry's `release` is `package@version+build`: it names the app's release where `contexts.app` doesn't.
+    if let Some(release) = text("/release")
+        && let Some((namespace, version)) = release.rsplit_once('@')
+        && !namespace.is_empty()
+        && !version.is_empty()
+    {
+        let (version, build) = match version.split_once('+') {
+            Some((version, build)) => (version, Some(build)),
+            None => (version, None),
+        };
+        for (key, value) in [
+            ("$app_namespace", Some(namespace)),
+            ("$app_version", Some(version)),
+            ("$app_build", build),
+        ] {
+            if let Some(value) = value
+                && !properties.contains_key(key)
+            {
+                properties.insert(key.into(), json!(value));
+            }
+        }
+    }
     if let Some(tags) = event.get("tags").filter(|tags| !tags.is_null()) {
         properties.insert("$sentry_tags".into(), tags.clone());
     }

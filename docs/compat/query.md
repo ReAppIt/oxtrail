@@ -373,6 +373,7 @@ queries, the events list, logs' `filterGroup` and the recordings list (`properti
 | Recordings `events` and `actions` together; event and group property filters; `session_ids`; `distinct_ids` | 32; 32; 1,000; 1,000 | [replay.md](replay.md) §4.1 |
 | Logs `severityLevels`; `serviceNames` | 1,000; 1,000 | [logs.md](logs.md) §2 |
 | Surveys: questions, choices, texts, a survey's size, surveys per project, result pages and ranges | see table | [surveys.md](surveys.md) §7 |
+| Error tracking: ids of a merge, split or bulk change, fingerprints, issue texts, the issue queries' filters, words and pages | see table | [errors.md](errors.md) §7 |
 
 A funnel's `time_to_convert` answer has at most 91 bins, and a web overview five numbers.
 

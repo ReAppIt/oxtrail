@@ -174,6 +174,7 @@ async fn remove_member(
             .delete()
             .exec(&mut tx)
             .await?;
+        crate::errors::issues::forget_user(&mut tx, id).await?;
         member.delete().exec(&mut tx).await?;
         tx.commit().await?;
         Ok::<_, toasty::Error>(Ok(()))

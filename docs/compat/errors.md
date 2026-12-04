@@ -45,8 +45,25 @@ PostHog's SDKs send `$exception` events with `$exception_list`: items `{type, va
   by its message (or `$issue_name` / `$issue_description`), with a severity from `$issue_severity` or from
   `$exception_level`: fatal or critical are critical, warnings medium, info and debug low, errors medium when
   handled and high when not.
-- A new event on a resolved issue makes it active again; events of a suppressed issue are dropped.
-- Events find their issue through their fingerprint when queried.
+- An issue is `active`, `resolved` or `suppressed`. Events of a suppressed issue are dropped. Resolving records
+  `resolved_at` and `resolved_until`: `next_occurrence` (the default) reopens it on any new event; `new_release`
+  reopens it only on an event from a release created after the issue's latest release, on an event without a
+  release, or when the issue has no latest release (PostHog's `_resolved_until_after` and cymbal's rule).
+- An event's release is the one named by `$release_id`, or the one whose hash is that of `$app_namespace` and
+  `$app_version` (`+$app_build`), as PostHog's CLI makes `hash_id`; Sentry's `release` (`package@version+build`)
+  fills `$app_*` where `contexts.app` doesn't. An active issue, or one the event reopens, takes the event's release
+  as its `latest_release` when that release was created later.
+- An issue is assigned to one user of the organization, by Oxtrail's user id (PostHog takes its integer user id or
+  a role; Oxtrail has no roles and refuses one as PostHog refuses a role of another organization). Removing a user
+  from the organization deletes their assignments.
+- A merge moves the sources' fingerprints to the target and deletes the sources and their assignments, in one
+  transaction. The target keeps the earliest `first_seen`; without an assignee it takes the sources' one assignee
+  when they have exactly one between them; a resolved target reopens when an active source would reopen it under the
+  rule above; a suppressed one stays suppressed; when it ends active, its latest release is the newest of all.
+- A split moves each listed fingerprint the issue has to a new active issue, named `name` or `Untitled issue`; the
+  issue's `first_seen` becomes the earliest of the fingerprints it keeps.
+- Events keep the `$exception_issue_id` they got at intake, as PostHog's stored property does; reads find an event's
+  issue through its fingerprint, so after a merge or split its occurrences count where its fingerprint is now.
 
 ## 3. Sentry SDKs
 
@@ -107,18 +124,50 @@ PostHog's SDKs send `$exception` events with `$exception_list`: items `{type, va
 
 ## 4. The API (`/api/projects/:id/error_tracking/…`, also under `/api/environments/`)
 
-| Call | Body | Answer |
+Refusals answer 400 `{"type": "validation_error", "code", "detail", "attr"}` as DRF does, an unknown issue 404
+`{"code": "not_found"}`, and another project's issues are unknown. Bounds are in §7.
+
+| Call | Body or query | Answer |
 |---|---|---|
-| `POST query/issues/` | `dateRange` (`-7d`), `status` (`active`, or `all`), `orderBy` (`occurrences`, `users`, `sessions`, `last_seen`, `first_seen`), `orderDirection`, `limit` (10, at most 100), `offset`, `volumeResolution` (0 to 200), `searchQuery` | `{results, hasMore, limit, offset, nextOffset}`; each issue with `last_seen`, `library`, `function` and `source` of its newest event (its newest matching event with `searchQuery`), and `aggregations` `{occurrences, users, sessions, volumeRange?, volume_buckets?}` |
-| `POST query/issue/` | `issueId`, `dateRange` | the issue with `impact`, `top_in_app_frame`, `trend` against the period before |
-| `POST query/issue_events/` | `issueId`, `dateRange`, `limit` (1, at most 20), `offset`, `orderDirection` | `{results: [{uuid, timestamp, distinct_id, properties}], hasMore}` |
-| `GET issues/:id/` | | `{id, name, description, status, severity, first_seen, assignee, cohort, external_issues}` |
-| `PATCH issues/:id/` | `status` (`active`, `resolved`, `suppressed`), `severity`, `name`, `description` | the issue |
+| `GET issues/` | `limit` (100), `offset` | `{count, next, previous, results}`, newest first |
+| `GET issues/exists/` | | `{exists}` |
+| `GET issues/values/` | `key` (`severity`, `name`, `issue_description`), `value` | `{results: [{name}], refreshing: false}`: up to 100 values containing `value`, drawn from the project's 10,000 newest issues; other keys none |
+| `GET issues/tag_definitions/` | | `{results: []}`, as PostHog while issue tags are off |
+| `PATCH issues/:id/tag/` | `key`, `applied` | 404 `Issue tags are off for this project.` once the body is valid |
+| `GET issues/:id/` | `fingerprint` | the issue: `{id, status, severity, name, description, first_seen, assignee, external_issues: [], cohort: null, resolved_at, resolved_until, latest_release}`; 308 `{issue_id}` when another issue has the fingerprint now |
+| `PATCH`, `PUT issues/:id/` | `status`, `resolved_until` (with `status` `resolved` only), `severity`, `name`, `description` | the issue; a number is taken as its text, as DRF does |
+| `PATCH issues/:id/assign/` | `assignee` `{type: "user", id}` or `null` | `{success: true}` |
+| `POST issues/:id/merge/` | `ids` | `{success}`: false when none of `ids` is another issue of the project |
+| `POST issues/:id/split/` | `fingerprints` `[{fingerprint, name?, description?}]` | `{success: true, new_issue_ids}`: fingerprints the issue doesn't have, and repeats, are skipped |
+| `POST issues/bulk/` | `action` (`set_status`, `assign`), `ids`, `status`, `resolved_until`, `assignee` | `{success: true}`; the project's issues among `ids` change in one transaction, others are skipped; PostHog's refusals in its order |
+| `GET fingerprints/` | `issue_id`, `limit`, `offset` | `{count, next, previous, results: [{id, fingerprint, issue_id, created_at}]}`, first seen first |
+| `GET fingerprints/:id/`, `GET fingerprints/resolve/?fingerprint=` | | one fingerprint |
+| `POST query/issues/` | below | `{results, hasMore, limit, offset, nextOffset}` |
+| `POST query/issue/` | `issueId`, `dateRange`, `includeSparkline`, `volumeResolution`, `includeBreakdown` | the issue with `last_seen`, `library`, `function`, `source`, `top_in_app_frame`, `impact`, `trend` against the period before, `first_release`, `latest_release`, `sparkline` when asked, `summary_status: "unavailable"` |
+| `POST query/issue_events/` | `issueId`, `dateRange`, `limit` (1), `offset`, `orderDirection`, `filterGroup` (event, person and group filters) | `{results: [{uuid, timestamp, distinct_id, properties}], hasMore, limit, offset}` |
 | releases, symbol sets, stack frames | §5, §6 | |
 
-Only issues with events in the range are listed. `searchQuery` words must all appear in the types, messages,
-sources, functions or `email`. `query/issue/` gives `latest_release` from the newest event's `$exception_release`
-(PostHog keeps it on the issue) and `first_release` as `null`.
+`query/issues/` takes the MCP tool's fields: `dateRange` (`-7d`), `status` (`active`; `archived`, `active`,
+`resolved`, `pending_release`, `suppressed` or `all`, where `archived` and `pending_release` match nothing),
+`assignee` `{type, id}` (a role matches nothing), `firstSeenAfter`, `searchQuery` (words or quoted phrases, each in
+the types, messages, sources, functions, `email` or the person's email), `filterGroup` (a list of event, person and
+group filters, and `error_tracking_issue` filters on `severity` with `exact`, `is_set` or `is_not_set`; HogQL is
+refused), `library`, `release` (an id, version or commit), `fingerprint`, `user` (in the person's email or the
+distinct ID), `personId`, `url` (in `$current_url`), `filePath` (in `$exception_sources`), `orderBy`
+(`occurrences`, `users`, `sessions`, `last_seen`, `first_seen`, `severity`), `orderDirection` (`DESC`), `limit`
+(10), `offset`, `volumeResolution` and `filterTestAccounts`. PostHog adds `user` and `filePath` to the search
+words; Oxtrail filters on them as the contract of the MCP tool says. Only issues with events in the range are
+listed; an issue's `last_seen`, `library`, `function` and `source` come from its newest event (its newest matching
+event when filtered), and `aggregations` gives `occurrences`, `users`, `sessions` and, with `volumeResolution`,
+`volumeRange` and `volume_buckets`. One statement reads the range's `$exception` events once, filters, counts
+occurrences, users and sessions, orders and pages in SQL; volume and the newest event are read for the page's issues
+alone. An event's fingerprint is in its properties, so a list costs one pass over the range's `$exception` events.
+
+`query/issue/` gives `first_release` from the issue's first event (looked for from a day before `first_seen`) and
+`latest_release` from its newest event in the range, in PostHog's `extract_release` shape `{version, project,
+timestamp, commit_id, branch, repo_name}`; `{}` when that event has no release and `null` when the issue has no event
+in the range. `includeSparkline` without `volumeResolution` gives 12 buckets. `includeBreakdown` is accepted and no
+`breakdown` is answered.
 
 ## 5. Releases and symbol sets (`/api/projects/:id/error_tracking/…`)
 
@@ -240,3 +289,30 @@ assigning, merging and splitting issues (`issues/:id/assign/`, `merge/`, `split/
 `latest_release` kept on the issue), `ErrorTrackingQuery` and `ErrorTrackingReleasesQuery` on `/query/`, the
 deprecated single-chunk upload endpoints, `GET stack_frames/` and `stack_frames/:id/`, and cleaning up sets by
 `last_used`.
+
+## 7. Limits
+
+Past a bound a request answers 400 with a `detail` naming the number and the bound; a page size past its bound is cut
+to it. Every bound is tested at its value and one past it in `tests/errors.rs`.
+
+| What | At most |
+|---|---|
+| `ids` of a merge or a bulk change; `fingerprints` of a split | 1,000 each |
+| A fingerprint (`?fingerprint=`, a split, the `fingerprint` filter, `fingerprints/resolve/`) | 1,024 bytes |
+| An issue's `name`; `description` | 1,000; 10,000 characters |
+| A page of `issues/` or `fingerprints/` (`limit`, 100 by default, cut) | 1,000 |
+| `issues/values/` `value`; values answered | 1,000 characters; 100 |
+| A tag `key` | 64 characters |
+| `query/issues/` `limit` | 100 |
+| `volumeResolution` | 200 |
+| `searchQuery` | 500 characters, 16 words |
+| `library` and `fingerprint` values | 100 each |
+| `release`; `user` | 500; 500 characters |
+| `url`; `filePath` | 1,000; 1,000 characters |
+| `dateRange` of `query/issues/`, `query/issue/` and `query/issue_events/` | 400 days |
+| `query/issue_events/` `limit` | 20 |
+| Pattern tests of a row: 6 for each search word, 2 for `user`, 1 each for `url` and `filePath`, and `filterGroup`'s | 100 ([query.md](query.md) §12) |
+| Property filters in `filterGroup`, their values | as [query.md](query.md) §12 |
+
+`issues/values/` reads at most the project's 10,000 newest issues, by the index on `created_at_ms`, and draws its 100
+values from them; a merge or a bulk change seeks each of its ids by key, 50 to a statement.

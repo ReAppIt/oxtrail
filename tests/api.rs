@@ -272,9 +272,9 @@ async fn projects_by_number_or_uuid_on_every_path() {
             "the execute sql MCP tool",
         ),
         (
-            Method::PATCH,
-            "/api/projects/1/error_tracking/issues/0b1f6f3a-0c51-4c7e-9b5e-2b8f8f8f8f8f/assign/",
-            "error tracking issues assign",
+            Method::GET,
+            "/api/projects/1/error_tracking/suppression_rules/",
+            "error tracking suppression rules",
         ),
         (
             Method::GET,
