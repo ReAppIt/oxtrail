@@ -9,7 +9,7 @@ const calls: object[] = [];
 
 /** The server's own lookups around a tool call: a 404 there only skips an optional hint. */
 const background =
-  /\/(integrations|business_knowledge\/sources\/availability|data_catalog\/metric_availability|mcp_server_installations\/available_tools)\//;
+  /\/(integrations|business_knowledge\/sources\/availability|data_catalog\/metric_availability|mcp_server_installations\/available_tools|releases\/flag_suggestions)\//;
 
 type Answer = { text: string; isError: boolean; exchanges: Exchange[] };
 
@@ -586,11 +586,268 @@ describe("groups", () => {
   });
 });
 
-describe("tools Oxtrail has no endpoint for", () => {
-  test("feature-flag-get-all says Oxtrail doesn't serve feature flags", async () => {
-    const answer = await call("feature-flag-get-all");
-    expect(answer.isError).toBe(true);
-    expect(answer.text).toMatch("posthog-error-detail");
-    expect(answer.text).toMatch("Oxtrail doesn't serve feature flags yet.");
+describe("feature flags", () => {
+  const checkout = {
+    key: "new-checkout",
+    name: "New checkout",
+    filters: {
+      groups: [
+        {
+          properties: [
+            { key: "email", type: "person", operator: "icontains", value: "@example.com" },
+          ],
+          rollout_percentage: 50,
+        },
+      ],
+    },
+    active: true,
+  };
+  const beta = {
+    key: "company-beta",
+    name: "Company beta",
+    filters: {
+      aggregation_group_type_index: 0,
+      groups: [
+        {
+          properties: [
+            { key: "plan", type: "group", group_type_index: 0, operator: "exact", value: ["pro"] },
+          ],
+          rollout_percentage: 100,
+        },
+      ],
+    },
+  };
+  const flags: Record<string, number> = {};
+  const flagPath = (key: string, action = "") =>
+    new RegExp(`/feature_flags/${flags[key]}/${action ? `${action}/` : ""}$`);
+  /** The group type a condition aggregates on, on the condition or the whole flag. */
+  const aggregation = (filters: {
+    aggregation_group_type_index?: number | null;
+    groups: object[];
+  }) =>
+    (filters.groups[0] as { aggregation_group_type_index?: number | null })
+      .aggregation_group_type_index ?? filters.aggregation_group_type_index;
+
+  test("create-feature-flag, whose follow-up lookup of releases 404s harmlessly", async () => {
+    for (const flag of [checkout, beta]) {
+      const answer = await answers("create-feature-flag", flag, flag.key);
+      const created = oxtrailSaid(answer, /\/feature_flags\/$/);
+      expect(created).toMatchObject({ key: flag.key, active: true, deleted: false, version: 1 });
+      flags[flag.key] = created.id;
+    }
   });
+
+  test("feature-flag-get-all", async () => {
+    await answers("feature-flag-get-all", {}, "new-checkout", "company-beta");
+    const answer = await answers("feature-flag-get-all", { search: "checkout" });
+    expect(oxtrailSaid(answer, /\/feature_flags\/\?/).results).toHaveLength(1);
+  });
+
+  test("feature-flag-get-definition", async () => {
+    const answer = await answers(
+      "feature-flag-get-definition",
+      { id: flags["new-checkout"] },
+      "New checkout",
+    );
+    expect(oxtrailSaid(answer, flagPath("new-checkout")).filters.groups[0].rollout_percentage).toBe(
+      50,
+    );
+  });
+
+  test("feature-flag-get-definition-by-key", async () => {
+    await answers("feature-flag-get-definition-by-key", { key: "company-beta" }, "Company beta");
+    const miss = await answers("feature-flag-get-definition-by-key", { key: "no-such-flag" });
+    expect(miss.text).toMatch(/found: false\nkey: no-such-flag/);
+    expect(miss.exchanges.map(({ path }) => path)).toEqual([
+      expect.stringMatching(/\/feature_flags\/\?.*key=no-such-flag/),
+      expect.stringMatching(/\/feature_flags\/\?.*archived=true/),
+    ]);
+  });
+
+  test("update-feature-flag keeps the group targeting the caller left out", async () => {
+    const answer = await answers("update-feature-flag", {
+      id: flags["company-beta"],
+      filters: {
+        groups: [
+          {
+            properties: [
+              {
+                key: "plan",
+                type: "group",
+                group_type_index: 0,
+                operator: "exact",
+                value: ["pro", "enterprise"],
+              },
+            ],
+            rollout_percentage: 50,
+          },
+        ],
+      },
+    });
+    expect(answer.exchanges.map(({ method }) => method)).toEqual(["GET", "PATCH"]);
+    const updated = JSON.parse(answer.exchanges[1].answer);
+    expect(aggregation(updated.filters)).toBe(0);
+    expect(updated.filters.groups[0]).toMatchObject({
+      rollout_percentage: 50,
+      properties: [{ value: ["pro", "enterprise"] }],
+    });
+    expect(updated.version).toBe(2);
+  });
+
+  test("update-feature-flag turns a group filter of another group type into guidance", async () => {
+    const answer = await call("update-feature-flag", {
+      id: flags["company-beta"],
+      filters: {
+        groups: [
+          {
+            aggregation_group_type_index: 0,
+            properties: [
+              {
+                key: "plan",
+                type: "group",
+                group_type_index: 1,
+                operator: "exact",
+                value: ["pro"],
+              },
+            ],
+            rollout_percentage: 100,
+          },
+        ],
+      },
+    });
+    expect(answer.isError).toBe(true);
+    expect(answer.text).toMatch("is on a different group type than its condition aggregates on");
+    expect(answer.exchanges.map(({ method }) => method)).toEqual(["GET", "PATCH"]);
+    expect(JSON.parse(answer.exchanges[1].answer)).toMatchObject({
+      type: "validation_error",
+      code: "cross_field.group_property_type_index_mismatch",
+      attr: "filters",
+    });
+  });
+
+  test("feature-flag-disable and feature-flag-enable", async () => {
+    const disabled = await answers("feature-flag-disable", { id: flags["new-checkout"] });
+    expect(oxtrailSaid(disabled, flagPath("new-checkout", "disable")).active).toBe(false);
+    const enabled = await answers("feature-flag-enable", { id: flags["new-checkout"] });
+    expect(oxtrailSaid(enabled, flagPath("new-checkout", "enable")).active).toBe(true);
+  });
+
+  test("feature-flag-roll-out-to-everyone", async () => {
+    const read = await answers("feature-flag-get-definition", { id: flags["new-checkout"] });
+    const { version } = oxtrailSaid(read, flagPath("new-checkout"));
+    const answer = await answers("feature-flag-roll-out-to-everyone", {
+      id: flags["new-checkout"],
+      version,
+    });
+    const rolled = oxtrailSaid(answer, flagPath("new-checkout", "roll_out_to_everyone"));
+    expect(rolled.filters.groups[0]).toMatchObject({ properties: [], rollout_percentage: 100 });
+    expect(rolled.version).toBe(version + 1);
+  });
+
+  test("feature-flag-set-release-condition-rollout", async () => {
+    const read = await answers("feature-flag-get-definition", { id: flags["company-beta"] });
+    const { version } = oxtrailSaid(read, flagPath("company-beta"));
+    const answer = await answers("feature-flag-set-release-condition-rollout", {
+      id: flags["company-beta"],
+      condition_index: 0,
+      rollout_percentage: 30,
+      version,
+    });
+    const changed = oxtrailSaid(answer, flagPath("company-beta", "set_release_condition_rollout"));
+    expect(changed.filters.groups[0].rollout_percentage).toBe(30);
+  });
+
+  test("feature-flag-archive and feature-flag-unarchive", async () => {
+    await answers("feature-flag-disable", { id: flags["company-beta"] });
+    const archived = await answers("feature-flag-archive", { id: flags["company-beta"] });
+    expect(oxtrailSaid(archived, flagPath("company-beta", "archive")).archived).toBe(true);
+    const unarchived = await answers("feature-flag-unarchive", { id: flags["company-beta"] });
+    expect(oxtrailSaid(unarchived, flagPath("company-beta", "unarchive")).archived).toBe(false);
+  });
+
+  test("feature-flags-dependent-flags-retrieve, -activity-retrieve and -bulk-keys-retrieve", async () => {
+    const dependents = await answers("feature-flags-dependent-flags-retrieve", {
+      id: flags["company-beta"],
+    });
+    expect(oxtrailSaid(dependents, /\/dependent_flags\/$/)).toEqual([]);
+    const activity = await answers("feature-flags-activity-retrieve", {
+      id: flags["company-beta"],
+    });
+    expect(oxtrailSaid(activity, /\/activity\//).results).toEqual([]);
+    const keys = await answers("feature-flags-bulk-keys-retrieve", {
+      ids: [flags["new-checkout"]],
+    });
+    expect(oxtrailSaid(keys, /\/bulk_keys\/$/).keys).toEqual({
+      [flags["new-checkout"]]: "new-checkout",
+    });
+  });
+
+  test("delete-feature-flag and feature-flag-restore", async () => {
+    const deleted = await answers("delete-feature-flag", { id: flags["company-beta"] });
+    expect(oxtrailSaid(deleted, flagPath("company-beta")).deleted).toBe(true);
+    const restored = await answers("feature-flag-restore", { id: flags["company-beta"] });
+    expect(oxtrailSaid(restored, flagPath("company-beta"))).toMatchObject({
+      key: "company-beta",
+      deleted: false,
+    });
+  });
+
+  test("feature-flag-rules-update gets PostHog's refusal of rules v2", async () => {
+    const answer = await call("feature-flag-rules-update", {
+      id: flags["new-checkout"],
+      version: 1,
+      filters: { version: 2, return_type: "boolean", default_value: false, rules: [] },
+    });
+    expect(answer.isError).toBe(true);
+    expect(answer.text).toMatch("filters.version is reserved. Remove it from the request.");
+  });
+
+  test("feature-flags-bulk-update-tags-create and feature-flags-bulk-delete-create", async () => {
+    const ids = [flags["new-checkout"], flags["company-beta"]];
+    const tagged = await answers("feature-flags-bulk-update-tags-create", {
+      ids,
+      action: "add",
+      tags: ["Beta"],
+    });
+    expect(oxtrailSaid(tagged, /\/bulk_update_tags\/$/).updated).toHaveLength(2);
+    const deleted = await answers("feature-flags-bulk-delete-create", { ids });
+    expect(oxtrailSaid(deleted, /\/bulk_delete\/$/).deleted).toHaveLength(2);
+  });
+});
+
+describe("tools Oxtrail has no endpoint for", () => {
+  const id = 1;
+  for (const [tool, args, feature] of [
+    ["feature-flag-get-version", { id, version_number: 1 }, "feature flags versions"],
+    [
+      "feature-flag-restore-version",
+      { id, version_number: 1, version: 1 },
+      "feature flags versions restore",
+    ],
+    ["feature-flags-status-retrieve", { id }, "feature flags status"],
+    [
+      "feature-flags-evaluation-reasons-retrieve",
+      { distinct_id: "alice" },
+      "feature flags evaluation reasons",
+    ],
+    ["feature-flags-my-flags-retrieve", {}, "feature flags my flags"],
+    [
+      "feature-flags-test-evaluation-create",
+      { id, distinct_id: "alice" },
+      "feature flags test evaluation",
+    ],
+    [
+      "feature-flags-user-blast-radius-create",
+      { condition: { properties: [], rollout_percentage: 100 } },
+      "feature flags user blast radius",
+    ],
+    ["scheduled-changes-list", {}, "scheduled changes"],
+  ] as const) {
+    test(`${tool} says Oxtrail doesn't serve ${feature}`, async () => {
+      const answer = await call(tool, args);
+      expect(answer.isError).toBe(true);
+      expect(answer.text).toMatch("posthog-error-detail");
+      expect(answer.text).toMatch(`Oxtrail doesn't serve ${feature} yet.`);
+    });
+  }
 });

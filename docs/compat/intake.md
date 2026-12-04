@@ -217,7 +217,8 @@ NaN/Infinity → null.
   "autocaptureExceptions": false, "isAuthenticated": false, "toolbarParams": {}, "config": {"enable_collect_everything": true}}`.
 - `GET`: the v2 shape plus `supportedCompression`, `config`, `toolbarParams`, `isAuthenticated`, `sessionRecording: false`.
 - `disable_flags: true`: empty `flags`, and `distinct_id` is not required.
-- A v2 entry, for later: `"k": {"key":"k","enabled":true,"variant":null,"reason":{"code":"condition_match",
+- A v2 entry (Oxtrail's answers with flags: [flags.md](flags.md) §2):
+  `"k": {"key":"k","enabled":true,"variant":null,"reason":{"code":"condition_match",
   "condition_index":0,"description":"..."},"metadata":{"id":1,"version":1,"description":null,"payload":null,
   "has_experiment":false}}`; `failed: true` only on failure; `quotaLimited`/`minimalFlagCalledEvents` only when set.
   The legacy value is the variant string, else `enabled`.
@@ -225,7 +226,8 @@ NaN/Infinity → null.
 **Errors.** No token → 401 `{"type":"authentication_error","code":"not_authenticated","detail":"No API token provided.
 ...","attr":null}`; unknown token → 401, same with `"code":"authentication_failed"`; missing `distinct_id` → 400 text
 `The distinct_id field is missing from the request. ...`; bad body or content type → 400 text `Failed to decode
-request: ...`; too large → 413.
+request: ...`; too large → 413. Oxtrail also answers 400 for a known-absent list of the wrong shape or over its bound
+([flags.md](flags.md) §7), and 503 when the body doesn't fit intake's memory budget (§8).
 
 **What the SDKs read.**
 - All read `flags`, else `featureFlags`/`featureFlagPayloads`; `errorsWhileComputingFlags` (true: merge into the
@@ -262,7 +264,7 @@ posthog-js `packages/browser-common/src/feature-flags.ts`, `packages/node/src/cl
  "errorTracking": {"autocaptureExceptions": false, "suppressionRules": []},
  "push": {"appIds": []}, "defaultIdentifiedOnly": true, "siteApps": []}
 ```
-Set `hasFeatureFlags: true` as soon as the project has an active flag.
+Oxtrail sets `hasFeatureFlags: true` while the project has an active flag ([flags.md](flags.md) §2).
 
 **`capturePerformance`** is PostHog's `{"network_timing", "web_vitals", "web_vitals_allowed_metrics"}` when either
 setting is on, else `false`. Oxtrail sends `{"network_timing": false, "web_vitals": true,
@@ -347,7 +349,8 @@ posthog-js `packages/browser/src/posthog-core.ts`, `packages/browser/src/extensi
   without its events being read, even when they are malformed (PostHog reads them first and answers 400).
 - A `{"api_key", "batch"}` wrapper, a Capture V1 body or batch item with a key repeated is refused (400): it is
   read without building it, and that reader refuses repeated fields. PostHog keeps the last.
-- No feature flags yet: `/flags` and `/decide` always answer "no flags", and remote config says `hasFeatureFlags: false`.
+- Feature flags are evaluated as PostHog evaluates them; where `/flags` and the flags API differ is in
+  [flags.md](flags.md) §6.
 - The client address stored on an event (`ip`) is the one the nearest trusted proxy appended to
   `X-Forwarded-For` (`OXTRAIL_TRUSTED_PROXIES`; by default one proxy, when the peer is on this machine or a
   private network), else the peer's. PostHog's capture takes the leftmost entry, which the sender writes.
@@ -363,6 +366,7 @@ has them; Oxtrail's own otherwise. An SDK sending as PostHog's SDKs do stays far
 | Legacy capture body | 20 MiB on the wire, 100 MiB decoded (gzip, base64 and lz-string alike) | 413 | PostHog: `BATCH_BODY_SIZE`, `EVENT_PAYLOAD_MAX_BYTES` (5 × it) |
 | One legacy event | 1 MiB of JSON as sent, checked before it's read; 1 MiB of properties once prepared, not counting what GeoIP (§9) adds | 413 for the request | PostHog: its Kafka message limit (`1000000`) |
 | Capture V1 body | 10 MiB on the wire, 50 MiB decoded | 413 `payload_too_large` | PostHog: `V1_MAX_COMPRESSED_BODY_BYTES`, `V1_MAX_DECOMPRESSED_BODY_BYTES` |
+| `/flags` and `/decide` body | 2 MiB on the wire, checked from `Content-Length` and while it arrives; 4 MiB decoded, counted in the budget below | 413 | PostHog: its flags service's body limits |
 | One Capture V1 event | 1 MiB of properties, not counting what GeoIP (§9) adds | stored with `{}` | Oxtrail |
 | Decoding | 2 to 4 requests (the cores) decode and read their events at once, off the threads that answer requests; the others wait | waits | Oxtrail (PostHog: an optional `CONCURRENCY_LIMIT`) |
 | In flight | 256 MiB, shared by every intake request: bodies as they arrive (one of more than 25 MiB is left to its route's 413), then what they decode to and the events made from them | 503, which the SDKs retry (V1: its JSON error) | Oxtrail |

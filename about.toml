@@ -30,6 +30,7 @@ aristo.clarify = { license = "MIT", git = [{ path = "LICENSE", checksum = "e581d
 aristo-macros.clarify = { license = "MIT", git = [{ path = "LICENSE", checksum = "e581d9bf9d912c35c1c4c975edd5bb696ef232e0e193fdcd518257b9dff41e55" }] }
 base64-simd.clarify = { license = "MIT", git = [{ path = "LICENSE", checksum = "71674605ec4c087fe9eb534e3e4f9e26eb2e4aabcd76a29fd156c6a844d44b3d" }] }
 vsimd.clarify = { license = "MIT", git = [{ path = "LICENSE", checksum = "71674605ec4c087fe9eb534e3e4f9e26eb2e4aabcd76a29fd156c6a844d44b3d" }] }
+dateparser.clarify = { license = "MIT", git = [{ path = "LICENSE", checksum = "30d78298e3c358c4c707ba00200d3715c2450c0296a8142ba56233f9bbacb2bf" }] }
 include_dir.clarify = { license = "MIT", git = [{ path = "LICENSE", checksum = "9369f62987b3a116111f2edfdc4cc72633e44ddc94d5d0c68659cf537b76a31f" }] }
 include_dir_macros.clarify = { license = "MIT", git = [{ path = "LICENSE", checksum = "9369f62987b3a116111f2edfdc4cc72633e44ddc94d5d0c68659cf537b76a31f" }] }
 opentelemetry.clarify = { license = "Apache-2.0", git = [{ path = "LICENSE", checksum = "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4" }] }

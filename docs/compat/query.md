@@ -165,6 +165,10 @@ alone), and `icontains` lowers its values once; both match exactly where the fil
   Other a value another shows; every row then has `breakdown_event_count`, and an Other row
   `breakdown_other_values_count`. `breakdown_hide_other_aggregation` drops a formula's Other rows; `hasMore` says one
   existed.
+- The dashboard's Trends page takes formulas too: written with the letters it shows beside the series, each with an
+  optional name, sent as `formulaNodes` and kept in the page's address and in a saved insight. It checks nothing
+  itself: a formula this server refuses shows the 400's message beside the formula last changed, and the last answer
+  stays on screen until the query is fixed.
 - Other `trendsFilter` fields are read for drawing only and accepted. Two that change numbers in PostHog are not
   implemented: the `Metric` display's `count` over the whole range (PostHog computes it as `BoldNumber` for formulas
   and for maths that don't add up; here it is the sum of `data`), and the `BoxPlot` and `SlopeGraph` displays, which
@@ -370,6 +374,8 @@ queries, the events list, logs' `filterGroup` and the recordings list (`properti
 | Logs `severityLevels`; `serviceNames` | 1,000; 1,000 | [logs.md](logs.md) §2 |
 
 A funnel's `time_to_convert` answer has at most 91 bins, and a web overview five numbers.
+
+Feature flags have their own bounds, at write time and on `/flags`: [flags.md](flags.md) §7.
 
 **One request's answers together.** A dashboard with `refresh`, `run_insights` and the insights list with `refresh`
 compute their insights one after another, and all the answers one request computes hold at most the numbers, rows

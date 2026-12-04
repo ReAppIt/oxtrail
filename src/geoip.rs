@@ -190,6 +190,45 @@ impl Database {
     }
 }
 
+/// The person properties PostHog's `/flags` adds from GeoIP, as strings.
+const FLAG_KEYS: [(&str, &str); 11] = [
+    ("city_name", "$geoip_city_name"),
+    ("country_name", "$geoip_country_name"),
+    ("country_code", "$geoip_country_code"),
+    ("continent_name", "$geoip_continent_name"),
+    ("continent_code", "$geoip_continent_code"),
+    ("postal_code", "$geoip_postal_code"),
+    ("time_zone", "$geoip_time_zone"),
+    ("subdivision_1_code", "$geoip_subdivision_1_code"),
+    ("subdivision_1_name", "$geoip_subdivision_1_name"),
+    ("subdivision_2_code", "$geoip_subdivision_2_code"),
+    ("subdivision_2_name", "$geoip_subdivision_2_name"),
+];
+
+impl Database {
+    /// PostHog's 11 `/flags` GeoIP properties of a public address, those the record has; none for others.
+    pub fn flag_properties(&self, client: Option<IpAddr>) -> Vec<(&'static str, String)> {
+        let Some(ip) = client.map(|ip| ip.to_canonical()).filter(|ip| public(*ip)) else {
+            return Vec::new();
+        };
+        let Ok(Some(city)) = self
+            .reader
+            .lookup(ip)
+            .and_then(|found| found.decode::<City>())
+        else {
+            return Vec::new();
+        };
+        let values: std::collections::HashMap<String, Value> = values(&city).into_iter().collect();
+        FLAG_KEYS
+            .iter()
+            .filter_map(|(field, key)| match values.get(*field) {
+                Some(Value::String(text)) => Some((*key, text.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
 /// The record's values by PostHog's key names, only those it has.
 fn values(city: &City) -> Vec<(String, Value)> {
     let text = |value: Option<&str>| value.map(|text| Value::String(text.to_owned()));

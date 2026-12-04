@@ -1,70 +1,47 @@
 import { Button } from "@oxtrail/ui/components/button";
+import { Checkbox } from "@oxtrail/ui/components/checkbox";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@oxtrail/ui/components/empty";
+import { Input } from "@oxtrail/ui/components/input";
 import { Label } from "@oxtrail/ui/components/label";
 import { NativeSelect, NativeSelectOption } from "@oxtrail/ui/components/native-select";
 import { Link, createFileRoute, useNavigate } from "@tanstack/react-router";
+import { CircleAlert } from "lucide-react";
+import { type KeyboardEvent, useState } from "react";
+import { flushSync } from "react-dom";
 
 import { TrendsResult } from "@/components/insight-result";
 import { SaveInsight } from "@/components/save-insight";
 import { MAX_LINES } from "@/components/trends-chart";
 import { ApiError, type TrendsResponse, api } from "@/lib/api";
 import { plural } from "@/lib/groups";
-import { type DateRange, RANGES, oneOf, rangeLabel } from "@/lib/insights";
+import {
+  type DateRange,
+  RANGES,
+  describeQuery,
+  oneOf,
+  rangeLabel,
+  trendsNames,
+} from "@/lib/insights";
+import {
+  type Formula,
+  INTERVALS,
+  MATHS,
+  MAX_SERIES,
+  type Series,
+  type TrendsSearch,
+  buildTrendsQuery,
+  changedFormula,
+  filledFormulas,
+  parseTrendsSearch,
+  sameFormulas,
+  seriesLetter,
+} from "@/lib/trends";
 
-const MATHS = [
-  ["total", "Total count"],
-  ["dau", "Unique users"],
-  ["weekly_active", "Weekly active users"],
-  ["monthly_active", "Monthly active users"],
-  ["unique_session", "Unique sessions"],
-  ["unique_group", "Unique groups"],
-] as const;
 const GROUP_MATH = "unique_group:";
-
-const INTERVALS = [
-  ["hour", "Hour"],
-  ["day", "Day"],
-  ["week", "Week"],
-  ["month", "Month"],
-] as const;
-
-const MAX_SERIES = 5;
-
-type Math = (typeof MATHS)[number][0];
-type Interval = (typeof INTERVALS)[number][0];
-/** `event` "" means all events; `group` is the group type index `unique_group` counts. */
-type Series = { event: string; math: Math; group?: number };
-type TrendsSearch = {
-  series: Series[];
-  range: DateRange;
-  interval: Interval;
-  breakdown?: string;
-};
-
-function parseSeries(value: unknown): Series[] {
-  const items = Array.isArray(value) ? value.slice(0, MAX_SERIES) : [];
-  const series = items
-    .filter((item): item is Record<string, unknown> => typeof item === "object" && item !== null)
-    .map((item): Series => {
-      const event = typeof item.event === "string" ? item.event : "";
-      const math = oneOf(MATHS, item.math, "total");
-      if (math !== "unique_group") return { event, math };
-      return typeof item.group === "number" && Number.isInteger(item.group)
-        ? { event, math, group: item.group }
-        : { event, math: "total" };
-    });
-  return series.length > 0 ? series : [{ event: "$pageview", math: "total" }];
-}
 
 export const Route = createFileRoute("/_app/project/$projectId/insights/trends")({
   head: () => ({ meta: [{ title: "Trends · Oxtrail" }] }),
-  validateSearch: (search: Record<string, unknown>): TrendsSearch => ({
-    series: parseSeries(search.series),
-    range: oneOf(RANGES, search.range, "-7d"),
-    interval: oneOf(INTERVALS, search.interval, "day"),
-    breakdown:
-      typeof search.breakdown === "string" && search.breakdown ? search.breakdown : undefined,
-  }),
+  validateSearch: parseTrendsSearch,
   loaderDeps: ({ search }) => search,
   loader: async ({ params, deps }) => {
     const [events, properties, dashboards, groupTypes] = await Promise.all([
@@ -94,32 +71,44 @@ export const Route = createFileRoute("/_app/project/$projectId/insights/trends")
 });
 
 function trendsQuery(search: TrendsSearch) {
-  return {
-    kind: "TrendsQuery",
-    series: search.series.map((series) => ({
-      kind: "EventsNode",
-      event: series.event || null,
-      math: series.math,
-      ...(series.math === "unique_group" ? { math_group_type_index: series.group } : {}),
-    })),
-    dateRange: { date_from: search.range },
-    interval: search.interval,
-    ...(search.breakdown
-      ? {
-          breakdownFilter: {
-            breakdowns: [{ property: search.breakdown, type: "event" }],
-            breakdown_limit: MAX_LINES - 1,
-          },
-        }
-      : {}),
-  };
+  return buildTrendsQuery(search, MAX_LINES - 1);
 }
 
 function Trends() {
   const { events, properties, dashboards, groupTypes, result, error } = Route.useLoaderData();
   const search = Route.useSearch();
+  const answeredSearch = Route.useLoaderDeps();
   const { projectId } = Route.useParams();
   const navigate = useNavigate({ from: Route.fullPath });
+
+  // The last answer and what it answered, kept on screen while a later query is refused.
+  const [shown, setShown] = useState(result ? { result, search: answeredSearch } : null);
+  // The formula row a refusal belongs beside: the formula last changed, until an answer comes.
+  const [blamed, setBlamed] = useState<{ index: number; formula: string }>();
+  if (result && result !== shown?.result) {
+    setShown({ result, search: answeredSearch });
+    setBlamed(undefined);
+  }
+
+  // Formulas as typed, blank rows included; the address holds the applied ones.
+  const applied = search.formulas ?? [];
+  const [drafts, setDrafts] = useState<Formula[]>(applied);
+  const [synced, setSynced] = useState(applied);
+  // What this page put in the address and the address doesn't show yet; anything else came from outside.
+  const [sent, setSent] = useState<Formula[][]>([]);
+  if (!sameFormulas(synced, applied)) {
+    setSynced(applied);
+    const reached = sent.findLastIndex((formulas) => sameFormulas(formulas, applied));
+    if (reached >= 0) {
+      setSent(sent.slice(reached + 1));
+    } else {
+      setSent([]);
+      if (!sameFormulas(drafts, applied)) {
+        setDrafts(applied);
+        setBlamed(undefined);
+      }
+    }
+  }
 
   /** Applies `change` to the latest search, so quick successive changes all count. */
   function update(
@@ -149,6 +138,45 @@ function Trends() {
     }));
   }
 
+  /** Puts the filled formulas of `next` in the address, which runs the query, if they changed. */
+  function applyFormulas(next: readonly Formula[]) {
+    if (sameFormulas(next, applied)) return;
+    const changed = changedFormula(next, applied);
+    if (changed !== undefined) {
+      setBlamed({ index: next.findIndex((draft) => draft.formula === changed), formula: changed });
+    }
+    const formulas = filledFormulas(next);
+    setSent([...sent, formulas]);
+    update({ formulas: formulas.length > 0 ? formulas : undefined });
+  }
+
+  function editFormula(index: number, change: Partial<Formula>) {
+    setDrafts(drafts.map((draft, at) => (at === index ? { ...draft, ...change } : draft)));
+  }
+
+  function applyOnEnter(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+    event.preventDefault();
+    applyFormulas(drafts);
+  }
+
+  function addFormula() {
+    flushSync(() => setDrafts([...drafts, { formula: "" }]));
+    document.getElementById(`formula-${drafts.length}`)?.focus();
+  }
+
+  function removeFormula(index: number) {
+    const next = drafts.filter((_, at) => at !== index);
+    flushSync(() => {
+      setDrafts(next);
+      if (blamed && blamed.index >= index) {
+        setBlamed(blamed.index === index ? undefined : { ...blamed, index: blamed.index - 1 });
+      }
+    });
+    applyFormulas(next);
+    document.getElementById("add-formula")?.focus();
+  }
+
   if (events.length === 0) {
     return (
       <Empty className="border">
@@ -166,7 +194,19 @@ function Trends() {
     );
   }
 
-  const eventNames = search.series.map((series) => series.event || "All events");
+  const refused =
+    error &&
+    blamed &&
+    drafts[blamed.index] !== undefined &&
+    applied.some((formula) => formula.formula === blamed.formula)
+      ? blamed.index
+      : -1;
+  const addFormulaButton = (
+    <Button id="add-formula" variant="outline" onClick={addFormula}>
+      Add formula
+    </Button>
+  );
+  const shownQuery = shown ? trendsQuery(shown.search) : null;
 
   return (
     <div className="grid gap-6">
@@ -175,7 +215,19 @@ function Trends() {
           Series
         </h2>
         {search.series.map((series, index) => (
-          <div key={index} className="flex flex-wrap items-end gap-3">
+          <div
+            key={index}
+            role="group"
+            aria-labelledby={`series-${index}`}
+            className="flex flex-wrap items-end gap-3"
+          >
+            <span
+              id={`series-${index}`}
+              className="grid size-8 place-items-center rounded-lg bg-muted text-sm font-medium"
+            >
+              <span className="sr-only">Series </span>
+              {seriesLetter(index)}
+            </span>
             <div className="grid gap-1">
               <Label htmlFor={`event-${index}`}>Event {index + 1}</Label>
               <NativeSelect
@@ -245,8 +297,8 @@ function Trends() {
             ) : null}
           </div>
         ))}
-        {search.series.length < MAX_SERIES ? (
-          <div>
+        <div className="flex flex-wrap gap-3">
+          {search.series.length < MAX_SERIES ? (
             <Button
               variant="outline"
               onClick={() =>
@@ -257,9 +309,75 @@ function Trends() {
             >
               Add series
             </Button>
-          </div>
-        ) : null}
+          ) : null}
+          {drafts.length === 0 ? addFormulaButton : null}
+        </div>
       </section>
+
+      {drafts.length > 0 ? (
+        <section aria-labelledby="formulas-heading" className="grid gap-3">
+          <div className="grid gap-1">
+            <h2 id="formulas-heading" className="text-sm font-medium">
+              Formulas
+            </h2>
+            <p id="formulas-hint" className="text-sm text-muted-foreground">
+              Arithmetic on the series' letters, such as (A + B) / 2. Each formula's rows replace
+              the series' rows. Press Enter or leave the field to apply.
+            </p>
+          </div>
+          {drafts.map((draft, index) => (
+            <div key={index} className="grid gap-1">
+              <div className="flex flex-wrap items-end gap-3">
+                <div className="grid gap-1">
+                  <Label htmlFor={`formula-${index}`}>Formula {index + 1}</Label>
+                  <Input
+                    id={`formula-${index}`}
+                    value={draft.formula}
+                    placeholder="A / B * 100"
+                    autoComplete="off"
+                    spellCheck={false}
+                    aria-invalid={index === refused ? true : undefined}
+                    aria-describedby={
+                      index === refused ? `formula-${index}-error formulas-hint` : "formulas-hint"
+                    }
+                    onChange={(change) => editFormula(index, { formula: change.target.value })}
+                    onBlur={() => applyFormulas(drafts)}
+                    onKeyDown={applyOnEnter}
+                    className="w-72"
+                  />
+                </div>
+                <div className="grid gap-1">
+                  <Label htmlFor={`formula-name-${index}`}>Name of formula {index + 1}</Label>
+                  <Input
+                    id={`formula-name-${index}`}
+                    value={draft.name ?? ""}
+                    placeholder="Optional"
+                    autoComplete="off"
+                    onChange={(change) => editFormula(index, { name: change.target.value })}
+                    onBlur={() => applyFormulas(drafts)}
+                    onKeyDown={applyOnEnter}
+                    className="w-56"
+                  />
+                </div>
+                <Button variant="outline" onClick={() => removeFormula(index)}>
+                  Remove formula {index + 1}
+                </Button>
+              </div>
+              {index === refused ? (
+                <p
+                  id={`formula-${index}-error`}
+                  role="alert"
+                  className="flex items-center gap-1 text-sm text-destructive"
+                >
+                  <CircleAlert aria-hidden className="size-4 shrink-0" />
+                  {error}
+                </p>
+              ) : null}
+            </div>
+          ))}
+          <div>{addFormulaButton}</div>
+        </section>
+      ) : null}
 
       <div className="flex flex-wrap items-end gap-3">
         <div className="grid gap-1">
@@ -310,9 +428,17 @@ function Trends() {
             ))}
           </NativeSelect>
         </div>
+        <div className="flex h-8 items-center gap-2">
+          <Checkbox
+            id="compare"
+            checked={search.compare ?? false}
+            onCheckedChange={(checked) => update({ compare: checked || undefined })}
+          />
+          <Label htmlFor="compare">Compare to the previous period</Label>
+        </div>
       </div>
 
-      {error ? (
+      {error && refused < 0 ? (
         <p
           role="alert"
           className="rounded-lg border border-destructive p-3 text-sm text-destructive"
@@ -321,18 +447,28 @@ function Trends() {
         </p>
       ) : null}
 
-      {result ? (
+      {shown && shownQuery ? (
         <section aria-labelledby="chart-heading" className="grid gap-3 rounded-lg border p-4">
           <div>
             <h2 id="chart-heading" className="font-medium">
-              {eventNames.join(", ")}
+              {describeQuery(shownQuery)}
             </h2>
             <p className="text-sm text-muted-foreground">
-              {rangeLabel(search.range)}, by {search.interval}
-              {search.breakdown ? `, by ${search.breakdown}` : ""}
+              {rangeLabel(shown.search.range)}, by {shown.search.interval}
+              {shown.search.breakdown ? `, by ${shown.search.breakdown}` : ""}
+              {shown.search.compare ? ", against the previous period" : ""}
             </p>
+            {result ? null : (
+              <p className="text-sm text-muted-foreground">
+                The last answer, until the query above is fixed.
+              </p>
+            )}
           </div>
-          <TrendsResult rows={result.results} names={eventNames} label="Trends" />
+          <TrendsResult
+            rows={shown.result.results}
+            names={trendsNames(shownQuery)}
+            label="Trends"
+          />
         </section>
       ) : null}
 

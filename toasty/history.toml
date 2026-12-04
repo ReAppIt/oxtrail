@@ -89,3 +89,8 @@ snapshot_name = "0016_snapshot.toml"
 id = 8381333796696545535
 name = "0017_web_views_by_screen.sql"
 snapshot_name = "0017_snapshot.toml"
+
+[[migrations]]
+id = 167937689238243463
+name = "0018_feature_flags.sql"
+snapshot_name = "0018_snapshot.toml"

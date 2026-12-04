@@ -43,6 +43,8 @@ pub struct AppState {
     pub geoip: crate::geoip::Geoip,
     /// The bounds on reads: `OXTRAIL_CONCURRENT_QUERIES` turns, and the slots of handlers' statements.
     pub reads: crate::db::Reads,
+    /// Each project's compiled feature flags, dropped after every flag write.
+    pub flags: crate::flags::store::Snapshots,
 }
 
 impl AppState {
@@ -53,6 +55,7 @@ impl AppState {
         Self {
             symbols: Symbols::new(db.clone(), scratch, symbols::DEFAULT_MAX_TOTAL_BYTES),
             tokens: ProjectTokens::new(db.clone()),
+            flags: crate::flags::store::Snapshots::new(db.clone()),
             db,
             events,
             allow_registration: false,
@@ -99,8 +102,10 @@ pub fn router(state: AppState) -> Router {
         .merge(dashboard)
         .layer(middleware::from_fn_with_state(state.clone(), bounded))
         .layer(catch_panics())
-        .with_state(state);
-    Router::new().fallback_service(app.map_request(api_path))
+        .with_state(state.clone());
+    Router::new()
+        .fallback_service(app.map_request(api_path))
+        .layer(middleware::from_fn_with_state(state, api::current_by_token))
 }
 
 /// Runs the request with its statements in the slots of [`crate::db::Reads`], and one budget for the answers of all

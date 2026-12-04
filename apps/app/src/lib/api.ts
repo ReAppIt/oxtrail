@@ -152,17 +152,19 @@ export type Definition = {
 /** PostHog's offset-paged lists, such as `event_definitions`. */
 export type OffsetPage<T> = { count: number; next: string | null; results: T[] };
 
-/** One row of a `TrendsQuery` answer: a series, or one breakdown value of it. */
+/** One row of a `TrendsQuery` answer: a series or a formula, or one breakdown value of it. */
 export type TrendsRow = {
-  data: number[];
+  /** A formula's number is null where it isn't finite; its row on a total display has no data. */
+  data: (number | null)[] | null;
   labels?: string[];
   days: string[];
-  count: number;
+  count: number | null;
   label: string;
   order: number;
   custom_name: string | null;
   breakdown_value?: string | string[];
-  aggregated_value?: number;
+  aggregated_value?: number | null;
+  compare_label?: "current" | "previous" | null;
 };
 
 export type TrendsResponse = {

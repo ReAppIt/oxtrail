@@ -10,9 +10,9 @@ and they work unchanged.
 
 > **Status:** early development. Events, persons, groups, trends, funnels, retention,
 > dashboards, web analytics, error issues (with source maps uploaded by PostHog's
-> CLI), logs and web session replay work, in the dashboard and through PostHog's API. Feature flags and surveys are not yet
-> there. Mobile replays are checked on devices in CI: Android, Flutter and React
-> Native on an emulator, iOS on a simulator.
+> CLI), logs and web session replay work, in the dashboard and through PostHog's API. Feature flags are served to
+> every SDK and through PostHog's API and MCP tools, without dashboard screens yet; surveys are not yet there.
+> Mobile replays are checked on devices in CI: Android, Flutter and React Native on an emulator, iOS on a simulator.
 
 Oxtrail is not affiliated with PostHog. It implements the API that PostHog's
 open-source SDKs speak; "PostHog" is a trademark of PostHog Inc.
@@ -218,8 +218,8 @@ old token stops working at once, in the SDKs and the Sentry DSN alike.
 | `/api/<number>/envelope/`, `/api/<number>/store/` | Errors from Sentry's SDKs, by DSN (other Sentry data is accepted and dropped) |
 | `/i/v1/logs`, `/v1/logs` | Logs over OTLP (protobuf or JSON): posthog-js and the native SDKs' `captureLog`, Convex's log stream, OpenTelemetry exporters |
 | `/s/` | Session recordings from posthog-js and the mobile SDKs |
-| `/flags/`, `/decide/` | Feature flags: always none for now |
-| `/array/<token>/config`, `/config.js` | Remote config: session recording and web vitals as the project sets them; no flags or surveys |
+| `/flags/`, `/decide/` | Feature flags, evaluated as PostHog evaluates them ([docs/compat/flags.md](docs/compat/flags.md)) |
+| `/array/<token>/config`, `/config.js` | Remote config: session recording and web vitals as the project sets them, and whether the project has flags; no surveys |
 | `/static/…` | posthog-js's lazy-loaded scripts: redirected to the same files on npm (jsDelivr), not hosted |
 | `/_health` | `ok` while the database is reachable; 503 when it isn't, or when no database connection comes free within 1 s |
 | Any other `GET` page | The UI |
@@ -267,22 +267,24 @@ need a session.
 | `.../error_tracking/releases/`, `.../symbol_sets/` and their uploads, `.../stack_frames/batch_get/` | Releases and source maps as PostHog's CLI uploads them, and resolved frames' source ([docs/compat/errors.md](docs/compat/errors.md#5-releases-and-symbol-sets-apiprojectsiderror_tracking)) |
 | `.../logs/query/`, `count/`, `count-ranges/`, `sparkline/`, `attributes/`, `values/`, `has_logs/` | Logs ([docs/compat/logs.md](docs/compat/logs.md)) |
 | `.../session_recordings/`, `.../:id/`, `snapshots/`, `console_logs/`, `bulk_delete/` | Session recordings, filtered by their session's events, persons and console logs ([docs/compat/replay.md](docs/compat/replay.md)) |
+| `.../feature_flags/` and its actions, `bulk_keys/`, `bulk_delete/`, `bulk_update_tags/` | Feature flags ([docs/compat/flags.md](docs/compat/flags.md)) |
 | `POST /api/projects/:id/query/` | PostHog's typed queries: trends, funnels, retention, web analytics and web vitals, and recordings ([docs/compat/query.md](docs/compat/query.md)) |
 
 A project's `id` is its number (1, 2, …), as PostHog's are, and the one in its Sentry DSN; its
 `uuid` stays too. Every `/api/projects/:id/` path takes either, or `@current` for the first
-project; every project path also answers under `/api/environments/:id/`, and every `/api/` path
-with or without its trailing slash, which PostHog's CLI leaves out. A path Oxtrail doesn't serve
-answers 404 with a `detail` saying what it doesn't serve yet, such as feature flags.
+project (with `?token=<project token>`, that token's project); every project path also answers
+under `/api/environments/:id/`, and every `/api/` path with or without its trailing slash, which
+PostHog's CLI leaves out. A path Oxtrail doesn't serve
+answers 404 with a `detail` saying what it doesn't serve yet, such as surveys.
 
 PostHog's MCP server, built from its source (`services/mcp`) with
 `POSTHOG_API_BASE_URL` set to Oxtrail's address and a personal API key, answers
 its organization, project (switching projects too), persons, groups, event and property
 definitions, `read-data-schema`, insights, dashboards, trends, funnels,
-retention, web analytics, error tracking, logs and session recordings tools;
+retention, web analytics, error tracking, logs, session recordings and feature flags tools;
 `tests/mcp` checks each against PostHog's own server (its group tools need a build
 from 2026-12-01 or later; an older one skips those checks). Its tools for what Oxtrail
-doesn't have yet, such as feature flags, tell the agent so.
+doesn't have yet, such as surveys, tell the agent so.
 
 ## Examples
 
@@ -362,6 +364,7 @@ vp install
 vp -C tests/sdk exec playwright install chromium
 cargo test --test sdk_node --test sdk_browser -- --ignored
 vp check                               # format, lint and types of the TypeScript
+vp -C apps/app test run                # the dashboard's own logic, under Vitest
 ```
 
 The portal checks (`tests/e2e`) start Oxtrail on a fresh database and drive

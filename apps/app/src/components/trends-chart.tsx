@@ -33,12 +33,19 @@ export function TrendsChart({ rows, names }: { rows: TrendsRow[]; names: string[
     shown.map((_, index) => [`s${index}`, { label: names[index], theme: SERIES_COLORS[index] }]),
   );
   const labels = shown[0]?.labels ?? [];
+  // A formula's null (not a finite number) stays null, a gap in its line.
   const points = labels.map((label, at) => ({
     label,
-    ...Object.fromEntries(shown.map((row, index) => [`s${index}`, row.data[at] ?? 0])),
+    ...Object.fromEntries(
+      shown.map((row, index) => [`s${index}`, row.data?.[at] === undefined ? 0 : row.data[at]]),
+    ),
   }));
   const dots = labels.length <= 31;
-  const top = Math.max(1, ...shown.flatMap((row) => row.data));
+  const values = shown.flatMap((row) => row.data ?? []).filter((value) => value !== null);
+  const top = Math.max(1, ...values);
+  const bottom = Math.min(0, ...values);
+  // Few whole counts get one tick each; formulas can go below zero or between whole numbers.
+  const few = bottom === 0 && top < 4 && values.every(Number.isInteger);
 
   return (
     <ChartContainer config={config} className="aspect-auto h-72 w-full">
@@ -49,9 +56,9 @@ export function TrendsChart({ rows, names }: { rows: TrendsRow[]; names: string[
           width={48}
           tickLine={false}
           axisLine={false}
-          allowDecimals={false}
-          domain={top < 4 ? [0, Math.ceil(top)] : [0, "auto"]}
-          tickCount={top < 4 ? Math.ceil(top) + 1 : 5}
+          allowDecimals={!values.every(Number.isInteger)}
+          domain={few ? [0, Math.ceil(top)] : [bottom < 0 ? "auto" : 0, "auto"]}
+          tickCount={few ? Math.ceil(top) + 1 : 5}
           tickFormatter={(value: number) => numberFormat.format(value)}
         />
         <ChartTooltip content={<ChartTooltipContent indicator="line" />} />

@@ -8,6 +8,7 @@ pub mod config;
 pub mod db;
 pub mod definitions;
 pub mod errors;
+pub mod flags;
 pub mod geoip;
 pub mod groups;
 pub mod http;
