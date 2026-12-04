@@ -106,7 +106,7 @@ pub async fn path_breakdown(
     if let Some(filters) = &web.properties
         && let Some(condition) = sql.condition(filters)?
     {
-        conditions.push(format!("({condition})"));
+        conditions.push(condition);
     }
     let person_join = if sql.person {
         " LEFT JOIN person_distinct_ids d ON d.project_id = e.project_id AND d.distinct_id = e.distinct_id \

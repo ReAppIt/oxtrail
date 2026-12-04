@@ -240,18 +240,27 @@ fn table_statement(
     let views = Views::new(project, query, span, true)?;
     let mut conditions = vec![views.conditions.clone()];
     conditions.extend(outer);
-    let sessions = if comparing || bounce {
-        if comparing {
-            conditions.push(views.started());
-        }
-        format!("{SESSION_BY_KEY}v.session_id")
+    if !comparing && !bounce {
+        let statement = format!(
+            "SELECT CAST({value} AS TEXT), CAST(count(DISTINCT {VIEW_ACTOR}) AS INTEGER), CAST(count(*) AS INTEGER), \
+             CAST(count(DISTINCT v.session_id) AS INTEGER), 0, 0 FROM web_views v{} WHERE {} GROUP BY 1",
+            views.joins,
+            conditions.join(" AND ")
+        );
+        return Ok((views.sql.binds, statement));
+    }
+    // Sessions join the views grouped first: joined per view, Turso builds a regex filter's set again for each row.
+    let started = if comparing {
+        format!(" WHERE {}", views.started())
     } else {
         String::new()
     };
-    let verdicts = verdict_columns(&views.started(), "v.session_id", bounce);
+    let verdicts = verdict_columns(&views.started(), "x.sid", bounce);
     let statement = format!(
-        "SELECT CAST({value} AS TEXT), CAST(count(DISTINCT {VIEW_ACTOR}) AS INTEGER), CAST(count(*) AS INTEGER), \
-         CAST(count(DISTINCT v.session_id) AS INTEGER){verdicts} FROM web_views v{sessions}{} WHERE {} GROUP BY 1",
+        "SELECT CAST(x.value AS TEXT), CAST(count(DISTINCT x.actor) AS INTEGER), CAST(total(x.views) AS INTEGER), \
+         CAST(count(DISTINCT x.sid) AS INTEGER){verdicts} FROM (SELECT {value} AS value, {VIEW_ACTOR} AS actor, \
+         v.session_id AS sid, count(*) AS views FROM web_views v{} WHERE {} GROUP BY 1, 2, 3) \
+         x{SESSION_BY_KEY}x.sid{started} GROUP BY 1",
         views.joins,
         conditions.join(" AND ")
     );
@@ -755,5 +764,66 @@ mod tests {
             steps.contains("index_web_sessions_by_project_id_and_start_ms"),
             "{steps}"
         );
+    }
+
+    /// A regex filter's set of matching values is built once and sought per row, in the overview and in the table
+    /// for every breakdown, comparing or not, with bounce or not: never scanned again for each view.
+    #[tokio::test]
+    async fn regex_sets_are_built_once() {
+        let db = crate::db::open("turso::memory:").await.unwrap();
+        let project = uuid::Uuid::now_v7();
+        let names = [
+            "Page",
+            "InitialPage",
+            "ExitPage",
+            "ScreenName",
+            "InitialReferringDomain",
+            "InitialUTMSource",
+            "InitialUTMMedium",
+            "InitialUTMCampaign",
+            "InitialUTMTerm",
+            "InitialUTMContent",
+            "Browser",
+            "OS",
+            "DeviceType",
+            "Country",
+            "Language",
+        ];
+        let others = [
+            json!([]),
+            json!([
+                { "key": "plan", "value": "pro", "operator": "exact", "type": "person" },
+                { "key": "coupon", "value": "x", "operator": "is_not", "type": "event" },
+                { "key": "$device_type", "value": "Mobile", "operator": "exact", "type": "event" },
+            ]),
+        ];
+        for (operator, others) in ["regex", "not_regex"]
+            .into_iter()
+            .flat_map(|op| others.iter().map(move |o| (op, o)))
+        {
+            let mut filters =
+                vec![json!({ "key": "$pathname", "value": "^/p/", "operator": operator })];
+            filters.extend(others.as_array().unwrap().iter().cloned());
+            let query = query(Value::Array(filters));
+            let mut statements = vec![overview_statement(project, &query, (0, 1)).unwrap()];
+            for name in names {
+                for (comparing, bounce) in
+                    [(false, false), (true, false), (false, true), (true, true)]
+                {
+                    statements.push(
+                        table_statement(project, &query, name, (0, 1), comparing, bounce).unwrap(),
+                    );
+                }
+            }
+            for (binds, statement) in statements {
+                assert!(statement.contains("EXISTS"), "{statement}");
+                let steps = binds.plan(&db, &statement).await.join("\n");
+                assert!(
+                    steps.contains("SEARCH m USING INDEX ephemeral_subquery"),
+                    "{statement}\n{steps}"
+                );
+                assert!(!steps.contains("SCAN m"), "{statement}\n{steps}");
+            }
+        }
     }
 }

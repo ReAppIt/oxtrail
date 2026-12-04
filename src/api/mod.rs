@@ -561,7 +561,7 @@ async fn list_events(
         .map(serde_json::from_str::<Value>)
     {
         None => Ok(None),
-        Some(Ok(properties)) => crate::query::filters::regex_budget([&properties])
+        Some(Ok(properties)) => crate::query::filters::filter_budget([&properties])
             .and_then(|()| filter.condition(&properties)),
         Some(Err(_)) => Err(crate::query::QueryError::new("Properties are unparsable!")),
     };
@@ -572,7 +572,7 @@ async fn list_events(
     let select = events_select(&filter.group_joins("e"));
     let mut terms = String::new();
     if let Some(condition) = condition {
-        terms += &format!(" AND ({condition})");
+        terms += &format!(" AND {condition}");
     }
     let mut binds = filter.binds;
     if let Some(event) = &filters.event {

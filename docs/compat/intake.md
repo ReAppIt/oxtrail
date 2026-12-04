@@ -68,6 +68,11 @@ routes. Valid: non-empty, ≤ 64 bytes, ASCII, no NUL, not `phx_` (personal key)
   NUL → U+FFFD. Over 200 chars → first 200.
 - `event` empty → 400. `uuid`: `""` counts as missing; a non-UUID → 400; missing → server UUIDv7 whose time is
   the computed event timestamp.
+- Deviation: a uuid names one event in all of Oxtrail. An event whose uuid is already stored, in any project, is
+  answered as stored and not stored again (on every route; its person and group changes still apply). PostHog keeps
+  events in a `ReplacingMergeTree` sorted by `(team_id, toDate(timestamp), event, cityHash64(distinct_id),
+  cityHash64(uuid))` (`posthog/models/event/sql.py`): copies alike in all five become one when ClickHouse merges them
+  (queries count both until then), and the same uuid in two projects is two events.
 
 **Timestamps.** `now` = receive time. `sent_at` = body `sent_at` (batch wrapper, ISO 8601), else query `_` or
 `sent_at` in integer ms (ignored unless after year 2020). `timestamp` parses leniently (RFC 3339, common formats,

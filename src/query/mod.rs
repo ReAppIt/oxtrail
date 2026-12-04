@@ -40,6 +40,44 @@ impl QueryError {
     }
 }
 
+/// The most numbers one answer holds: its rows times their buckets, compare periods and formula rows included.
+pub const MAX_ANSWER_CELLS: usize = 1_000_000;
+/// The most rows one answer has: trends and formula rows, retention cohort rows, or funnel step objects.
+pub const MAX_ANSWER_ROWS: usize = 100_000;
+/// The largest `breakdown_limit`; PostHog's editor offers 1 to 1000.
+pub const MAX_BREAKDOWN_LIMIT: usize = 10_000;
+
+/// Refuses an answer of more than [`MAX_ANSWER_CELLS`] numbers; `less` says how to ask for fewer.
+pub fn within_cells(cells: usize, less: &str) -> Result<(), QueryError> {
+    if cells > MAX_ANSWER_CELLS {
+        return Err(QueryError::new(format!(
+            "The answer would hold {cells} numbers; one answer can hold at most {MAX_ANSWER_CELLS}. {less}"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses an answer of more than [`MAX_ANSWER_ROWS`] rows; `less` says how to ask for fewer.
+pub fn within_rows(rows: usize, less: &str) -> Result<(), QueryError> {
+    if rows > MAX_ANSWER_ROWS {
+        return Err(QueryError::new(format!(
+            "The answer would have {rows} rows; one answer can have at most {MAX_ANSWER_ROWS}. {less}"
+        )));
+    }
+    Ok(())
+}
+
+/// `breakdown_limit`, or `default` without one; refused past [`MAX_BREAKDOWN_LIMIT`].
+pub fn breakdown_limit(limit: Option<usize>, default: usize) -> Result<usize, QueryError> {
+    let limit = limit.unwrap_or(default).max(1);
+    if limit > MAX_BREAKDOWN_LIMIT {
+        return Err(QueryError::new(format!(
+            "`breakdown_limit` is {limit}; it can be at most {MAX_BREAKDOWN_LIMIT}."
+        )));
+    }
+    Ok(limit)
+}
+
 pub enum Failure {
     Invalid(QueryError),
     Database(toasty::Error),
@@ -156,7 +194,7 @@ pub async fn run(
     project: uuid::Uuid,
     query: &Value,
 ) -> Result<Value, Failure> {
-    filters::regex_budget([query])?;
+    filters::filter_budget([query])?;
     let source = match query.get("kind").and_then(Value::as_str) {
         Some("InsightVizNode") => query
             .get("source")

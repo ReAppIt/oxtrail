@@ -11,24 +11,38 @@ use crate::api::rows::{Binds, escape_like};
 const MAX_REGEX_BYTES: usize = 1024;
 /// The most bytes of `regex` / `not_regex` patterns in all of one request's filters.
 const MAX_REQUEST_REGEX_BYTES: usize = 4096;
+/// The most values one property filter compares with.
+pub const MAX_FILTER_VALUES: usize = 100;
+/// The most property filters in all of one request's lists and groups.
+pub const MAX_FILTERS: usize = 200;
+/// The most values in all of one request's property filters.
+pub const MAX_REQUEST_VALUES: usize = 1_000;
+/// The deepest property groups (`{"type": "AND"|"OR", "values": [...]}`) nest.
+pub const MAX_GROUP_DEPTH: usize = 4;
+/// The most items in a list of IDs or names a request matches exactly, such as `session_ids`.
+pub const MAX_LIST_ITEMS: usize = 1_000;
 
-/// Refuses a request whose `regex` / `not_regex` filters, found anywhere in `request`, pass 1 KiB a
-/// pattern or 4 KiB together; pass all of one request's filters in one call.
-pub fn regex_budget<'a>(request: impl IntoIterator<Item = &'a Value>) -> Result<(), QueryError> {
+/// Refuses a request whose property filters, found anywhere in `request` (objects with a text `key`), pass
+/// [`MAX_FILTERS`], [`MAX_FILTER_VALUES`], [`MAX_REQUEST_VALUES`], or 1 KiB a regex and 4 KiB of regexes together;
+/// pass all of one request's filters in one call.
+pub fn filter_budget<'a>(request: impl IntoIterator<Item = &'a Value>) -> Result<(), QueryError> {
     let mut stack: Vec<&Value> = request.into_iter().collect();
-    let mut total = 0;
+    let (mut regex, mut filters, mut values) = (0, 0, 0);
     while let Some(value) = stack.pop() {
         match value {
             Value::Array(items) => stack.extend(items),
             Value::Object(object) => {
-                if let Some("regex" | "not_regex") = object.get("operator").and_then(Value::as_str)
-                {
-                    let key = object
-                        .get("key")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    for pattern in filter_texts(value) {
-                        total += regex_bytes(key, &pattern)?;
+                if let Some(key) = object.get("key").and_then(Value::as_str) {
+                    let texts = filter_texts(value);
+                    filters += 1;
+                    values += texts.len();
+                    within_values(key, texts.len())?;
+                    if let Some("regex" | "not_regex") =
+                        object.get("operator").and_then(Value::as_str)
+                    {
+                        for pattern in &texts {
+                            regex += regex_bytes(key, pattern)?;
+                        }
                     }
                 }
                 stack.extend(object.values());
@@ -36,12 +50,55 @@ pub fn regex_budget<'a>(request: impl IntoIterator<Item = &'a Value>) -> Result<
             _ => {}
         }
     }
-    if total > MAX_REQUEST_REGEX_BYTES {
+    if regex > MAX_REQUEST_REGEX_BYTES {
         return Err(QueryError::new(format!(
-            "The regex filters' patterns are {total} bytes in all; one request can have at most {MAX_REQUEST_REGEX_BYTES}."
+            "The regex filters' patterns are {regex} bytes in all; one request can have at most {MAX_REQUEST_REGEX_BYTES}."
+        )));
+    }
+    if filters > MAX_FILTERS {
+        return Err(QueryError::new(format!(
+            "The request has {filters} property filters; one request can have at most {MAX_FILTERS}."
+        )));
+    }
+    if values > MAX_REQUEST_VALUES {
+        return Err(QueryError::new(format!(
+            "The request's property filters compare with {values} values in all; one request can have at most \
+             {MAX_REQUEST_VALUES}."
         )));
     }
     Ok(())
+}
+
+fn within_values(key: &str, count: usize) -> Result<(), QueryError> {
+    if count > MAX_FILTER_VALUES {
+        return Err(QueryError::new(format!(
+            "The filter on {key:?} has {count} values; a filter can have at most {MAX_FILTER_VALUES}."
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses a list of IDs or names (`what`, such as `session_ids`) longer than [`MAX_LIST_ITEMS`].
+pub fn within_list(what: &str, count: usize) -> Result<(), QueryError> {
+    if count > MAX_LIST_ITEMS {
+        return Err(QueryError::new(format!(
+            "`{what}` has {count} items; it can have at most {MAX_LIST_ITEMS}."
+        )));
+    }
+    Ok(())
+}
+
+/// `parts` joined by `join` (` AND `, ` OR `, ` + `) as a balanced tree in brackets, so the expression's height grows
+/// with the logarithm of their number: Turso refuses an expression over 100 levels high.
+pub fn balanced(parts: &[String], join: &str) -> String {
+    match parts {
+        [] => String::new(),
+        [one] => one.clone(),
+        _ => {
+            let (left, right) = parts.split_at(parts.len() / 2);
+            format!("({}{join}{})", balanced(left, join), balanced(right, join))
+        }
+    }
 }
 
 /// A `regex` / `not_regex` pattern's length, refused over 1 KiB.
@@ -90,6 +147,8 @@ pub struct Sql {
     pub values_from: Option<(StoredColumn, String)>,
     /// A filter or breakdown reads `events e`.
     pub events: bool,
+    /// How many `values_from` sets the conditions so far test.
+    sets: usize,
 }
 
 impl Sql {
@@ -103,6 +162,7 @@ impl Sql {
             stored_filter: None,
             values_from: None,
             events: false,
+            sets: 0,
         }
     }
 
@@ -299,11 +359,22 @@ impl Sql {
         })
     }
 
-    /// `properties`: a list (all must match), or `{"type": "AND"|"OR", "values": [...]}` groups.
+    /// `properties`: a list (all must match), or `{"type": "AND"|"OR", "values": [...]}` groups nested at most
+    /// [`MAX_GROUP_DEPTH`] deep. The condition stands alone: it needs no brackets around it.
     pub fn condition(&mut self, filters: &Value) -> Result<Option<String>, QueryError> {
+        let sets = self.sets;
+        let condition = self.nested(filters, 0)?;
+        // One opaque term: past a few terms Turso guesses so few rows that it builds a set again for each row.
+        Ok(condition.map(|condition| match self.sets > sets {
+            true => format!("+({condition})"),
+            false => condition,
+        }))
+    }
+
+    fn nested(&mut self, filters: &Value, depth: usize) -> Result<Option<String>, QueryError> {
         match filters {
             Value::Null => Ok(None),
-            Value::Array(items) => self.combine(items, " AND "),
+            Value::Array(items) => self.combine(items, " AND ", depth),
             Value::Object(object) => match object.get("type").and_then(Value::as_str) {
                 Some(kind @ ("AND" | "OR")) => {
                     let items = object
@@ -311,7 +382,7 @@ impl Sql {
                         .and_then(Value::as_array)
                         .map(Vec::as_slice)
                         .unwrap_or_default();
-                    self.combine(items, if kind == "AND" { " AND " } else { " OR " })
+                    self.combine(items, if kind == "AND" { " AND " } else { " OR " }, depth)
                 }
                 _ => self.leaf(filters).map(Some),
             },
@@ -321,14 +392,24 @@ impl Sql {
         }
     }
 
-    fn combine(&mut self, items: &[Value], join: &str) -> Result<Option<String>, QueryError> {
+    fn combine(
+        &mut self,
+        items: &[Value],
+        join: &str,
+        depth: usize,
+    ) -> Result<Option<String>, QueryError> {
+        if depth >= MAX_GROUP_DEPTH {
+            return Err(QueryError::new(format!(
+                "Property groups nest more than {MAX_GROUP_DEPTH} deep; they can nest at most {MAX_GROUP_DEPTH}."
+            )));
+        }
         let mut parts = Vec::new();
         for item in items {
-            if let Some(part) = self.condition(item)? {
-                parts.push(format!("({part})"));
+            if let Some(part) = self.nested(item, depth + 1)? {
+                parts.push(part);
             }
         }
-        Ok((!parts.is_empty()).then(|| parts.join(join)))
+        Ok((!parts.is_empty()).then(|| balanced(&parts, join)))
     }
 
     fn leaf(&mut self, filter: &Value) -> Result<String, QueryError> {
@@ -345,6 +426,7 @@ impl Sql {
             .and_then(Value::as_str)
             .unwrap_or("exact");
         let mut texts = filter_texts(filter);
+        within_values(key, texts.len())?;
         // PostHog writes an empty list into its `ILIKE` pattern as `[]`.
         if matches!(operator, "icontains" | "not_icontains")
             && filter
@@ -407,6 +489,7 @@ impl Sql {
             }),
             "regex" | "not_regex" if values.is_some() => {
                 let (column, rows) = values.expect("checked above");
+                self.sets += 1;
                 let negated = operator == "not_regex";
                 self.each(&texts, if negated { " AND " } else { " OR " }, |binds, value| {
                     // Not `IN`: Turso scans the whole set for a NULL on every value it doesn't find.
@@ -502,7 +585,7 @@ impl Sql {
             .iter()
             .map(|text| part(&mut self.binds, text))
             .collect();
-        format!("({})", parts.join(join))
+        balanced(&parts, join)
     }
 }
 

@@ -39,8 +39,11 @@ enum ProjectCommand {
     List,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    oxtrail::runtime()?.block_on(start())
+}
+
+async fn start() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         // On stderr, so command output (a new project's token) stays clean on stdout. Plain text in
         // containers: log viewers show colour codes as noise.
