@@ -86,6 +86,26 @@ class Shop {
     await shareUser();
   }
 
+  /// Signs [userId] in on the pro plan, as [signIn] does; completes once posthog_flutter has their flags.
+  static Future<void> loadFlags(String userId) async {
+    await Posthog().identify(userId: userId, userProperties: {'plan': 'pro'});
+    await Posthog().reloadFeatureFlags();
+  }
+
+  /// Reports the flags tests/e2e/flags.ts makes as `flags_read`: new-checkout's state and payload, button-color's variant.
+  static Future<void> reportFlags() async {
+    final rollout = await Posthog().getFeatureFlagResult('new-checkout');
+    final variant = await Posthog().getFeatureFlagResult('button-color');
+    await Posthog().capture(
+      eventName: 'flags_read',
+      properties: {
+        'rollout': rollout?.enabled ?? false,
+        'variant': ?variant?.variant,
+        'payload': ?rollout?.payload,
+      },
+    );
+  }
+
   static Future<void> linkLoyaltyCard(String email) =>
       Posthog().alias(alias: 'loyalty-$email');
 

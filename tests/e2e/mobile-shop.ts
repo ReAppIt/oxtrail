@@ -21,8 +21,8 @@ export type ShopRun = {
   screens: Record<string, number>;
   /** The logs' `service.name`; unset when the SDK sends no logs. */
   service?: string;
-  /** When Oxtrail could be reached again, if the run began with it unreachable (see `unreachableAtFirst`). */
-  upAt?: number;
+  /** If the run began with Oxtrail unreachable: the proxy's `late()`, which must hold the first `add_to_cart`. */
+  late?: Map<string, number>;
 };
 
 /** Events the shop captures itself, how many in one run. */
@@ -110,10 +110,17 @@ export async function expectShop(page: Page, shop: ShopRun) {
 
   // Newest first: after sign-out a new anonymous user's; signed in, in the company; anonymous, then identified.
   const carts = await eventRows(page, "add_to_cart", SHOP_EVENTS.add_to_cart);
-  if (shop.upAt !== undefined) {
-    // Sent once Oxtrail could be reached again, listed when it was captured.
-    const shown = await carts.nth(2).locator("time").getAttribute("datetime");
-    expect(Date.parse(shown ?? "")).toBeLessThan(shop.upAt);
+  if (shop.late) {
+    // Captured while down, accepted at least HELD_MS later: listed, by Oxtrail's clock, over a second before it answered.
+    const first = carts.nth(2);
+    const id = (await first.getByRole("button").first().getAttribute("aria-controls")) ?? "";
+    const acceptedAt = shop.late.get(id.replace(/^event-/, ""));
+    expect(acceptedAt, "the first add_to_cart, captured while Oxtrail was down").toBeDefined();
+    const shown = Date.parse((await first.locator("time").getAttribute("datetime")) ?? "");
+    expect(shown).toBeLessThan((acceptedAt ?? Number.NaN) - 1_000);
+    console.log(
+      `first add_to_cart listed ${(acceptedAt ?? 0) - shown} ms before Oxtrail's Date of its acceptance`,
+    );
   }
   await expect(carts.nth(0).getByRole("link")).toHaveCount(0);
   await expect(carts.nth(1).getByRole("link", { name: email })).toBeVisible();
@@ -245,47 +252,70 @@ const SHOP_DELIVERY = {
   logs: { "Added to cart": 3, "Payment failed": 1, "Signed out": 1 },
 };
 
-/** A capture batch (V1 or `/batch`) or an OTLP/JSON log request, as far as delivery counts them. */
+/** A capture batch (V1 or `/batch`), an OTLP/JSON log request or a `/flags` body, as far as the proxy reads them. */
 type Sent = {
-  batch?: { uuid?: string; event?: string }[];
+  batch?: { uuid?: string; event?: string; properties?: Record<string, unknown> }[];
   resourceLogs?: { scopeLogs?: { logRecords?: { body?: { stringValue?: string } }[] }[] }[];
+  [field: string]: unknown;
 };
 
+/** How long Oxtrail stays unreachable after it first refuses an event, and after the runner first asks. */
+const HELD_MS = 4_000;
+
+/** A request body as JSON, gzipped or not; undefined when it is neither. */
+function parsed(encoding: string | undefined, body: Buffer) {
+  try {
+    return JSON.parse((encoding === "gzip" ? gunzipSync(body) : body).toString()) as Sent;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
- * Oxtrail at `target` behind a proxy that answers every event batch 503 for `outageMs` from the first one, as an
- * unreachable server would. Its `delivered` URL answers "delivered" once Oxtrail has accepted a run (`sends`: events
- * by name; `logs`: the SDK sends logs), else what it still waits for: the runner polls it before exiting.
+ * Oxtrail at `target` behind a proxy that answers event batches 503, as an unreachable server would, for `outageMs`
+ * from the first, and `HELD_MS` past any event's first refusal and the runner's first ask. `delivered` answers
+ * "delivered" once Oxtrail has accepted `sends` (events by name) and, with `logs`, the shop's log lines, else what
+ * it still waits for: a runner asks it once it has captured everything, and until delivered.
  */
-export async function unreachableAtFirst(
+export async function oxtrailProxy(
   target: string,
   {
-    logs = true,
-    outageMs = 5_000,
-    sends = SHOP_DELIVERY.events,
-  }: { logs?: boolean; outageMs?: number; sends?: Record<string, number> } = {},
+    logs = false,
+    outageMs = 0,
+    sends,
+  }: { logs?: boolean; outageMs?: number; sends: Record<string, number> },
 ) {
   const upstream = new URL(target);
   let downAt: number | undefined;
+  let heldUntil = 0;
+  let up = outageMs === 0;
+  let askedWhileDown = false;
   let refused = 0;
-  const events = new Map<string, string>();
+  const refusedIds = new Set<string>();
+  const late = new Map<string, number>();
+  const events = new Map<string, { event: string; properties: Record<string, unknown> }>();
+  const flags: { path: string; body: Sent | undefined }[] = [];
   const lines: string[] = [];
-  const accepted = (path: string, encoding: string | undefined, body: Buffer) => {
-    let sent: Sent;
-    try {
-      sent = JSON.parse((encoding === "gzip" ? gunzipSync(body) : body).toString()) as Sent;
-    } catch {
-      return;
+  const down = (now: number) => {
+    up ||= downAt !== undefined && now - downAt >= outageMs && now >= heldUntil;
+    return !up;
+  };
+  const accepted = (path: string, sent: Sent | undefined, answeredAt: number) => {
+    for (const { uuid, event, properties = {} } of sent?.batch ?? []) {
+      if (!uuid || !event) continue;
+      events.set(uuid, { event, properties });
+      // Captured before it was refused, or before the runner asked, which it does once it has captured everything.
+      if ((refusedIds.has(uuid) || askedWhileDown) && !late.has(uuid)) late.set(uuid, answeredAt);
     }
-    for (const { uuid, event } of sent.batch ?? []) if (uuid && event) events.set(uuid, event);
     if (!path.startsWith("/i/v1/logs")) return;
-    for (const resource of sent.resourceLogs ?? []) {
+    for (const resource of sent?.resourceLogs ?? []) {
       for (const scope of resource.scopeLogs ?? []) {
         for (const record of scope.logRecords ?? []) lines.push(record.body?.stringValue ?? "");
       }
     }
   };
   const waitingFor = () => {
-    const names = [...events.values()];
+    const names = [...events.values()].map(({ event }) => event);
     const expected = [
       ...Object.entries(sends).map(([name, count]) => [name, names, count] as const),
       ...(logs ? Object.entries(SHOP_DELIVERY.logs) : []).map(
@@ -301,24 +331,36 @@ export async function unreachableAtFirst(
   const server = createServer((incoming, answer) => {
     const path = incoming.url ?? "";
     if (path === "/e2e/delivered") {
+      const now = Date.now();
+      if (!askedWhileDown && down(now)) {
+        askedWhileDown = true;
+        heldUntil = Math.max(heldUntil, now + HELD_MS);
+      }
       const waiting = waitingFor();
       answer.writeHead(200, { "Content-Type": "text/plain" });
       answer.end(waiting ? `Oxtrail has accepted ${waiting}` : "delivered");
       return;
     }
-    const batch = /^\/(i\/v1\/analytics\/events|batch|e|capture)\b/.test(path);
-    if (batch && (downAt === undefined || Date.now() - downAt < outageMs)) {
-      downAt ??= Date.now();
-      refused += 1;
-      incoming.resume();
-      answer.writeHead(503, { "Content-Type": "text/plain", "Retry-After": "1" });
-      answer.end("transient error, please retry");
-      return;
-    }
     const body: Buffer[] = [];
     incoming.on("data", (chunk: Buffer) => body.push(chunk));
     incoming.on("end", () => {
-      const sent = Buffer.concat(body);
+      const raw = Buffer.concat(body);
+      const sent = parsed(incoming.headers["content-encoding"], raw);
+      if (/^\/(flags|decide)\b/.test(path)) flags.push({ path, body: sent });
+      const batch = /^\/(i\/v1\/analytics\/events|batch|e|capture)\b/.test(path);
+      const now = Date.now();
+      if (batch && down(now)) {
+        downAt ??= now;
+        refused += 1;
+        for (const { uuid } of sent?.batch ?? []) {
+          if (!uuid || refusedIds.has(uuid)) continue;
+          refusedIds.add(uuid);
+          heldUntil = Math.max(heldUntil, now + HELD_MS);
+        }
+        answer.writeHead(503, { "Content-Type": "text/plain", "Retry-After": "1" });
+        answer.end("transient error, please retry");
+        return;
+      }
       const forwarded = request(
         {
           host: upstream.hostname,
@@ -329,13 +371,14 @@ export async function unreachableAtFirst(
         },
         (response) => {
           const status = response.statusCode ?? 502;
-          if (status < 300) accepted(path, incoming.headers["content-encoding"], sent);
+          // Oxtrail's own clock: the second it answered, as its `Date` header says.
+          if (status < 300) accepted(path, sent, Date.parse(response.headers.date ?? ""));
           answer.writeHead(status, response.headers);
           response.pipe(answer);
         },
       );
       forwarded.on("error", () => answer.destroy());
-      forwarded.end(sent);
+      forwarded.end(raw);
     });
   });
   await new Promise<void>((listening) => server.listen(0, "127.0.0.1", listening));
@@ -343,15 +386,33 @@ export async function unreachableAtFirst(
   return {
     url,
     delivered: `${url}/e2e/delivered`,
-    /** When batches began to go through again, once one was refused. */
-    upAt: () => (downAt === undefined ? undefined : downAt + outageMs),
     refused: () => refused,
+    /** Events captured while Oxtrail was down and accepted after, by uuid: Oxtrail's `Date` when it accepted each. */
+    late: () => new Map(late),
+    /** The `/flags` and `/decide` requests the SDK made, with their bodies. */
+    flags: () => [...flags],
+    /** The properties of each event named `event` that Oxtrail accepted, in the order they came. */
+    sent: (event: string) =>
+      [...events.values()].filter((one) => one.event === event).map((one) => one.properties),
     close: () =>
       new Promise<void>((closed) => {
         server.closeAllConnections();
         server.close(() => closed());
       }),
   };
+}
+
+/** `oxtrailProxy` for a shop run: down at first, at least 5 s; delivered once the shop's events and logs are. */
+export function unreachableAtFirst(
+  target: string,
+  options: Partial<Parameters<typeof oxtrailProxy>[1]> = {},
+) {
+  return oxtrailProxy(target, {
+    logs: true,
+    outageMs: 5_000,
+    sends: SHOP_DELIVERY.events,
+    ...options,
+  });
 }
 
 /**

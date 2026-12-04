@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { type APIRequestContext, expect } from "@playwright/test";
 
 import { createProject, signIn, test } from "./admin.ts";
+import { expectFlagsReachApp } from "./flags.ts";
 import { expectShop, tab, unreachableAtFirst } from "./mobile-shop.ts";
 
 test.skip(process.platform !== "darwin", "posthog-ios runs on macOS: this runs in CI's macOS job");
@@ -166,7 +167,7 @@ test("posthog-ios and sentry-cocoa: the shop's events, person, group, screens, l
     sendsNull: false,
     screens: { Cart: 1 },
     service: "ios-shop",
-    upAt: oxtrail.upAt(),
+    late: oxtrail.late(),
   });
 
   // With the dSYM both reports resolve to the same frames: one issue, one user (errors.md §1).
@@ -199,4 +200,25 @@ test("posthog-ios and sentry-cocoa: the shop's events, person, group, screens, l
     },
   );
   expect(lines.sort()).toEqual(["posthog-ios Shop.swift:97", "sentry.cocoa Shop.swift:98"]);
+});
+
+test("posthog-ios: flags made in the portal reach the app, and one turned off there goes off", async ({
+  page,
+  baseURL,
+}) => {
+  test.setTimeout(600_000); // `swift build` links flags-runner, and builds the package when the shop's run didn't
+  await signIn(page);
+  const build = { cwd: example, maxBuffer: 64 * 1024 * 1024, timeout: 540_000 };
+  await exec("swift", ["build", "--package-path", ".", "--product", "flags-runner"], build);
+  await expectFlagsReachApp(page, baseURL ?? "", {
+    name: "iOS",
+    property: "plan",
+    value: "pro",
+    run: async (env) => {
+      await exec("swift", ["run", "--package-path", ".", "flags-runner"], {
+        ...build,
+        env: { ...process.env, ...env },
+      });
+    },
+  });
 });

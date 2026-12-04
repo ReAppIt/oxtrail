@@ -54,6 +54,8 @@ const SHOP_EVENTS = {
     await tap("Add to cart");
     await screen.findByText("3 in your cart.");
 
+    // The e2e proxy at OXTRAIL_DELIVERED keeps Oxtrail unreachable until the shop has captured everything.
+    if (process.env.OXTRAIL_DELIVERED) await fetch(process.env.OXTRAIL_DELIVERED);
     // Settles once the queue is sent, after the SDK's own retries; rejects when it gave up on a batch.
     await client.flush().catch((error: unknown) => errors.push(String(error)));
     const missing = Object.entries(SHOP_EVENTS)

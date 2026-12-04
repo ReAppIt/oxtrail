@@ -1,8 +1,12 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { expect } from "@playwright/test";
 
 import { createProject, signIn, waitForEvent, test } from "./admin.ts";
+import { expectFlagsReachApp } from "./flags.ts";
+
+const example = fileURLToPath(new URL("../../examples/node/", import.meta.url));
 
 test("posthog-node's events and person show in the dashboard", async ({ page, baseURL }) => {
   await signIn(page);
@@ -11,7 +15,7 @@ test("posthog-node's events and person show in the dashboard", async ({ page, ba
   // examples/node sends with the official SDK, as an app would.
   const run = Date.now().toString(36);
   execFileSync(process.execPath, ["send.ts"], {
-    cwd: fileURLToPath(new URL("../../examples/node/", import.meta.url)),
+    cwd: example,
     env: { ...process.env, OXTRAIL_HOST: baseURL, OXTRAIL_TOKEN: token, RUN_ID: run },
     stdio: "pipe",
   });
@@ -29,4 +33,23 @@ test("posthog-node's events and person show in the dashboard", async ({ page, ba
   await page.getByRole("link", { name: email }).first().click();
   await expect(page.getByRole("heading", { name: email })).toBeVisible();
   await expect(page.getByText(user, { exact: true })).toBeVisible();
+});
+
+test("posthog-node: flags made in the portal come from /flags, and one turned off there goes off", async ({
+  page,
+  baseURL,
+}) => {
+  test.setTimeout(180_000); // the writer stores events in batches
+  await signIn(page);
+  await expectFlagsReachApp(page, baseURL ?? "", {
+    name: "Node",
+    property: "plan",
+    value: "pro",
+    run: async (env) => {
+      await promisify(execFile)(process.execPath, ["flags.ts"], {
+        cwd: example,
+        env: { ...process.env, ...env },
+      });
+    },
+  });
 });

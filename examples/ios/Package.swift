@@ -1,6 +1,6 @@
 // swift-tools-version:6.0
 // posthog-ios and sentry-cocoa, unchanged. ShopFeatures is what the example shop does: App/Shop.xcodeproj is the
-// iPhone app around it, and shop-runner runs it on macOS without a simulator.
+// iPhone app around it, and shop-runner and flags-runner run it on macOS without a simulator.
 import PackageDescription
 
 let package = Package(
@@ -20,5 +20,6 @@ let package = Package(
             ]
         ),
         .executableTarget(name: "shop-runner", dependencies: ["ShopFeatures"]),
+        .executableTarget(name: "flags-runner", dependencies: ["ShopFeatures"]),
     ]
 )

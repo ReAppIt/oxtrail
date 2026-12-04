@@ -110,6 +110,22 @@ public enum Shop {
         shareUser()
     }
 
+    /// Signs `userId` in on the pro plan, as `signIn` does, and calls `loaded` once posthog-ios has their flags.
+    public static func loadFlags(userId: String, loaded: @escaping @Sendable () -> Void) {
+        PostHogSDK.shared.identify(userId, userProperties: ["plan": "pro"])
+        PostHogSDK.shared.reloadFeatureFlags { _ in loaded() }
+    }
+
+    /// Reports the flags tests/e2e/flags.ts makes as `flags_read`: new-checkout's state and payload, button-color's variant.
+    public static func reportFlags() {
+        let rollout = PostHogSDK.shared.getFeatureFlagResult("new-checkout")
+        let variant = PostHogSDK.shared.getFeatureFlagResult("button-color")
+        var properties: [String: Any] = ["rollout": rollout?.enabled ?? false]
+        properties["variant"] = variant?.variant
+        properties["payload"] = rollout?.payload
+        PostHogSDK.shared.capture("flags_read", properties: properties)
+    }
+
     public static func linkLoyaltyCard(email: String) {
         PostHogSDK.shared.alias("loyalty-\(email)")
     }

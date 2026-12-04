@@ -26,7 +26,12 @@ export async function signIn(page: Page) {
   await page.goto("/login");
   await page.getByLabel("Email").fill(admin.email);
   await page.getByLabel("Password").fill(admin.password);
+  // Argon2 answers as slowly as the host is busy: wait for the answer, then for the page.
+  const answered = page.waitForResponse((response) => response.url().endsWith("/api/login"), {
+    timeout: 60_000,
+  });
   await page.getByRole("button", { name: "Sign in" }).click();
+  expect((await answered).ok()).toBe(true);
   await expect(page.getByRole("banner")).toContainText(admin.name);
 }
 
