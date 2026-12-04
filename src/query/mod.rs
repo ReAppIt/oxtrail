@@ -83,7 +83,16 @@ pub enum Failure {
     Database(toasty::Error),
     /// Web analytics is being rebuilt from stored events; the percent of them read so far.
     Rebuilding(u8),
+    /// No turn among the heavy reads came free within [`crate::db::READ_WAIT`].
+    Busy,
 }
+
+/// Seconds a client waits before asking again when too many queries run, as PostHog answers.
+pub const BUSY_RETRY_SECONDS: u64 = 5;
+
+/// PostHog's text for a query over its concurrency limit, with what DRF adds for `Retry-After`.
+pub const BUSY_DETAIL: &str = "Too many queries are running right now — please try again in a moment. \
+    Expected available in 5 seconds.";
 
 /// Seconds a client waits before asking again while web analytics is being rebuilt.
 pub const REBUILDING_RETRY_SECONDS: u64 = 10;
@@ -106,6 +115,12 @@ impl From<QueryError> for Failure {
 impl From<toasty::Error> for Failure {
     fn from(error: toasty::Error) -> Self {
         Self::Database(error)
+    }
+}
+
+impl From<crate::db::Busy> for Failure {
+    fn from(_: crate::db::Busy) -> Self {
+        Self::Busy
     }
 }
 
@@ -133,6 +148,20 @@ impl IntoResponse for Failure {
                     "type": "server_error",
                     "code": "web_analytics_rebuilding",
                     "detail": Self::rebuilding_detail(percent),
+                    "attr": null,
+                })),
+            )
+                .into_response(),
+            Self::Busy => (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(
+                    axum::http::header::RETRY_AFTER,
+                    BUSY_RETRY_SECONDS.to_string(),
+                )],
+                Json(json!({
+                    "type": "throttled_error",
+                    "code": "throttled",
+                    "detail": BUSY_DETAIL,
                     "attr": null,
                 })),
             )
@@ -170,7 +199,15 @@ async fn query(
     let Some(query) = body.get("query") else {
         return Failure::from(QueryError::new("The body needs a `query`.")).into_response();
     };
-    match run(&state.db, state.events.web(), project.id, query).await {
+    match run(
+        &state.db,
+        &state.reads,
+        state.events.web(),
+        project.id,
+        query,
+    )
+    .await
+    {
         Ok(response) => Json(response).into_response(),
         Err(failure) => failure.into_response(),
     }
@@ -188,8 +225,10 @@ pub struct Answer {
 }
 
 /// Runs one query in PostHog's response envelope; a valid web analytics query answers 503 while `web_fill` runs.
+/// Every kind but recordings takes a turn of `reads` before its statements run.
 pub async fn run(
     db: &toasty::Db,
+    reads: &crate::db::Reads,
     web_fill: &crate::web::Fill,
     project: uuid::Uuid,
     query: &Value,
@@ -204,17 +243,39 @@ pub async fn run(
     let now = ZonedDateTime::now().with_time_zone(jiff::tz::TimeZone::UTC);
     let kind = source.get("kind").and_then(Value::as_str);
     let answer = match kind {
-        Some("TrendsQuery") => trends::run(db, web_fill, project, &parse(source)?, &now).await?,
-        Some("FunnelsQuery") => funnels::run(db, web_fill, project, &parse(source)?, &now).await?,
-        Some("RetentionQuery") => retention::run(db, project, &parse(source)?, &now).await?,
+        Some("TrendsQuery") => {
+            let query = parse(source)?;
+            reads
+                .run(trends::run(db, web_fill, project, &query, &now))
+                .await??
+        }
+        Some("FunnelsQuery") => {
+            let query = parse(source)?;
+            reads
+                .run(funnels::run(db, web_fill, project, &query, &now))
+                .await??
+        }
+        Some("RetentionQuery") => {
+            let query = parse(source)?;
+            reads
+                .run(retention::run(db, project, &query, &now))
+                .await??
+        }
         Some("WebOverviewQuery") => {
-            web::overview(db, web_fill, project, &parse(source)?, &now).await?
+            let query = parse(source)?;
+            reads
+                .run(web::overview(db, web_fill, project, &query, &now))
+                .await??
         }
         Some("WebStatsTableQuery") => {
-            web::stats(db, web_fill, project, &parse(source)?, &now).await?
+            let query = parse(source)?;
+            reads
+                .run(web::stats(db, web_fill, project, &query, &now))
+                .await??
         }
         Some("WebVitalsPathBreakdownQuery") => {
-            web_vitals::path_breakdown(db, project, source, &now).await?
+            let breakdown = web_vitals::PathBreakdown::new(project, source, &now)?;
+            reads.run(breakdown.run(db)).await??
         }
         // PostHog runs its `source` and answers with that TrendsQuery's response.
         Some("WebVitalsQuery") => {
@@ -222,7 +283,10 @@ pub async fn run(
                 .get("source")
                 .filter(|inner| inner.get("kind") == Some(&json!("TrendsQuery")))
                 .ok_or_else(|| QueryError::new("A WebVitalsQuery needs a TrendsQuery `source`."))?;
-            let answer = trends::run(db, web_fill, project, &parse(trends)?, &now).await?;
+            let query = parse(trends)?;
+            let answer = reads
+                .run(trends::run(db, web_fill, project, &query, &now))
+                .await??;
             return Ok(envelope(project, trends, answer, &now));
         }
         Some("RecordingsQuery") => {

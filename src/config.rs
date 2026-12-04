@@ -22,6 +22,8 @@ pub struct Config {
     pub symbol_sets_max_bytes: u64,
     /// `OXTRAIL_GEOIP_DB`: a MaxMind-format `.mmdb` file events get `$geoip_*` properties from.
     pub geoip_db: Option<PathBuf>,
+    /// `OXTRAIL_CONCURRENT_QUERIES`: insight queries run at once; unset, [`crate::db::default_concurrent_queries`].
+    pub concurrent_queries: Option<usize>,
 }
 
 impl Config {
@@ -56,6 +58,19 @@ impl Config {
         let geoip_db = std::env::var_os("OXTRAIL_GEOIP_DB")
             .filter(|path| !path.is_empty())
             .map(PathBuf::from);
+        let concurrent_queries = match std::env::var("OXTRAIL_CONCURRENT_QUERIES") {
+            Ok(count) if !count.trim().is_empty() => Some(
+                count
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|count| (1..=1024).contains(count))
+                    .with_context(|| {
+                        format!("OXTRAIL_CONCURRENT_QUERIES is {count:?}; use a whole number from 1 to 1024")
+                    })?,
+            ),
+            _ => None,
+        };
         Ok(Self {
             listen,
             data_dir,
@@ -64,6 +79,7 @@ impl Config {
             proxies,
             symbol_sets_max_bytes,
             geoip_db,
+            concurrent_queries,
         })
     }
 

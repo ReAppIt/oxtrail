@@ -1,5 +1,7 @@
 use std::borrow::Cow;
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use toasty::db::{Capability, ConnectContext, Driver};
@@ -95,6 +97,180 @@ async fn number_projects(db: &toasty::Db) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Runs `work` on a task of its own, so a statement keeps its pooled connection, and the caller's read turn,
+/// until it ends even if the caller is dropped; a panic in it resumes in the caller.
+pub async fn detached<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) -> T {
+    let turn = TURN.try_with(ReadTurn::clone).ok();
+    let task = tokio::spawn(async move {
+        let _turn = turn;
+        work.await
+    });
+    match task.await {
+        Ok(value) => value,
+        Err(error) => match error.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(error) => panic!("a statement's task was cancelled: {error}"),
+        },
+    }
+}
+
+/// Runs one statement of a request [`detached`], holding one of the request's slots ([`Reads::bound`]) when it
+/// has them; it waits in order for the slot, and a caller dropped while it waits leaves the line.
+pub async fn statement<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) -> T {
+    let slot = match SLOTS.try_with(Arc::clone) {
+        Ok(slots) => Some(
+            slots
+                .acquire_owned()
+                .await
+                .expect("the semaphore is never closed"),
+        ),
+        Err(_) => None,
+    };
+    detached(async move {
+        let _slot = slot;
+        work.await
+    })
+    .await
+}
+
+/// How long a heavy read waits in line for a turn before it is refused.
+pub const READ_WAIT: Duration = Duration::from_secs(30);
+
+/// Memory the default bound gives each heavy read.
+const READ_MEMORY: u64 = 1 << 30;
+
+/// The default of `OXTRAIL_CONCURRENT_QUERIES`: half the cores, at most one per GiB of `memory`, at least 1.
+pub fn default_concurrent_queries(cores: usize, memory: Option<u64>) -> usize {
+    let by_memory = memory.map_or(usize::MAX, |bytes| (bytes / READ_MEMORY) as usize);
+    (cores / 2).min(by_memory).max(1)
+}
+
+/// The bytes this process may use: its cgroup's limit or the machine's memory, whichever is less.
+fn memory() -> Option<u64> {
+    let read = |path: &str| std::fs::read_to_string(path).ok();
+    let limit = read("/sys/fs/cgroup/memory.max")
+        .or_else(|| read("/sys/fs/cgroup/memory/memory.limit_in_bytes"))
+        .and_then(|text| text.trim().parse::<u64>().ok());
+    let total = read("/proc/meminfo").and_then(|text| {
+        let line = text.lines().find(|line| line.starts_with("MemTotal:"))?;
+        let kib = line.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+        Some(kib * 1024)
+    });
+    match (limit, total) {
+        (Some(limit), Some(total)) => Some(limit.min(total)),
+        (limit, total) => limit.or(total),
+    }
+}
+
+/// The bounds on reads: `size` heavy reads in turns at once, the rest waiting in order for at most `wait`;
+/// and `statements` statements of requests at once, the rest waiting in order.
+#[derive(Clone, Debug)]
+pub struct Reads {
+    turns: Arc<Semaphore>,
+    size: usize,
+    wait: Duration,
+    slots: Arc<Semaphore>,
+    statements: usize,
+}
+
+/// No turn came free within the wait.
+#[derive(Debug)]
+pub struct Busy;
+
+/// A heavy read's turn; each statement it starts holds a clone, so the turn ends with the last of them.
+#[derive(Clone)]
+struct ReadTurn {
+    _permit: Arc<OwnedSemaphorePermit>,
+}
+
+tokio::task_local! {
+    static TURN: ReadTurn;
+    static SLOTS: Arc<Semaphore>;
+}
+
+impl Reads {
+    pub fn new(size: usize, statements: usize, wait: Duration) -> Self {
+        let (size, statements) = (size.max(1), statements.max(1));
+        Self {
+            turns: Arc::new(Semaphore::new(size)),
+            size,
+            wait,
+            slots: Arc::new(Semaphore::new(statements)),
+            statements,
+        }
+    }
+
+    /// `size` turns, unset [`default_concurrent_queries`]; a statement slot per core, half of Toasty's pool of
+    /// two connections per core, so the other half stays free for requests that are light by construction.
+    pub fn for_this_machine(size: Option<usize>) -> Self {
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let size = size.unwrap_or_else(|| default_concurrent_queries(cores, memory()));
+        Self::new(size, cores, READ_WAIT)
+    }
+
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    pub fn statements(&self) -> usize {
+        self.statements
+    }
+
+    /// Turns taken, by reads still running and by abandoned reads whose statement still runs.
+    pub fn taken(&self) -> usize {
+        self.size - self.turns.available_permits()
+    }
+
+    /// Statement slots taken, abandoned statements that still run included.
+    pub fn slots_taken(&self) -> usize {
+        self.statements - self.slots.available_permits()
+    }
+
+    /// Runs `read` in a turn, after the reads that came first; a read already in a turn goes on in it.
+    pub async fn run<F: Future>(&self, read: F) -> Result<F::Output, Busy> {
+        if TURN.try_with(|_| ()).is_ok() {
+            return Ok(read.await);
+        }
+        let permit = tokio::time::timeout(self.wait, self.turns.clone().acquire_owned())
+            .await
+            .map_err(|_| Busy)?
+            .expect("the semaphore is never closed");
+        let turn = ReadTurn {
+            _permit: Arc::new(permit),
+        };
+        Ok(TURN.scope(turn, read).await)
+    }
+
+    /// Runs a request's `handler` so that each [`statement`] it runs takes one of the slots.
+    pub async fn bound<F: Future>(&self, handler: F) -> F::Output {
+        SLOTS.scope(self.slots.clone(), handler).await
+    }
+}
+
+/// Runs `statement` on this thread once the runtime worker has handed its other tasks to a new thread, so no
+/// statement ever holds a worker; on a current-thread runtime it runs in place.
+async fn off_worker<T>(statement: impl Future<Output = T>) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) if runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| runtime.block_on(statement))
+        }
+        _ => statement.await,
+    }
+}
+
+/// Runs a statement that holds the write turn in place and every other one [`off_worker`]: one connection holds the
+/// turn at a time, so statements in place hold one worker at most, and only on a runtime with another.
+async fn run_statement<T>(holds_turn: bool, statement: impl Future<Output = T>) -> T {
+    let spare_worker = tokio::runtime::Handle::try_current().is_ok_and(|runtime| {
+        runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+            && runtime.metrics().num_workers() > 1
+    });
+    match holds_turn && spare_worker {
+        true => statement.await,
+        false => off_worker(statement).await,
+    }
+}
+
 /// Turso fails a second writer at once with "database is locked", and its busy timeout spins a
 /// core while it waits; so this process's writes take turns here, each waiting asynchronously.
 #[derive(Debug)]
@@ -131,7 +307,7 @@ impl<D: Driver> Driver for OneWriter<D> {
 }
 
 /// A connection that holds the write turn from `BEGIN` to `COMMIT` or `ROLLBACK`, and for each
-/// write outside a transaction.
+/// write outside a transaction; it runs its statements with [`run_statement`].
 #[derive(Debug)]
 struct Gated {
     inner: Box<dyn Connection>,
@@ -179,22 +355,22 @@ impl Connection for Gated {
                 if !read_only && self.held.is_none() =>
             {
                 let turn = wait(&self.turn).await;
-                let result = self.inner.exec(schema, op).await;
+                let result = run_statement(true, self.inner.exec(schema, op)).await;
                 if result.is_ok() {
                     self.held = Some(turn);
                 }
                 result
             }
             Operation::Transaction(Transaction::Commit | Transaction::Rollback) => {
-                let result = self.inner.exec(schema, op).await;
+                let result = run_statement(self.held.is_some(), self.inner.exec(schema, op)).await;
                 self.held = None;
                 result
             }
             _ if self.held.is_none() && writes(&op) => {
                 let _turn = wait(&self.turn).await;
-                self.inner.exec(schema, op).await
+                run_statement(true, self.inner.exec(schema, op)).await
             }
-            _ => self.inner.exec(schema, op).await,
+            _ => run_statement(self.held.is_some(), self.inner.exec(schema, op)).await,
         }
     }
 
@@ -208,7 +384,7 @@ impl Connection for Gated {
 
     async fn push_schema(&mut self, schema: &Schema) -> Result<()> {
         let _turn = ensure_turn(&self.turn, self.held.is_some()).await;
-        self.inner.push_schema(schema).await
+        run_statement(true, self.inner.push_schema(schema)).await
     }
 
     async fn applied_migrations(&mut self) -> Result<Vec<AppliedMigration>> {
@@ -217,7 +393,7 @@ impl Connection for Gated {
 
     async fn apply_migration(&mut self, id: u64, name: &str, migration: &Migration) -> Result<()> {
         let _turn = ensure_turn(&self.turn, self.held.is_some()).await;
-        self.inner.apply_migration(id, name, migration).await
+        run_statement(true, self.inner.apply_migration(id, name, migration)).await
     }
 }
 
@@ -337,5 +513,364 @@ mod tests {
         second.await.unwrap().unwrap();
         assert_eq!(Project::all().exec(&mut db).await.unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Only guards against a hang; no outcome depends on it.
+    const HANG: Duration = Duration::from_secs(60);
+
+    /// A migrated database with one project, a pool of `size` connections, and its write turn.
+    struct Pinned {
+        dir: std::path::PathBuf,
+        db: toasty::Db,
+        turn: Arc<Semaphore>,
+        project: uuid::Uuid,
+    }
+
+    impl Pinned {
+        async fn new(name: &str, size: usize) -> Self {
+            let (dir, url) = temporary_url(name);
+            let mut db = open(&url).await.unwrap();
+            let project = toasty::create!(Project {
+                name: "Shop".to_owned(),
+                api_token: "phc_shop".to_owned(),
+                created_at_ms: 0,
+                number: 1,
+            })
+            .exec(&mut db)
+            .await
+            .unwrap()
+            .id;
+            let turn = Arc::new(Semaphore::new(1));
+            let driver = OneWriter {
+                inner: toasty_driver_turso::Turso::new(&url).unwrap(),
+                turn: turn.clone(),
+            };
+            let db = toasty::Db::builder()
+                .models(toasty::models!(crate::*))
+                .max_pool_size(size)
+                .build(driver)
+                .await
+                .unwrap();
+            Self {
+                dir,
+                db,
+                turn,
+                project,
+            }
+        }
+
+        /// A statement that runs until the write turn the caller holds is given back.
+        fn slow(&self) -> impl Future<Output = toasty::Result<Vec<crate::api::rows::Row>>> {
+            crate::api::rows::Binds::new(self.project).query(
+                &self.db,
+                "UPDATE projects SET name = 'Renamed' WHERE id = ?1",
+                &[],
+            )
+        }
+
+        fn light(&self) -> impl Future<Output = toasty::Result<Vec<crate::api::rows::Row>>> {
+            crate::api::rows::Binds::new(self.project).query(
+                &self.db,
+                "SELECT CAST(name AS TEXT) FROM projects WHERE id = ?1",
+                &[Type::String],
+            )
+        }
+
+        fn in_use(&self) -> usize {
+            let status = self.db.pool().status();
+            status.size - status.available
+        }
+
+        /// Polls `request` until its statement holds a connection, then drops it as hyper drops an abandoned handler.
+        async fn abandon(&self, request: impl Future) {
+            let mut request = std::pin::pin!(request);
+            let started = tokio::time::Instant::now();
+            while self.in_use() == 0 {
+                assert!(
+                    started.elapsed() < HANG,
+                    "the statement never took a connection"
+                );
+                let polled = tokio::time::timeout(Duration::from_millis(10), &mut request).await;
+                assert!(
+                    polled.is_err(),
+                    "the statement ended while the write turn was held"
+                );
+            }
+        }
+
+        async fn name(&self) -> String {
+            self.light().await.unwrap()[0].text(0)
+        }
+
+        /// Waits until every connection is back in the pool.
+        async fn settled(&self) {
+            let started = tokio::time::Instant::now();
+            while self.in_use() > 0 {
+                assert!(started.elapsed() < HANG, "a connection never came back");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    impl Drop for Pinned {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// A light read is never handed the connection of a statement whose caller was dropped.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn light_reads_never_wait_for_a_dropped_statement() {
+        let pinned = Pinned::new("dropped", 2).await;
+        let held = pinned.turn.clone().acquire_owned().await.unwrap();
+        pinned.abandon(pinned.slow()).await;
+        let light = async { tokio::join!(pinned.light(), pinned.light()) };
+        let (first, second) = tokio::time::timeout(HANG, light)
+            .await
+            .expect("a light read waited for the dropped statement");
+        assert_eq!(first.unwrap()[0].text(0), "Shop");
+        assert_eq!(second.unwrap()[0].text(0), "Shop");
+        assert_eq!(
+            pinned.in_use(),
+            1,
+            "the dropped statement holds its connection"
+        );
+        drop(held);
+        pinned.settled().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_statement_still_ends_and_its_connection_is_used_again() {
+        let pinned = Pinned::new("ends", 2).await;
+        let held = pinned.turn.clone().acquire_owned().await.unwrap();
+        pinned.abandon(pinned.slow()).await;
+        drop(held);
+        pinned.settled().await;
+        assert_eq!(
+            pinned.name().await,
+            "Renamed",
+            "the dropped statement ran to its end"
+        );
+        let first = pinned.db.connection().await.unwrap();
+        let second = pinned.db.connection().await.unwrap();
+        for mut connection in [first, second] {
+            let rows = toasty::sql::query("SELECT CAST(1 AS INTEGER)")
+                .column_types([Type::I64])
+                .exec(&mut connection)
+                .await
+                .unwrap();
+            assert!(
+                matches!(rows.as_slice(), [Value::Record(row)] if row.fields == [Value::I64(1)]),
+                "{rows:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_panic_in_a_detached_statement_reaches_its_caller() {
+        let caller = tokio::spawn(detached(async { panic!("the statement panicked") }));
+        let panic = caller.await.unwrap_err().into_panic();
+        assert_eq!(
+            panic.downcast_ref::<&str>(),
+            Some(&"the statement panicked")
+        );
+    }
+
+    /// The turn is the statement's, so a read whose client left keeps it until its statement ends.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_abandoned_read_keeps_its_turn_until_its_statement_ends() {
+        let pinned = Pinned::new("turn", 3).await;
+        let reads = Reads::new(1, 4, Duration::from_secs(2));
+        let held = pinned.turn.clone().acquire_owned().await.unwrap();
+        pinned.abandon(reads.run(pinned.slow())).await;
+        assert_eq!(reads.taken(), 1, "the abandoned read gave its turn back");
+        assert!(reads.run(async {}).await.is_err(), "a second read ran");
+        assert_eq!(pinned.name().await, "Shop", "a light read waited");
+        drop(held);
+        pinned.settled().await;
+        let started = tokio::time::Instant::now();
+        while reads.taken() > 0 {
+            assert!(started.elapsed() < HANG, "the turn never came back");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(reads.run(pinned.light()).await.unwrap().unwrap().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reads_take_their_turns_in_order() {
+        let reads = Reads::new(1, 1, HANG);
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let holder = tokio::spawn({
+            let reads = reads.clone();
+            async move { reads.run(released).await }
+        });
+        while reads.taken() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let order = std::sync::Mutex::new(Vec::new());
+        let read = |n: u8| {
+            let order = &order;
+            reads.run(async move { order.lock().unwrap().push(n) })
+        };
+        let (mut first, mut second) = (std::pin::pin!(read(1)), std::pin::pin!(read(2)));
+        for waiting in [&mut first, &mut second] {
+            assert!(tokio::time::timeout(Duration::ZERO, waiting).await.is_err());
+        }
+        drop(release);
+        let (first, second) = tokio::join!(first, second);
+        assert!(first.is_ok() && second.is_ok() && holder.await.unwrap().is_ok());
+        assert_eq!(*order.lock().unwrap(), [1, 2]);
+    }
+
+    /// A request's statements past its slots wait in order without a connection, so the rest of the pool
+    /// stays free for statements outside the bound.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn statements_past_the_slots_wait_without_a_connection() {
+        let pinned = Pinned::new("slots", 4).await;
+        let reads = Reads::new(1, 2, HANG);
+        let held = pinned.turn.clone().acquire_owned().await.unwrap();
+        let mut first = std::pin::pin!(reads.bound(pinned.slow()));
+        let mut second = std::pin::pin!(reads.bound(pinned.slow()));
+        let mut third = std::pin::pin!(reads.bound(pinned.light()));
+        let started = tokio::time::Instant::now();
+        while pinned.in_use() < 2 {
+            assert!(
+                started.elapsed() < HANG,
+                "the statements never took connections"
+            );
+            let wait = Duration::from_millis(10);
+            let _ = tokio::time::timeout(wait, &mut first).await;
+            let _ = tokio::time::timeout(wait, &mut second).await;
+            let _ = tokio::time::timeout(wait, &mut third).await;
+        }
+        assert_eq!(reads.slots_taken(), 2);
+        let ran = tokio::time::timeout(Duration::from_millis(50), &mut third).await;
+        assert!(ran.is_err(), "a third statement ran past two slots");
+        assert_eq!(
+            pinned.in_use(),
+            2,
+            "a statement waiting for a slot took a connection"
+        );
+        assert_eq!(
+            pinned.name().await,
+            "Shop",
+            "a statement outside the bound waited"
+        );
+        drop(held);
+        first.await.unwrap();
+        second.await.unwrap();
+        assert_eq!(third.await.unwrap()[0].text(0), "Renamed");
+        assert_eq!(reads.slots_taken(), 0);
+    }
+
+    /// Holds its thread in every statement until `open`, as a statement bound by CPU holds its own.
+    #[derive(Debug)]
+    struct Holding {
+        started: std::sync::mpsc::Sender<()>,
+        open: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    #[async_trait]
+    impl Connection for Holding {
+        async fn exec(&mut self, _: &Arc<Schema>, _: Operation) -> Result<ExecResponse> {
+            self.started.send(()).unwrap();
+            let (open, opened) = &*self.open;
+            let mut open = open.lock().unwrap();
+            while !*open {
+                open = opened.wait(open).unwrap();
+            }
+            Ok(ExecResponse::count(0))
+        }
+
+        async fn push_schema(&mut self, _: &Schema) -> Result<()> {
+            Ok(())
+        }
+
+        async fn applied_migrations(&mut self) -> Result<Vec<AppliedMigration>> {
+            Ok(Vec::new())
+        }
+
+        async fn apply_migration(&mut self, _: u64, _: &str, _: &Migration) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Runs `ops` on connections that block in each statement, on a runtime of `workers`, sharing one write turn;
+    /// whether another task still runs while they all block.
+    fn next_task_runs(workers: usize, ops: Vec<Operation>) -> bool {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .enable_all()
+            .build()
+            .unwrap();
+        let schema =
+            runtime.block_on(async { open("turso::memory:").await.unwrap().schema().clone() });
+        let open = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let (started, starts) = std::sync::mpsc::channel();
+        let (turn, count) = (Arc::new(Semaphore::new(1)), ops.len());
+        for op in ops {
+            let mut connection = Gated {
+                inner: Box::new(Holding {
+                    started: started.clone(),
+                    open: open.clone(),
+                }),
+                turn: turn.clone(),
+                held: None,
+            };
+            let schema = schema.clone();
+            runtime.spawn(async move { connection.exec(&schema, op).await });
+        }
+        for _ in 0..count {
+            starts
+                .recv_timeout(HANG)
+                .expect("a statement never started");
+        }
+        let (ran, runs) = std::sync::mpsc::channel();
+        runtime.spawn(async move { ran.send(()) });
+        let next = runs.recv_timeout(HANG);
+        *open.0.lock().unwrap() = true;
+        open.1.notify_all();
+        next.is_ok()
+    }
+
+    fn begin(read_only: bool) -> Operation {
+        Transaction::Start {
+            isolation: None,
+            read_only,
+            mode: toasty_core::driver::operation::TransactionMode::Default,
+        }
+        .into()
+    }
+
+    /// Statements outside the write turn, as every request's read is, never hold a runtime worker.
+    #[test]
+    fn a_statement_never_holds_a_runtime_worker() {
+        assert!(
+            next_task_runs(2, vec![begin(true), begin(true)]),
+            "the statements held both workers"
+        );
+    }
+
+    /// A statement under the write turn runs in place, on one worker, and never on a runtime's only one.
+    #[test]
+    fn the_write_turn_holds_one_worker_at_most() {
+        assert!(
+            next_task_runs(2, vec![begin(false), begin(true)]),
+            "a write and a read held both workers"
+        );
+        assert!(
+            next_task_runs(1, vec![begin(false)]),
+            "a write held the only worker"
+        );
+    }
+
+    #[test]
+    fn the_default_bound_is_half_the_cores_and_a_gib_each() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(default_concurrent_queries(10, Some(8 * GIB)), 5);
+        assert_eq!(default_concurrent_queries(10, Some(3 * GIB + GIB / 2)), 3);
+        assert_eq!(default_concurrent_queries(2, Some(4 * GIB)), 1);
+        assert_eq!(default_concurrent_queries(1, Some(GIB / 2)), 1);
+        assert_eq!(default_concurrent_queries(64, None), 32);
     }
 }

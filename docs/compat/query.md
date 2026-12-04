@@ -17,7 +17,7 @@ read on 2026-12-01. Oxtrail's code: `src/query/` (`dates.rs`, `filters.rs`, `tre
   ([replay.md](replay.md) §5), or an `InsightVizNode` whose `source` is one (saved insights store that wrapper).
 - Errors: 400 `{"type": "validation_error", "code": "invalid_input", "detail": "...", "attr": null}`, the shape the
   MCP server maps. `HogQLQuery` and every other kind answer 400 for now. §12 lists the bounds past which a query
-  answers 400.
+  answers 400; §13 the 429 of a query that found too many others running.
 
 ## 2. Dates (`dateRange`, `interval`)
 
@@ -356,3 +356,43 @@ queries, the events list, logs' `filterGroup` and the recordings list (`properti
 | Logs `severityLevels`; `serviceNames` | 1,000; 1,000 | [logs.md](logs.md) §2 |
 
 A funnel's `time_to_convert` answer has at most 91 bins, and a web overview five numbers.
+
+## 13. Queries at once
+
+No read runs on the server's async workers: each one first hands its worker to a new thread. Writes take turns, one
+at a time, and run in place, so they hold one worker at most, and none when the server has only one. `/_health`,
+intake and every other request keep a worker however many statements run. Two bounds keep the rest in order.
+
+**Turns.** Every kind but `RecordingsQuery` takes one of `OXTRAIL_CONCURRENT_QUERIES` turns before its statements run,
+through `/query/` and through saved insights and dashboards (`refresh`, `run_insights`). Each turn is held by the
+query's statements, not by the request, so a query whose client went away keeps its turn until its statement ends
+(Turso can't stop a statement yet). Nothing else takes a turn: the events list, persons, logs and their live tail,
+error tracking, recordings, definitions and all of intake never wait for one.
+
+**Statement slots.** Every statement a request runs for a query its user shapes takes one of a slot per core: every
+kind above, the events list, persons, logs, error tracking, recordings, groups and taxonomy. That is half of the
+connection pool (two connections per core); the other half stays free for what is light by construction:
+`/_health`, signing in, intake, lookups by id, and the writer and its fills. A statement waits in order for its slot,
+without a time limit and without a connection; a request whose client goes away while it waits leaves the line, and
+a statement that has started keeps its slot until it ends. Turns are taken first, so heavy queries hold at most
+`OXTRAIL_CONCURRENT_QUERIES` slots and the rest stay open for the lists.
+
+- **How many turns.** Unset, half the cores and at most one per GiB of memory (the container's limit when it has
+  one), at least 1: 5 on 10 cores and 7.65 GiB. Set it to a whole number from 1 to 1024, and keep it at most half
+  the cores: above that, insight queries can hold every statement slot and the lists wait behind them (at 10 on 10
+  cores, an events list waited 31 s beside ten slow trends).
+- **The rest wait in order** for a turn, each at most 30 s. A query whose client goes away while it waits leaves
+  the line.
+- **Past the wait**, PostHog's answer to a team over its query concurrency limit (`posthog/api/query.py`): 429,
+  `Retry-After: 5`, and
+
+  ```json
+  {"type": "throttled_error", "code": "throttled", "detail": "Too many queries are running right now — please try again in a moment. Expected available in 5 seconds.", "attr": null}
+  ```
+
+  PostHog's MCP server retries a 429 after `Retry-After`, three times within 30 s of waiting, then gives the agent
+  the error. A saved insight or dashboard tile answers 200 with `result: null`, `last_refresh` now and
+  `query_status: {error: true, error_message: <the detail above>, error_code: "rate_limited"}`, as PostHog degrades a
+  tile in place (its `error_message` there is the marker `concurrency_limit_exceeded`). posthog-js never sends
+  `/query/`, and the CLI sends only `HogQLQuery` and `HogQLMetadata`, which answer 400 first.
+

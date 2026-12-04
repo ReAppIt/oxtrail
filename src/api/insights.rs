@@ -370,7 +370,14 @@ async fn insight_json(
         let query = effective_query(&stored, filters);
         let object = object.as_object_mut().expect("built as an object");
         object.insert("query".into(), query.clone());
-        match query::run(&state.db, state.events.web(), insight.project_id, &query).await {
+        let run = query::run(
+            &state.db,
+            &state.reads,
+            state.events.web(),
+            insight.project_id,
+            &query,
+        );
+        match run.await {
             Ok(response) => {
                 for key in [
                     "last_refresh",
@@ -399,6 +406,13 @@ async fn insight_json(
                 object.insert(
                     "query_status".into(),
                     json!({ "insight_id": insight.id, "error": true, "error_message": Failure::rebuilding_detail(percent) }),
+                );
+            }
+            Err(Failure::Busy) => {
+                object.insert("last_refresh".into(), json!(iso(now_ms())));
+                object.insert(
+                    "query_status".into(),
+                    json!({ "insight_id": insight.id, "error": true, "error_message": query::BUSY_DETAIL, "error_code": "rate_limited" }),
                 );
             }
             Err(Failure::Database(error)) => {
