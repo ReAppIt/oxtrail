@@ -6,6 +6,7 @@ pub mod api;
 pub mod container;
 mod cycles;
 pub mod frames;
+pub mod issues;
 pub mod releases;
 pub mod sentry;
 pub mod store;
@@ -30,6 +31,9 @@ pub struct ExceptionStep {
     /// Frames resolved against a symbol set, for the writer to keep with their source context.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub frames: Vec<frames::FrameRecord>,
+    /// The id and creation time (Unix ms) of the event's `$exception_release`, which reopens or keeps the issue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<(uuid::Uuid, i64)>,
 }
 
 impl ExceptionStep {
@@ -236,8 +240,17 @@ pub fn prepare_with(
         description: proposed("$issue_description")
             .unwrap_or_else(|| cut_chars(&exceptions[0].value, 255)),
         severity,
+        release: release_of(properties),
         frames: records,
     })
+}
+
+/// The id and creation time of the release [`releases::apply`] wrote as `$exception_release`.
+fn release_of(properties: &Map<String, Value>) -> Option<(uuid::Uuid, i64)> {
+    let release = properties.get("$exception_release")?;
+    let id = uuid::Uuid::parse_str(release.get("id")?.as_str()?).ok()?;
+    let created: jiff::Timestamp = release.get("timestamp")?.as_str()?.parse().ok()?;
+    Some((id, created.as_millisecond()))
 }
 
 /// cymbal's guess from the level and whether the first exception was handled.

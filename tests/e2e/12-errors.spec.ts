@@ -43,7 +43,7 @@ test("errors: one failure reported by posthog-js and Sentry, grouped into one is
   await issue.getByRole("link").click();
   await expect(page.getByRole("heading", { name: "Error", exact: true })).toBeVisible();
   await expect(page.getByRole("list", { name: "Error stack trace" })).toContainText("chargeCard");
-  await page.getByRole("button", { name: "Resolve" }).click();
+  await page.getByRole("button", { name: "Resolve", exact: true }).click();
   await expect(page.getByText("Resolved: a new occurrence reopens it")).toBeVisible();
 
   await shop.close();

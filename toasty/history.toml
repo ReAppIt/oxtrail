@@ -99,3 +99,8 @@ snapshot_name = "0018_snapshot.toml"
 id = 8939529353955413982
 name = "0019_surveys.sql"
 snapshot_name = "0019_snapshot.toml"
+
+[[migrations]]
+id = 7241057216864886675
+name = "0020_error_issue_management.sql"
+snapshot_name = "0020_snapshot.toml"

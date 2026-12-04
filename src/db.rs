@@ -488,6 +488,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Issues made before 0020 get their fingerprints' first sighting, and every fingerprint an id of its own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn old_issues_get_their_first_sighting_and_fingerprint_ids() {
+        use crate::models::{ErrorFingerprint, ErrorIssue};
+        let (dir, url) = temporary_url("issues");
+        let all = MIGRATIONS.migrations();
+        let at = all
+            .iter()
+            .position(|m| m.name().starts_with("0020_"))
+            .unwrap();
+        let [project, seen, unseen] = [(); 3].map(|()| uuid::Uuid::now_v7());
+        {
+            let db = connect(&url).await.unwrap();
+            migrate(&db, &all[..at]).await.unwrap();
+            let issue = "INSERT INTO error_issues (id, project_id, status, created_at_ms) VALUES (?1, ?2, 'active', 1)";
+            let fingerprint = "INSERT INTO error_fingerprints (project_id, fingerprint, issue_id, first_seen_ms) \
+                VALUES (?1, ?2, ?3, ?4)";
+            for id in [seen, unseen] {
+                toasty::sql::statement(issue)
+                    .bind(id.as_bytes().to_vec())
+                    .bind(project.as_bytes().to_vec())
+                    .exec(&mut db.clone())
+                    .await
+                    .unwrap();
+            }
+            for (name, first_seen) in [("a", 30_i64), ("b", 20), ("c", 40)] {
+                toasty::sql::statement(fingerprint)
+                    .bind(project.as_bytes().to_vec())
+                    .bind(name.to_owned())
+                    .bind(seen.as_bytes().to_vec())
+                    .bind(first_seen)
+                    .exec(&mut db.clone())
+                    .await
+                    .unwrap();
+            }
+        }
+        let mut db = open(&url).await.unwrap();
+        let first_seen = |id| {
+            let mut db = db.clone();
+            async move {
+                ErrorIssue::filter_by_id(id)
+                    .get(&mut db)
+                    .await
+                    .unwrap()
+                    .first_seen_ms
+            }
+        };
+        assert_eq!(first_seen(seen).await, Some(20));
+        assert_eq!(first_seen(unseen).await, None);
+        let ids: std::collections::HashSet<Option<uuid::Uuid>> = ErrorFingerprint::all()
+            .exec(&mut db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|fingerprint| fingerprint.id)
+            .collect();
+        assert_eq!(ids.len(), 3, "{ids:?}");
+        assert!(!ids.contains(&None));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Without the turn, the second write failed at once with "database is locked".
     #[tokio::test(flavor = "multi_thread")]
     async fn a_write_waits_for_an_open_transaction() {

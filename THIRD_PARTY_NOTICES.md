@@ -67,6 +67,10 @@ HTML allow list of survey texts (`nh3_clean_with_allow_list`), `public.rs` the p
 (`SurveyAPISerializer`) and the `/api/surveys` token rules, `results.rs` the stats, responses and per-question results
 (`responses/{stats,fetch_rows,per_question_stats}.py`), and `api.rs` the viewset's routes, launch and stop rules, name
 hint and filters.
+`src/errors/issues.rs`, `src/errors/store.rs` and `src/errors/api.rs` adapt the error tracking API
+(`products/error_tracking/backend/`): the issue, assignment, merge, split, bulk and fingerprint endpoints, their
+validation and messages, the `resolved_until` and merge rules, the release an exception names, the search tokenizer,
+the issue list's filters and orders, and `extract_release`.
 Nothing comes from
 PostHog's `ee/` directory, which is not under this license.
 

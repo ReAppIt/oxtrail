@@ -89,6 +89,7 @@ pub fn router(state: AppState) -> Router {
         .merge(api::routes())
         .merge(query::routes())
         .merge(errors::api::routes())
+        .merge(errors::issues::routes())
         .merge(errors::releases::routes())
         .merge(errors::symbol_sets::routes())
         .merge(errors::frames::routes())

@@ -265,7 +265,9 @@ need a session.
 | `GET .../property_definitions/`, `GET`, `PATCH .../property_definitions/:id/` | Event, person and group properties and their types, likewise |
 | `POST .../mcp_tools/read_taxonomy/` | What PostHog's MCP tool `read-data-schema` reads: events, properties and their values |
 | `.../insights/`, `.../dashboards/` and their items | Saved insights and dashboards ([docs/compat/insights.md](docs/compat/insights.md)) |
-| `.../error_tracking/query/issues/`, `.../issue/`, `.../issue_events/`, `.../error_tracking/issues/:id/` | Error issues ([docs/compat/errors.md](docs/compat/errors.md)) |
+| `.../error_tracking/query/issues/`, `.../issue/`, `.../issue_events/` | Error issues, filtered and ordered as PostHog's MCP tools ask ([docs/compat/errors.md](docs/compat/errors.md#4-the-api-apiprojectsiderror_tracking-also-under-apienvironments)) |
+| `.../error_tracking/issues/`, `exists/`, `values/`, `bulk/`, `.../issues/:id/` and its `assign/`, `merge/`, `split/` | Managing issues: status, resolving until the next release, assignees, merging and splitting ([docs/compat/errors.md](docs/compat/errors.md#2-issues)) |
+| `.../error_tracking/fingerprints/`, `fingerprints/:id/`, `fingerprints/resolve/` | The fingerprints that group exceptions into issues |
 | `.../error_tracking/releases/`, `.../symbol_sets/` and their uploads, `.../stack_frames/batch_get/` | Releases and source maps as PostHog's CLI uploads them, and resolved frames' source ([docs/compat/errors.md](docs/compat/errors.md#5-releases-and-symbol-sets-apiprojectsiderror_tracking)) |
 | `.../logs/query/`, `count/`, `count-ranges/`, `sparkline/`, `attributes/`, `values/`, `has_logs/` | Logs ([docs/compat/logs.md](docs/compat/logs.md)) |
 | `.../session_recordings/`, `.../:id/`, `snapshots/`, `console_logs/`, `bulk_delete/` | Session recordings, filtered by their session's events, persons and console logs ([docs/compat/replay.md](docs/compat/replay.md)) |
