@@ -359,6 +359,36 @@ pub(super) fn web_answer(
     }
 }
 
+/// Refuses before a turn what [`overview`] (`table`: false) or [`stats`] refuses before it reads.
+pub fn check(
+    project: uuid::Uuid,
+    query: &WebQuery,
+    now: &ZonedDateTime,
+    table: bool,
+) -> Result<(), QueryError> {
+    if query.conversion_goal.is_some() {
+        return Err(QueryError::new(
+            "Web analytics conversion goals aren't supported yet.",
+        ));
+    }
+    let (range, previous) = periods(query, now)?;
+    let comparing = previous.is_some();
+    for span in std::iter::once(&range).chain(&previous).map(bounds) {
+        if !table {
+            overview_statement(project, query, span)?;
+            continue;
+        }
+        let name = query
+            .breakdown_by
+            .as_deref()
+            .ok_or_else(|| QueryError::new("A WebStatsTableQuery needs `breakdownBy`."))?;
+        breakdown(name)?;
+        let with_bounce = query.include_bounce_rate == Some(true) && name != "Page";
+        table_statement(project, query, name, span, comparing, with_bounce)?;
+    }
+    Ok(())
+}
+
 /// The overview; `web`'s fill answers 503 for a valid query while it runs.
 pub async fn overview(
     db: &toasty::Db,
@@ -606,7 +636,7 @@ pub async fn stats(
     let total: f64 = lines.iter().map(sort_key).sum();
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let offset = query.offset.unwrap_or(0);
-    let has_more = lines.len() > offset + limit;
+    let has_more = lines.len() > offset.saturating_add(limit);
     let pair = |values: [f64; 2]| {
         json!([
             values[0],
@@ -652,6 +682,7 @@ pub async fn stats(
             Value::Array(cells)
         })
         .collect();
+    super::within_rows(results.len(), "Ask for a lower `limit`.")?;
     let named: Vec<String> = columns
         .iter()
         .map(|column| format!("context.columns.{column}"))

@@ -258,6 +258,14 @@ pub async fn run(
         ))
         .into());
     }
+    let event_filters = filters::event_filters(query.properties.as_ref());
+    if event_filters > filters::MAX_EVENTS {
+        return Err(QueryError::new(format!(
+            "The query has {event_filters} event property filters; it can have at most {}.",
+            filters::MAX_EVENTS
+        ))
+        .into());
+    }
     for (what, ids) in [
         ("session_ids", &query.session_ids),
         ("distinct_ids", &query.distinct_ids),

@@ -120,7 +120,7 @@ pub(crate) fn page(
     };
     json!({
         "count": count,
-        "next": (offset + limit < count).then(|| link(offset + limit)),
+        "next": (offset.saturating_add(limit) < count).then(|| link(offset + limit)),
         "previous": (offset > 0).then(|| link(offset.saturating_sub(limit))),
         "results": results,
     })
@@ -246,7 +246,7 @@ async fn list(
         .limit
         .unwrap_or(MAX_LIST_LIMIT)
         .clamp(1, MAX_LIST_LIMIT);
-    let offset = query.offset.unwrap_or(0);
+    let offset = query.offset.unwrap_or(0).min(i64::MAX as usize);
     let mut binds = Binds::new(project.id);
     let mut filters: Vec<(&str, String)> = Vec::new();
     let mut sql = String::from(

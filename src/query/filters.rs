@@ -21,19 +21,25 @@ pub const MAX_REQUEST_VALUES: usize = 1_000;
 pub const MAX_GROUP_DEPTH: usize = 4;
 /// The most items in a list of IDs or names a request matches exactly, such as `session_ids`.
 pub const MAX_LIST_ITEMS: usize = 1_000;
+/// The most pattern tests a request makes of each row it reads: values of [`TESTING_OPERATORS`], counted once for
+/// each series or step they apply to.
+pub const MAX_PATTERN_TESTS: usize = 100;
+/// Operators whose each value is a test of the row's property: Turso runs them per row and per value.
+const TESTING_OPERATORS: &[&str] = &["regex", "not_regex", "icontains", "not_icontains"];
 
 /// Refuses a request whose property filters, found anywhere in `request` (objects with a text `key`), pass
-/// [`MAX_FILTERS`], [`MAX_FILTER_VALUES`], [`MAX_REQUEST_VALUES`], or 1 KiB a regex and 4 KiB of regexes together;
-/// pass all of one request's filters in one call.
+/// [`MAX_FILTERS`], [`MAX_FILTER_VALUES`], [`MAX_REQUEST_VALUES`], [`MAX_PATTERN_TESTS`] (each counted once), or 1 KiB
+/// a regex and 4 KiB of regexes together; pass all of one request's filters in one call.
 pub fn filter_budget<'a>(request: impl IntoIterator<Item = &'a Value>) -> Result<(), QueryError> {
     let mut stack: Vec<&Value> = request.into_iter().collect();
-    let (mut regex, mut filters, mut values) = (0, 0, 0);
+    let (mut regex, mut filters, mut values, mut tests) = (0, 0, 0, 0);
     while let Some(value) = stack.pop() {
         match value {
             Value::Array(items) => stack.extend(items),
             Value::Object(object) => {
                 if let Some(key) = object.get("key").and_then(Value::as_str) {
                     let texts = filter_texts(value);
+                    tests += leaf_tests(object);
                     filters += 1;
                     values += texts.len();
                     within_values(key, texts.len())?;
@@ -64,6 +70,64 @@ pub fn filter_budget<'a>(request: impl IntoIterator<Item = &'a Value>) -> Result
         return Err(QueryError::new(format!(
             "The request's property filters compare with {values} values in all; one request can have at most \
              {MAX_REQUEST_VALUES}."
+        )));
+    }
+    within_pattern_tests(tests)
+}
+
+/// How many pattern tests (see [`MAX_PATTERN_TESTS`]) the property filters in `filters` make of each row.
+pub fn pattern_tests(filters: Option<&Value>) -> usize {
+    let mut stack: Vec<&Value> = filters.into_iter().collect();
+    let mut tests = 0;
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Array(items) => stack.extend(items),
+            Value::Object(object) => match object.get("key").and_then(Value::as_str) {
+                Some(_) => tests += leaf_tests(object),
+                None => stack.extend(object.values()),
+            },
+            _ => {}
+        }
+    }
+    tests
+}
+
+/// How deep `filters` nest: a list or a group is one level more than its deepest item, a filter none.
+fn levels(filters: &Value) -> usize {
+    let items = match filters {
+        Value::Array(items) => items,
+        Value::Object(object)
+            if matches!(
+                object.get("type").and_then(Value::as_str),
+                Some("AND" | "OR")
+            ) =>
+        {
+            match object.get("values").and_then(Value::as_array) {
+                Some(items) => items,
+                None => return 1,
+            }
+        }
+        _ => return 0,
+    };
+    1 + items.iter().map(levels).max().unwrap_or(0)
+}
+
+fn leaf_tests(filter: &serde_json::Map<String, Value>) -> usize {
+    match filter.get("operator").and_then(Value::as_str) {
+        Some(operator) if TESTING_OPERATORS.contains(&operator) => {
+            filter_texts(&Value::Object(filter.clone())).len().max(1)
+        }
+        _ => 0,
+    }
+}
+
+/// Refuses a request that makes more than [`MAX_PATTERN_TESTS`] pattern tests of each row it reads.
+pub fn within_pattern_tests(tests: usize) -> Result<(), QueryError> {
+    if tests > MAX_PATTERN_TESTS {
+        return Err(QueryError::new(format!(
+            "The request's filters test each row {tests} times (regex, not_regex, icontains and not_icontains \
+             values, once for each series or step they apply to); one request can test each row at most \
+             {MAX_PATTERN_TESTS} times."
         )));
     }
     Ok(())
@@ -362,8 +426,14 @@ impl Sql {
     /// `properties`: a list (all must match), or `{"type": "AND"|"OR", "values": [...]}` groups nested at most
     /// [`MAX_GROUP_DEPTH`] deep. The condition stands alone: it needs no brackets around it.
     pub fn condition(&mut self, filters: &Value) -> Result<Option<String>, QueryError> {
+        let depth = levels(filters);
+        if depth > MAX_GROUP_DEPTH {
+            return Err(QueryError::new(format!(
+                "Property groups nest {depth} deep; they can nest at most {MAX_GROUP_DEPTH}."
+            )));
+        }
         let sets = self.sets;
-        let condition = self.nested(filters, 0)?;
+        let condition = self.nested(filters)?;
         // One opaque term: past a few terms Turso guesses so few rows that it builds a set again for each row.
         Ok(condition.map(|condition| match self.sets > sets {
             true => format!("+({condition})"),
@@ -371,10 +441,10 @@ impl Sql {
         }))
     }
 
-    fn nested(&mut self, filters: &Value, depth: usize) -> Result<Option<String>, QueryError> {
+    fn nested(&mut self, filters: &Value) -> Result<Option<String>, QueryError> {
         match filters {
             Value::Null => Ok(None),
-            Value::Array(items) => self.combine(items, " AND ", depth),
+            Value::Array(items) => self.combine(items, " AND "),
             Value::Object(object) => match object.get("type").and_then(Value::as_str) {
                 Some(kind @ ("AND" | "OR")) => {
                     let items = object
@@ -382,7 +452,7 @@ impl Sql {
                         .and_then(Value::as_array)
                         .map(Vec::as_slice)
                         .unwrap_or_default();
-                    self.combine(items, if kind == "AND" { " AND " } else { " OR " }, depth)
+                    self.combine(items, if kind == "AND" { " AND " } else { " OR " })
                 }
                 _ => self.leaf(filters).map(Some),
             },
@@ -392,20 +462,10 @@ impl Sql {
         }
     }
 
-    fn combine(
-        &mut self,
-        items: &[Value],
-        join: &str,
-        depth: usize,
-    ) -> Result<Option<String>, QueryError> {
-        if depth >= MAX_GROUP_DEPTH {
-            return Err(QueryError::new(format!(
-                "Property groups nest more than {MAX_GROUP_DEPTH} deep; they can nest at most {MAX_GROUP_DEPTH}."
-            )));
-        }
+    fn combine(&mut self, items: &[Value], join: &str) -> Result<Option<String>, QueryError> {
         let mut parts = Vec::new();
         for item in items {
-            if let Some(part) = self.nested(item, depth + 1)? {
+            if let Some(part) = self.nested(item)? {
                 parts.push(part);
             }
         }
@@ -478,20 +538,21 @@ impl Sql {
             "is_not" | "not_in" => {
                 format!("({text} IS NULL OR {text} NOT IN ({}))", self.list(&texts))
             }
+            // Turso's `lower` changes ASCII letters only, as `to_ascii_lowercase` does.
             "icontains" => self.each(&texts, " OR ", |binds, value| {
-                format!("instr(lower({text}), lower({})) > 0", binds.text(value))
+                let value = binds.text(&value.to_ascii_lowercase());
+                format!("instr(lower({text}), {value}) > 0")
             }),
             "not_icontains" => self.each(&texts, " AND ", |binds, value| {
-                format!(
-                    "({text} IS NULL OR instr(lower({text}), lower({})) = 0)",
-                    binds.text(value)
-                )
+                let value = binds.text(&value.to_ascii_lowercase());
+                format!("({text} IS NULL OR instr(lower({text}), {value}) = 0)")
             }),
             "regex" | "not_regex" if values.is_some() => {
                 let (column, rows) = values.expect("checked above");
                 self.sets += 1;
                 let negated = operator == "not_regex";
-                self.each(&texts, if negated { " AND " } else { " OR " }, |binds, value| {
+                let patterns = alternation(&texts);
+                self.each(&patterns, if negated { " AND " } else { " OR " }, |binds, value| {
                     // Not `IN`: Turso scans the whole set for a NULL on every value it doesn't find.
                     let matching = format!(
                         "EXISTS (SELECT 1 FROM (SELECT t.v FROM (SELECT DISTINCT {column} AS v FROM {rows}) t \
@@ -505,10 +566,10 @@ impl Sql {
                     }
                 })
             }
-            "regex" => self.each(&texts, " OR ", |binds, value| {
+            "regex" => self.each(&alternation(&texts), " OR ", |binds, value| {
                 format!("{text} REGEXP {}", binds.text(value))
             }),
-            "not_regex" => self.each(&texts, " AND ", |binds, value| {
+            "not_regex" => self.each(&alternation(&texts), " AND ", |binds, value| {
                 format!(
                     "({text} IS NULL OR NOT ({text} REGEXP {}))",
                     binds.text(value)
@@ -587,6 +648,36 @@ impl Sql {
             .collect();
         balanced(&parts, join)
     }
+}
+
+/// `patterns` as one regex that matches where any of them does, so a row's property is read and tested once; a
+/// pattern that sets the `x` flag stays alone, since its comment could run on into the next.
+fn alternation(patterns: &[String]) -> Vec<String> {
+    let verbose = |pattern: &str| {
+        pattern.split("(?").skip(1).any(|flags| {
+            let flags = flags.split([')', ':']).next().unwrap_or_default();
+            flags.contains('x')
+                && flags
+                    .chars()
+                    .all(|flag| flag.is_ascii_alphabetic() || flag == '-')
+        })
+    };
+    let (alone, joined): (Vec<&String>, Vec<&String>) =
+        patterns.iter().partition(|pattern| verbose(pattern));
+    let mut out: Vec<String> = alone.into_iter().cloned().collect();
+    let combined = (joined.iter())
+        .map(|pattern| format!("(?:{pattern})"))
+        .collect::<Vec<_>>()
+        .join("|");
+    // Two invalid patterns can join into a valid one, and past the size limit a valid set joins into an invalid one.
+    let valid = |pattern: &str| regex::Regex::new(pattern).is_ok();
+    match joined.as_slice() {
+        [] => {}
+        [one] => out.push((*one).clone()),
+        many if many.iter().all(|pattern| valid(pattern)) && valid(&combined) => out.push(combined),
+        many => out.extend(many.iter().map(|pattern| (*pattern).clone())),
+    }
+    out
 }
 
 /// The texts a filter compares with: its `value`, or each item of a list.
@@ -854,6 +945,127 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+    /// One alternation of a filter's patterns matches in Turso exactly where any of the patterns does.
+    #[tokio::test]
+    async fn an_alternation_matches_where_any_of_its_patterns_does() {
+        let db = crate::db::open("turso::memory:").await.unwrap();
+        let pool = [
+            "^a",
+            "b$",
+            "(?i)AB",
+            "a|b",
+            "^(?:x|y)$",
+            "c.d",
+            "(?i:Q)z",
+            r"\d+",
+            "^$",
+            "",
+            "(?x) a b # comment",
+            "(?x:a b)",
+            "[a-c]{2}",
+            "é",
+            "(?-i)A",
+            r"\bword\b",
+            "(?m)^z$",
+            "(?s)z.z",
+            r"\)",
+        ];
+        let texts = [
+            "",
+            "a",
+            "ab",
+            "AB",
+            "xab",
+            "c-d",
+            "123",
+            "x",
+            "y",
+            "Qz",
+            "qz",
+            "é",
+            "word here",
+            "A",
+            "z\nz",
+            "ba",
+            "a b",
+            "ab#",
+            ")",
+            "Ab",
+        ];
+        let mut cases: Vec<Vec<&str>> = vec![pool.to_vec()];
+        for (i, first) in pool.iter().enumerate() {
+            for (j, second) in pool.iter().enumerate().skip(i + 1) {
+                cases.push(vec![first, second]);
+                cases.extend(
+                    pool.iter()
+                        .skip(j + 1)
+                        .map(|third| vec![*first, *second, *third]),
+                );
+            }
+        }
+        for case in cases {
+            let patterns: Vec<String> = case.iter().map(|pattern| pattern.to_string()).collect();
+            let joined = alternation(&patterns);
+            assert!(joined.len() <= patterns.len());
+            let mut sql = Sql::new(uuid::Uuid::nil());
+            let rows: Vec<String> = texts
+                .iter()
+                .map(|text| format!("SELECT {} AS t", sql.binds.text(text)))
+                .collect();
+            let mut any = |patterns: &[String]| {
+                let tests: Vec<String> = patterns
+                    .iter()
+                    .map(|pattern| format!("t REGEXP {}", sql.binds.text(pattern)))
+                    .collect();
+                tests.join(" OR ")
+            };
+            let (each, once) = (any(&patterns), any(&joined));
+            let statement = format!(
+                "SELECT t, ({each}), ({once}) FROM ({}) WHERE ?1 IS NOT NULL",
+                rows.join(" UNION ALL ")
+            );
+            let types = [Type::String, Type::I64, Type::I64];
+            let rows = sql.binds.query(&db, &statement, &types).await.unwrap();
+            for row in rows {
+                assert_eq!(
+                    row.int(1),
+                    row.int(2),
+                    "{:?} on {:?} as {joined:?}",
+                    case,
+                    row.text(0)
+                );
+            }
+        }
+        let invalid = [r"a\".to_owned(), "b)".to_owned()];
+        assert_eq!(alternation(&invalid), invalid);
+    }
+
+    /// Turso's `lower` changes ASCII letters only, so a value lowered once in Rust compares as `lower(value)` did.
+    #[tokio::test]
+    async fn turso_lowers_as_to_ascii_lowercase_does() {
+        let db = crate::db::open("turso::memory:").await.unwrap();
+        for value in [
+            "ÀÉÎ Straße ÄB",
+            "İSTANBUL",
+            "ǅemal",
+            "\u{212A}elvin",
+            "ΣΑΣ",
+            "MiXeD 123 _%",
+            "",
+        ] {
+            let mut sql = Sql::new(uuid::Uuid::nil());
+            let statement = format!(
+                "SELECT lower({}) WHERE ?1 IS NOT NULL",
+                sql.binds.text(value)
+            );
+            let rows = sql
+                .binds
+                .query(&db, &statement, &[Type::String])
+                .await
+                .unwrap();
+            assert_eq!(rows[0].text(0), value.to_ascii_lowercase(), "{value}");
         }
     }
 }

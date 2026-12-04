@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use toasty::stmt::Type;
 
 use super::dates::{DateRangeInput, Interval, Range};
-use super::filters::{ACTOR, Sql, balanced, group_key};
+use super::filters::{ACTOR, Sql, balanced, group_key, pattern_tests, within_pattern_tests};
 use super::trends::{BreakdownFilter, earliest, stored_filter};
 use super::web::view_column;
 use super::{Answer, Failure, QueryError};
@@ -196,7 +196,8 @@ impl Funnel {
             .unwrap_or_default();
         if exclusion_inputs.len() > MAX_EXCLUSIONS {
             return Err(QueryError::new(format!(
-                "Funnels have at most {MAX_EXCLUSIONS} exclusions."
+                "Funnels have {} exclusions; they can have at most {MAX_EXCLUSIONS}.",
+                exclusion_inputs.len()
             )));
         }
         let last = steps.len() - 1;
@@ -260,6 +261,24 @@ impl Funnel {
             limit,
         })
     }
+}
+
+/// Refuses before a turn what [`run`] refuses before it reads: the funnel's steps and options, its interval, its pattern
+/// tests per row, and the filters and breakdowns of its stream.
+pub fn check(project: uuid::Uuid, query: &FunnelsQuery) -> Result<(), QueryError> {
+    let funnel = Funnel::parse(query)?;
+    Interval::parse(query.interval.as_deref())?;
+    let steps = (funnel.steps.iter().chain(&funnel.exclusion_inputs))
+        .map(|step| pattern_tests(step.properties.as_ref()))
+        .sum::<usize>();
+    within_pattern_tests(pattern_tests(query.properties.as_ref()) + steps)?;
+    let stream = Stream {
+        query,
+        funnel: &funnel,
+        millis: (0, 1),
+    };
+    stream.events_statement(project)?;
+    Ok(())
 }
 
 pub async fn run(
@@ -780,7 +799,8 @@ fn breakdown_properties(
     };
     if names.len() > MAX_BREAKDOWNS {
         return Err(QueryError::new(format!(
-            "A funnel can break down by at most {MAX_BREAKDOWNS} properties."
+            "The funnel breaks down by {} properties; it can break down by at most {MAX_BREAKDOWNS}.",
+            names.len()
         )));
     }
     Ok(names
@@ -1635,14 +1655,14 @@ mod tests {
         assert_eq!(refusal(MAX_EXCLUSIONS, Value::Null), None);
         assert_eq!(
             refusal(MAX_EXCLUSIONS + 1, Value::Null).as_deref(),
-            Some("Funnels have at most 32 exclusions.")
+            Some("Funnels have 33 exclusions; they can have at most 32.")
         );
         let three = json!(["$os", "$browser", "$device_type"]);
         assert_eq!(refusal(0, json!({ "breakdown": three })), None);
         let four = json!(["$os", "$browser", "$device_type", "$pathname"]);
         assert_eq!(
             refusal(0, json!({ "breakdown": four })).as_deref(),
-            Some("A funnel can break down by at most 3 properties.")
+            Some("The funnel breaks down by 4 properties; it can break down by at most 3.")
         );
         let limit =
             |limit: usize| refusal(0, json!({ "breakdown": "$os", "breakdown_limit": limit }));

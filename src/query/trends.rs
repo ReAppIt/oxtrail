@@ -8,7 +8,10 @@ use serde_json::{Map, Value, json};
 use toasty::stmt::Type;
 
 use super::dates::{self, DateRangeInput, Interval, Range, bucket_sql};
-use super::filters::{ACTOR, NULL_VALUE, OTHER_VALUE, Sql, group_key, number_of_json, read_once};
+use super::filters::{
+    ACTOR, NULL_VALUE, OTHER_VALUE, Sql, group_key, number_of_json, pattern_tests, read_once,
+    within_pattern_tests,
+};
 use super::formula::{self, Formula, FormulaNode};
 use super::web::view_column;
 use super::{Answer, Failure, QueryError, within_cells, within_rows};
@@ -255,23 +258,25 @@ const TOTAL_DISPLAYS: &[&str] = &[
 ];
 
 /// Runs `query`; counts of `$pageview` and `$screen` read `web_views` unless `web`'s fill is adding views.
-pub async fn run(
-    db: &toasty::Db,
-    web: &crate::web::Fill,
-    project: uuid::Uuid,
-    query: &TrendsQuery,
-    now: &ZonedDateTime,
-) -> Result<Answer, Failure> {
-    let reader = Reader { db, project, web };
+/// A trends query's series, display, interval, breakdowns and formulas, checked.
+struct Asked<'a> {
+    series: Vec<Series>,
+    display: &'a str,
+    total_value: bool,
+    interval: Interval,
+    breakdowns: Breakdowns,
+    formulas: Vec<Formula>,
+}
+
+fn asked(query: &TrendsQuery) -> Result<Asked<'_>, QueryError> {
     if query.series.is_empty() {
-        return Err(QueryError::new("A trends query needs at least one series.").into());
+        return Err(QueryError::new("A trends query needs at least one series."));
     }
     if query.series.len() > MAX_SERIES {
         return Err(QueryError::new(format!(
             "A trends query has {} series; it can have at most {MAX_SERIES}.",
             query.series.len()
-        ))
-        .into());
+        )));
     }
     let series = query
         .series
@@ -284,19 +289,12 @@ pub async fn run(
         .and_then(|filter| filter.display.as_deref())
         .unwrap_or("ActionsLineGraph");
     let total_value = TOTAL_DISPLAYS.contains(&display);
-    let cumulative = display == "ActionsLineGraphCumulative";
-    let smoothing = query
-        .trends_filter
-        .as_ref()
-        .and_then(|filter| filter.smoothing_intervals)
-        .unwrap_or(1)
-        .max(1);
     let interval = if total_value {
         Interval::Day
     } else {
         Interval::parse(query.interval.as_deref())?
     };
-    let mut breakdowns = parse_breakdowns(query.breakdown_filter.as_ref())?;
+    let breakdowns = parse_breakdowns(query.breakdown_filter.as_ref())?;
     let nodes = query
         .trends_filter
         .as_ref()
@@ -306,13 +304,76 @@ pub async fn run(
         return Err(QueryError::new(format!(
             "The query has {} formulas; it can have at most {MAX_FORMULAS}.",
             nodes.len()
-        ))
-        .into());
+        )));
     }
     let formulas = nodes
         .iter()
         .map(Formula::new)
         .collect::<Result<Vec<_>, _>>()?;
+    Ok(Asked {
+        series,
+        display,
+        total_value,
+        interval,
+        breakdowns,
+        formulas,
+    })
+}
+
+/// Refuses before a turn what [`run`] refuses before it reads: the query's parts, its pattern tests per row, its buckets
+/// unless it starts at the first event, and each series' filters, breakdowns and math property.
+pub fn check(
+    project: uuid::Uuid,
+    query: &TrendsQuery,
+    now: &ZonedDateTime,
+) -> Result<(), QueryError> {
+    let asked = asked(query)?;
+    let global = pattern_tests(query.properties.as_ref());
+    let tests = (query.series.iter())
+        .map(|series| global + pattern_tests(series.get("properties")))
+        .sum();
+    within_pattern_tests(tests)?;
+    let input = query.date_range.clone().unwrap_or_default();
+    let range = Range::new(&input, asked.interval, now, None);
+    if input.date_from.as_deref() != Some("all") && !asked.total_value {
+        range.buckets(MAX_BUCKETS)?;
+    }
+    for series in &asked.series {
+        series_statement(
+            project,
+            query,
+            series,
+            &asked.breakdowns,
+            &range,
+            Table::Events,
+        )?;
+    }
+    Ok(())
+}
+
+pub async fn run(
+    db: &toasty::Db,
+    web: &crate::web::Fill,
+    project: uuid::Uuid,
+    query: &TrendsQuery,
+    now: &ZonedDateTime,
+) -> Result<Answer, Failure> {
+    let reader = Reader { db, project, web };
+    let Asked {
+        series,
+        display,
+        total_value,
+        interval,
+        mut breakdowns,
+        formulas,
+    } = asked(query)?;
+    let cumulative = display == "ActionsLineGraphCumulative";
+    let smoothing = query
+        .trends_filter
+        .as_ref()
+        .and_then(|filter| filter.smoothing_intervals)
+        .unwrap_or(1)
+        .max(1);
     // A formula reads Other rows too; PostHog hides them from its answer afterwards.
     let hide_other = breakdowns.hide_other;
     breakdowns.hide_other &= formulas.is_empty();
@@ -635,9 +696,10 @@ fn parse_breakdowns(filter: Option<&BreakdownFilter>) -> Result<Breakdowns, Quer
     };
     if let Some(items) = filter.breakdowns.as_ref().filter(|items| !items.is_empty()) {
         if items.len() > 3 {
-            return Err(QueryError::new(
-                "A query can break down by at most 3 properties.",
-            ));
+            return Err(QueryError::new(format!(
+                "The query breaks down by {} properties; it can break down by at most 3.",
+                items.len()
+            )));
         }
         breakdowns.multi = true;
         for item in items {
@@ -1015,19 +1077,29 @@ async fn series_values(
     })?;
     let columns = breakdowns.items.len();
     let mut values = Values::new();
-
-    if active_math(series.math, range.interval)
+    let active = active_math(series.math, range.interval)
         .window_days()
-        .is_some()
-    {
-        let rows = sql
-            .binds
-            .query(
-                reader.db,
-                &statement,
-                &types(&[Type::I64, Type::I64, Type::I64], columns),
-            )
-            .await?;
+        .is_some();
+    let lead: &[Type] = match active {
+        true => &[Type::I64, Type::I64, Type::I64],
+        false => &[Type::I64, Type::F64],
+    };
+    let mut types = types(lead, columns);
+    let statement = match columns {
+        0 => statement,
+        _ => {
+            types.push(Type::I64);
+            within_values(&statement, lead.len() + columns, columns, buckets.len())
+        }
+    };
+    let mut rows = sql.binds.query(reader.db, &statement, &types).await?;
+    if columns > 0 {
+        let counted = rows.first().map_or(0, |row| row.int(lead.len() + columns));
+        within_ranked(counted as usize, buckets.len())?;
+        rows.retain(|row| row.float(0).is_some());
+    }
+
+    if active {
         let starts: Vec<i64> = buckets
             .iter()
             .map(|bucket| bucket.timestamp().as_millisecond())
@@ -1040,9 +1112,6 @@ async fn series_values(
             );
             if first < end {
                 let key = key_of(row, 3, columns);
-                if !changes.contains_key(&key) {
-                    within_ranked(changes.len() + 1, starts.len())?;
-                }
                 let change = changes
                     .entry(key)
                     .or_insert_with(|| vec![0; starts.len() + 1]);
@@ -1069,28 +1138,32 @@ async fn series_values(
         .enumerate()
         .map(|(index, bucket)| (bucket.timestamp().as_millisecond(), index))
         .collect();
-    let rows = sql
-        .binds
-        .query(
-            reader.db,
-            &statement,
-            &types(&[Type::I64, Type::F64], columns),
-        )
-        .await?;
     for row in &rows {
         let Some(&at) = index.get(&row.int(0)) else {
             continue;
         };
         let key = key_of(row, 2, columns);
-        if !values.contains_key(&key) {
-            within_ranked(values.len() + 1, buckets.len())?;
-        }
         let data = values
             .entry(key)
             .or_insert_with(|| vec![0.0; buckets.len()]);
         data[at] += row.float(1).unwrap_or(0.0);
     }
     finish(values, breakdowns, buckets.len())
+}
+
+/// `statement`, whose last `keys` of `width` columns are breakdown values, read only while those values times
+/// `buckets` are within [`MAX_RANKED_CELLS`]: each row ends with how many values there are, at most one past the
+/// bound, and past it the one row is all NULL but that count.
+fn within_values(statement: &str, width: usize, keys: usize, buckets: usize) -> String {
+    let most = MAX_RANKED_CELLS / buckets.max(1);
+    let names: Vec<String> = (0..width).map(|at| format!("c{at}")).collect();
+    format!(
+        "WITH s({}) AS MATERIALIZED ({statement}), v AS MATERIALIZED (SELECT count(*) AS n FROM \
+         (SELECT DISTINCT {} FROM s LIMIT {})) SELECT s.*, v.n FROM v LEFT JOIN s ON v.n <= {most}",
+        names.join(", "),
+        names[width - keys..].join(", "),
+        most + 1,
+    )
 }
 
 /// Refuses a series with more than [`MAX_RANKED_CELLS`] breakdown values times buckets to rank.
@@ -2088,6 +2161,55 @@ pub(crate) mod tests {
             filter["value"] = value.clone();
         }
         filter
+    }
+
+    /// Past the ranked bound a breakdown's statement answers one row, its count of values, so no value is read; within
+    /// it every row, each with that count. 30 paths over two days: the bound is 10, then 30 values.
+    #[tokio::test]
+    async fn a_breakdown_past_the_ranked_bound_reads_no_values() {
+        let db = crate::db::open("turso::memory:").await.unwrap();
+        let project = uuid::Uuid::now_v7();
+        let sent = (0..60)
+            .map(|n| {
+                let properties = json!({ "$pathname": format!("/p{}", n % 30) });
+                (
+                    "$pageview".to_owned(),
+                    format!("u{n}"),
+                    properties,
+                    T0 + n as i64 * HOUR,
+                )
+            })
+            .collect();
+        store(&db, project, sent).await;
+        let query: TrendsQuery = serde_json::from_value(json!({
+            "series": [{ "kind": "EventsNode", "event": "$pageview" }],
+            "dateRange": { "date_from": "2026-01-01", "date_to": "2026-01-04" },
+            "breakdownFilter": { "breakdown": "$pathname" },
+        }))
+        .unwrap();
+        let series = parse_series(&query.series[0]).unwrap();
+        let breakdowns = parse_breakdowns(query.breakdown_filter.as_ref()).unwrap();
+        let now = ZonedDateTime::now().with_time_zone(jiff::tz::TimeZone::UTC);
+        let range = Range::new(
+            query.date_range.as_ref().unwrap(),
+            Interval::Day,
+            &now,
+            None,
+        );
+        let types = [Type::I64, Type::F64, Type::String, Type::I64];
+        for (buckets, rows, counted) in [
+            (MAX_RANKED_CELLS / 10, 1, 11),
+            (MAX_RANKED_CELLS / 30, 60, 30),
+        ] {
+            let (sql, statement) =
+                series_statement(project, &query, &series, &breakdowns, &range, Table::Events)
+                    .unwrap();
+            let statement = within_values(&statement, 3, 1, buckets);
+            let read = sql.binds.query(&db, &statement, &types).await.unwrap();
+            assert_eq!(read.len(), rows);
+            assert!(read.iter().all(|row| row.int(3) == counted), "{buckets}");
+            assert_eq!(read[0].float(0).is_some(), rows > 1);
+        }
     }
 
     /// A series that reads `web_views` answers as it does from `events`, value for value: over generated events with

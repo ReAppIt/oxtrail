@@ -806,6 +806,47 @@ async fn write_all(
     Ok(())
 }
 
+/// How many uuids one lookup of [`Repeats`] asks for.
+const REPEATS_PER_LOOKUP: usize = 100;
+
+/// The uuids of a batch already stored, looked up [`REPEATS_PER_LOOKUP`] events at a time as [`write`] reaches them.
+#[derive(Default)]
+struct Repeats {
+    looked_up: usize,
+    uuids: HashSet<uuid::Uuid>,
+}
+
+impl Repeats {
+    /// Whether `batch[index]`'s uuid is stored, before this transaction or earlier in it.
+    async fn stored(
+        &mut self,
+        executor: &mut dyn toasty::Executor,
+        batch: &[Queued],
+        index: usize,
+    ) -> toasty::Result<bool> {
+        if index >= self.looked_up {
+            let chunk = &batch[index..batch.len().min(index + REPEATS_PER_LOOKUP)];
+            let marks = vec!["?"; chunk.len()].join(", ");
+            let mut query =
+                toasty::sql::query(format!("SELECT uuid FROM events WHERE uuid IN ({marks})"))
+                    .column_types([toasty::stmt::Type::Bytes]);
+            for queued in chunk {
+                query = query.bind(queued.event.uuid.as_bytes().to_vec());
+            }
+            for row in query.exec(executor).await? {
+                if let toasty::stmt::Value::Record(record) = row
+                    && let [toasty::stmt::Value::Bytes(id)] = record.fields.as_slice()
+                    && let Ok(id) = uuid::Uuid::from_slice(id)
+                {
+                    self.uuids.insert(id);
+                }
+            }
+            self.looked_up = index + chunk.len();
+        }
+        Ok(self.uuids.contains(&batch[index].event.uuid))
+    }
+}
+
 /// What one transaction of [`write`] stored.
 struct Written {
     /// How many of the batch's first events, at least one.
@@ -831,12 +872,17 @@ async fn write(
     let mut groups = crate::groups::Groups::default();
     let mut bytes = 0;
     let mut written = 0;
-    for Queued { event, .. } in batch {
+    let mut repeats = Repeats::default();
+    for (index, Queued { event, .. }) in batch.iter().enumerate() {
         if written > 0 && bytes + groups.bytes() > MAX_BATCH_BYTES {
             break;
         }
         written += 1;
         bytes += event.weight();
+        // A repeated uuid is dropped before its person, group and issue changes, as PostHog drops it before ingestion.
+        if repeats.stored(&mut tx, batch, index).await? {
+            continue;
+        }
         let mut properties = std::borrow::Cow::Borrowed(event.properties.as_str());
         match &event.person {
             PersonStep::Drop => continue,
@@ -925,6 +971,7 @@ async fn write(
             .await?;
         // Only the copy stored now reaches the web tables: a repeated uuid changes nothing there.
         if stored.is_some() {
+            repeats.uuids.insert(event.uuid);
             inserted = true;
             if let Some(facts) = crate::web::WebEvent::read(
                 event.project_id,
@@ -1306,6 +1353,60 @@ mod tests {
         let sizes = transactions(&mut db, &batch).await;
         assert!(sizes.len() > 1, "{sizes:?}");
         assert!(sizes.iter().all(|size| *size <= 14), "{sizes:?}");
+    }
+
+    /// A repeated uuid is dropped with its person and group changes, within a batch and in a later one.
+    #[tokio::test]
+    async fn a_repeated_uuid_changes_no_person_or_group() {
+        let mut db = crate::db::open("turso::memory:").await.unwrap();
+        let project = uuid::Uuid::nil();
+        toasty::sql::statement(
+            "INSERT INTO group_types (project_id, group_type_index, group_type, created_at_ms) \
+             VALUES (?1, 0, 'company', 0)",
+        )
+        .bind(project.as_bytes().to_vec())
+        .exec(&mut db)
+        .await
+        .unwrap();
+        let with = |mut queued: Queued, uuid| {
+            queued.event.uuid = uuid;
+            queued
+        };
+        let set = |plan: &str, uuid| {
+            with(
+                queued("$set", "p", serde_json::json!({ "$set": { "plan": plan } })),
+                uuid,
+            )
+        };
+        let group = |plan: &str, uuid| {
+            let properties = serde_json::json!({ "$group_type": "company", "$group_key": "g",
+                "$group_set": { "plan": plan } });
+            with(queued("$groupidentify", "p", properties), uuid)
+        };
+        let (person, company) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        let plans = async |db: &mut toasty::Db| {
+            let person = crate::persons::store::find(db, project, "p")
+                .await
+                .unwrap()
+                .unwrap();
+            let person: serde_json::Value = serde_json::from_str(&person.properties).unwrap();
+            let group = crate::groups::find(db, project, 0, "g")
+                .await
+                .unwrap()
+                .unwrap();
+            (person["plan"].clone(), group.properties["plan"].clone())
+        };
+        let batch = [
+            set("free", person),
+            set("pro", person),
+            group("free", company),
+            group("pro", company),
+        ];
+        assert_eq!(transactions(&mut db, &batch).await, [4]);
+        assert_eq!(plans(&mut db).await, ("free".into(), "free".into()));
+        transactions(&mut db, &[set("team", person), group("team", company)]).await;
+        assert_eq!(plans(&mut db).await, ("free".into(), "free".into()));
+        assert_eq!(count(&db, "events").await, 2);
     }
 
     #[tokio::test]

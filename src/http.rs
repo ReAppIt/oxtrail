@@ -103,9 +103,11 @@ pub fn router(state: AppState) -> Router {
     Router::new().fallback_service(app.map_request(api_path))
 }
 
-/// Runs the request with its statements in the slots of [`crate::db::Reads`].
+/// Runs the request with its statements in the slots of [`crate::db::Reads`], and one budget for the answers of all
+/// the queries it runs ([`crate::query::budgeted`]).
 async fn bounded(State(state): State<AppState>, request: Request, next: Next) -> Response {
-    state.reads.bound(next.run(request)).await
+    let handler = crate::query::budgeted(next.run(request));
+    state.reads.bound(handler).await
 }
 
 /// `/api/` paths as the routes are written: with a trailing slash, which PostHog's CLI leaves out,

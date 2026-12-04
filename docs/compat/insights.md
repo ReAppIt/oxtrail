@@ -15,7 +15,9 @@ Taken from PostHog's insights and dashboards APIs (`products/product_analytics/b
   with an empty body.
 - Errors: 400 `{"type": "validation_error", "code": "invalid_input", "detail", "attr"}`; 404 when missing.
 - Results: nothing is cached, so an insight's `result` is null unless the request has `?refresh=` (any value but
-  `false`, `0`, `no` or a cache-only mode), which runs its query then. `run_insights` always runs them.
+  `false`, `0`, `no` or a cache-only mode), which runs its query then. `run_insights` always runs them. A list runs only
+  the insights of its page. All the insights one request runs share one budget of numbers, rows and counts and one
+  wait for a turn ([query.md](query.md) §12, §13).
 
 ## Insights `insights/`
 

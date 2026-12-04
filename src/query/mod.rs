@@ -47,6 +47,9 @@ pub const MAX_ANSWER_ROWS: usize = 100_000;
 /// The largest `breakdown_limit`; PostHog's editor offers 1 to 1000.
 pub const MAX_BREAKDOWN_LIMIT: usize = 10_000;
 
+/// The most counts one retention answer holds.
+pub const MAX_ANSWER_COUNTS: usize = 250_000;
+
 /// Refuses an answer of more than [`MAX_ANSWER_CELLS`] numbers; `less` says how to ask for fewer.
 pub fn within_cells(cells: usize, less: &str) -> Result<(), QueryError> {
     if cells > MAX_ANSWER_CELLS {
@@ -54,7 +57,7 @@ pub fn within_cells(cells: usize, less: &str) -> Result<(), QueryError> {
             "The answer would hold {cells} numbers; one answer can hold at most {MAX_ANSWER_CELLS}. {less}"
         )));
     }
-    Ok(())
+    charge(Unit::Numbers, cells)
 }
 
 /// Refuses an answer of more than [`MAX_ANSWER_ROWS`] rows; `less` says how to ask for fewer.
@@ -64,7 +67,144 @@ pub fn within_rows(rows: usize, less: &str) -> Result<(), QueryError> {
             "The answer would have {rows} rows; one answer can have at most {MAX_ANSWER_ROWS}. {less}"
         )));
     }
-    Ok(())
+    charge(Unit::Rows, rows)
+}
+
+/// Refuses a retention answer of more than [`MAX_ANSWER_COUNTS`] counts; `less` says how to ask for fewer.
+pub fn within_counts(counts: usize, less: &str) -> Result<(), QueryError> {
+    if counts > MAX_ANSWER_COUNTS {
+        return Err(QueryError::new(format!(
+            "The answer would hold {counts} counts; one retention answer can hold at most {MAX_ANSWER_COUNTS}. {less}"
+        )));
+    }
+    charge(Unit::Counts, counts)
+}
+
+/// What an answer's size is counted in: each has one answer's bound, which is also one request's.
+#[derive(Clone, Copy)]
+enum Unit {
+    Numbers,
+    Rows,
+    Counts,
+}
+
+impl Unit {
+    fn bound(self) -> usize {
+        match self {
+            Self::Numbers => MAX_ANSWER_CELLS,
+            Self::Rows => MAX_ANSWER_ROWS,
+            Self::Counts => MAX_ANSWER_COUNTS,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Numbers => "numbers",
+            Self::Rows => "rows",
+            Self::Counts => "retention counts",
+        }
+    }
+}
+
+/// One HTTP request's share: its answers so far (`done` by the queries that answered, `this` by the one running),
+/// and its one wait for turns.
+#[derive(Default)]
+struct Share {
+    done: [usize; 3],
+    this: [usize; 3],
+    /// When the request's wait for turns ends; set by its first query that waits.
+    deadline: Option<tokio::time::Instant>,
+    /// One of the request's queries found no turn, so the rest don't wait.
+    busy: bool,
+}
+
+tokio::task_local! {
+    static SHARE: std::sync::Mutex<Share>;
+}
+
+/// Runs a request's `handler` with one budget and one wait for all the queries it runs: their answers together hold
+/// at most what one answer may, and they wait for turns at most [`crate::db::READ_WAIT`] in all.
+pub async fn budgeted<F: std::future::Future>(handler: F) -> F::Output {
+    SHARE.scope(Default::default(), handler).await
+}
+
+fn share<T>(change: impl FnOnce(&mut Share) -> T) -> Option<T> {
+    SHARE
+        .try_with(|share| {
+            change(
+                &mut share
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+        })
+        .ok()
+}
+
+/// Counts `amount` of `unit` as the running query's answer so far, refused past what the request has left.
+fn charge(unit: Unit, amount: usize) -> Result<(), QueryError> {
+    let refused = share(|share| {
+        let total = share.done[unit as usize].saturating_add(amount);
+        if total > unit.bound() {
+            return Some(total);
+        }
+        share.this[unit as usize] = share.this[unit as usize].max(amount);
+        None
+    });
+    match refused {
+        Some(Some(total)) => Err(QueryError::new(format!(
+            "This request's answers would hold {total} {} in all; one request can hold at most {}. Compute fewer \
+             insights at once, or open this one on its own.",
+            unit.name(),
+            unit.bound()
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Ends the running query's count: an answer that is kept counts against the request's budget, a refused one doesn't.
+fn settle(kept: bool) {
+    share(|share| {
+        let this = std::mem::take(&mut share.this);
+        if kept {
+            for (done, this) in share.done.iter_mut().zip(this) {
+                *done = done.saturating_add(this);
+            }
+        }
+    });
+}
+
+/// Runs `read` in a turn of `reads`. A request's queries wait until one deadline, [`crate::db::READ_WAIT`] after the
+/// first waits; past it they take only a turn that is free at once, and after one finds none the rest don't try.
+async fn in_turn<F: std::future::Future>(
+    reads: &crate::db::Reads,
+    read: F,
+) -> Result<F::Output, crate::db::Busy> {
+    let now = tokio::time::Instant::now();
+    let wait = share(|share| {
+        let deadline = *share.deadline.get_or_insert(now + crate::db::READ_WAIT);
+        (!share.busy).then(|| deadline.saturating_duration_since(now))
+    });
+    let wait = match wait {
+        None => return reads.run(read).await,
+        Some(None) => return Err(crate::db::Busy),
+        Some(Some(wait)) => wait,
+    };
+    let started = std::sync::atomic::AtomicBool::new(false);
+    let run = reads.run(async {
+        started.store(true, std::sync::atomic::Ordering::Relaxed);
+        read.await
+    });
+    tokio::pin!(run);
+    let answer = match tokio::time::timeout(wait, &mut run).await {
+        Ok(answer) => answer,
+        // Past the deadline a read that has its turn runs on; one still waiting gives up.
+        Err(_) if started.load(std::sync::atomic::Ordering::Relaxed) => run.await,
+        Err(_) => Err(crate::db::Busy),
+    };
+    if answer.is_err() {
+        share(|share| share.busy = true);
+    }
+    answer
 }
 
 /// `breakdown_limit`, or `default` without one; refused past [`MAX_BREAKDOWN_LIMIT`].
@@ -225,8 +365,22 @@ pub struct Answer {
 }
 
 /// Runs one query in PostHog's response envelope; a valid web analytics query answers 503 while `web_fill` runs.
-/// Every kind but recordings takes a turn of `reads` before its statements run.
+/// Every kind but recordings takes a turn of `reads` before its statements run; the answer counts against the
+/// request's [`budgeted`] budget.
 pub async fn run(
+    db: &toasty::Db,
+    reads: &crate::db::Reads,
+    web_fill: &crate::web::Fill,
+    project: uuid::Uuid,
+    query: &Value,
+) -> Result<Value, Failure> {
+    settle(false);
+    let answer = run_one(db, reads, web_fill, project, query).await;
+    settle(answer.is_ok());
+    answer
+}
+
+async fn run_one(
     db: &toasty::Db,
     reads: &crate::db::Reads,
     web_fill: &crate::web::Fill,
@@ -245,37 +399,32 @@ pub async fn run(
     let answer = match kind {
         Some("TrendsQuery") => {
             let query = parse(source)?;
-            reads
-                .run(trends::run(db, web_fill, project, &query, &now))
-                .await??
+            trends::check(project, &query, &now)?;
+            in_turn(reads, trends::run(db, web_fill, project, &query, &now)).await??
         }
         Some("FunnelsQuery") => {
             let query = parse(source)?;
-            reads
-                .run(funnels::run(db, web_fill, project, &query, &now))
-                .await??
+            funnels::check(project, &query)?;
+            in_turn(reads, funnels::run(db, web_fill, project, &query, &now)).await??
         }
         Some("RetentionQuery") => {
             let query = parse(source)?;
-            reads
-                .run(retention::run(db, project, &query, &now))
-                .await??
+            let retention = retention::Retention::new(&query, &now)?;
+            in_turn(reads, retention.run(db, web_fill, project, &now)).await??
         }
         Some("WebOverviewQuery") => {
             let query = parse(source)?;
-            reads
-                .run(web::overview(db, web_fill, project, &query, &now))
-                .await??
+            web::check(project, &query, &now, false)?;
+            in_turn(reads, web::overview(db, web_fill, project, &query, &now)).await??
         }
         Some("WebStatsTableQuery") => {
             let query = parse(source)?;
-            reads
-                .run(web::stats(db, web_fill, project, &query, &now))
-                .await??
+            web::check(project, &query, &now, true)?;
+            in_turn(reads, web::stats(db, web_fill, project, &query, &now)).await??
         }
         Some("WebVitalsPathBreakdownQuery") => {
             let breakdown = web_vitals::PathBreakdown::new(project, source, &now)?;
-            reads.run(breakdown.run(db)).await??
+            in_turn(reads, breakdown.run(db)).await??
         }
         // PostHog runs its `source` and answers with that TrendsQuery's response.
         Some("WebVitalsQuery") => {
@@ -284,9 +433,8 @@ pub async fn run(
                 .filter(|inner| inner.get("kind") == Some(&json!("TrendsQuery")))
                 .ok_or_else(|| QueryError::new("A WebVitalsQuery needs a TrendsQuery `source`."))?;
             let query = parse(trends)?;
-            let answer = reads
-                .run(trends::run(db, web_fill, project, &query, &now))
-                .await??;
+            trends::check(project, &query, &now)?;
+            let answer = in_turn(reads, trends::run(db, web_fill, project, &query, &now)).await??;
             return Ok(envelope(project, trends, answer, &now));
         }
         Some("RecordingsQuery") => {
