@@ -365,7 +365,8 @@ export async function expectRecording(
 ) {
   await tab(page, "Replays").click();
   const recordings = page.getByRole("row").filter({ has: page.getByRole("link") });
-  const row = recordings.filter({ hasText: shop.email }).first();
+  // Newest first: the shopper's oldest recording is the first session, whatever the SDK names the next one's.
+  const row = recordings.filter({ hasText: shop.email }).last();
   await expect(async () => {
     await page.reload();
     await expect(row).toBeVisible({ timeout: 1_000 });
