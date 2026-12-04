@@ -100,10 +100,11 @@ pub async fn hold_body(State(state): State<AppState>, request: Request, next: Ne
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<usize>().ok());
     let path = request.uri().path();
-    let bound = if path.starts_with("/flags") || path.starts_with("/decide") {
-        super::flags::MAX_BODY_BYTES
+    let flags = path.starts_with("/flags") || path.starts_with("/decide");
+    let (bound, busy): (usize, fn() -> Response) = if flags {
+        (super::flags::MAX_BODY_BYTES, super::flags::retry)
     } else {
-        MAX_BODY_BYTES
+        (MAX_BODY_BYTES, busy)
     };
     if declared.is_some_and(|length| length > bound) {
         return too_large();

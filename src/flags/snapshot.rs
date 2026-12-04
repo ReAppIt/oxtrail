@@ -18,10 +18,13 @@ pub struct Snapshot {
     stages: Vec<Vec<usize>>,
     /// Flags that depend on a deleted flag or on a cycle; they answer `missing_dependency`.
     missing: Vec<bool>,
-    /// Every flag each flag depends on, directly or not.
-    transitive: Vec<Vec<usize>>,
+    /// The flags each flag depends on directly.
+    dependencies: Vec<Vec<usize>>,
     has_active_flags: bool,
     reads_geoip: bool,
+    /// Keys of the active flags with experience continuity on, which a new hash key override covers.
+    continuity_keys: Vec<String>,
+    weight: usize,
 }
 
 /// What one request asks to evaluate.
@@ -99,7 +102,6 @@ impl Snapshot {
         }
 
         let mut waiting: Vec<usize> = dependencies.iter().map(Vec::len).collect();
-        let mut transitive: Vec<Vec<usize>> = vec![Vec::new(); count];
         let mut stages = Vec::new();
         let mut stage: Vec<usize> = (0..count).filter(|&index| waiting[index] == 0).collect();
         let mut staged = vec![false; count];
@@ -107,14 +109,6 @@ impl Snapshot {
             let mut next = Vec::new();
             for &index in &stage {
                 staged[index] = true;
-                let mut all: HashSet<usize> = HashSet::new();
-                for &dependency in &dependencies[index] {
-                    all.insert(dependency);
-                    all.extend(transitive[dependency].iter().copied());
-                }
-                let mut all: Vec<usize> = all.into_iter().collect();
-                all.sort_unstable();
-                transitive[index] = all;
                 for &dependent in &dependents[index] {
                     waiting[dependent] -= 1;
                     if waiting[dependent] == 0 {
@@ -131,14 +125,42 @@ impl Snapshot {
             }
         }
 
+        let continuity_keys = flags
+            .iter()
+            .filter(|flag| flag.active && flag.ensure_experience_continuity)
+            .map(|flag| flag.key.clone())
+            .collect();
+        let usizes = |lists: &[Vec<usize>]| {
+            lists
+                .iter()
+                .map(|list| size_of::<Vec<usize>>() + list.capacity() * size_of::<usize>())
+                .sum::<usize>()
+        };
+        let weight = size_of::<Self>()
+            + flags.iter().map(Flag::weight).sum::<usize>()
+            + usizes(&stages)
+            + usizes(&dependencies)
+            + missing.capacity();
         Self {
             flags,
             stages,
             missing,
-            transitive,
+            dependencies,
             has_active_flags,
             reads_geoip,
+            continuity_keys,
+            weight,
         }
+    }
+
+    /// Bytes it holds.
+    pub fn weight(&self) -> usize {
+        self.weight
+    }
+
+    /// Keys of the active flags with experience continuity on.
+    pub fn continuity_keys(&self) -> &[String] {
+        &self.continuity_keys
     }
 
     pub fn flags(&self) -> &[Flag] {
@@ -170,12 +192,12 @@ impl Snapshot {
         let needed: Option<Vec<bool>> = filter.flag_keys.map(|keys| {
             let mut needed = vec![false; self.flags.len()];
             let wanted: HashSet<&str> = keys.iter().map(String::as_str).collect();
-            for (index, flag) in self.flags.iter().enumerate() {
-                if wanted.contains(flag.key.as_str()) {
-                    needed[index] = true;
-                    for &dependency in &self.transitive[index] {
-                        needed[dependency] = true;
-                    }
+            let mut pending: Vec<usize> = (0..self.flags.len())
+                .filter(|&index| wanted.contains(self.flags[index].key.as_str()))
+                .collect();
+            while let Some(index) = pending.pop() {
+                if !std::mem::replace(&mut needed[index], true) {
+                    pending.extend(self.dependencies[index].iter().copied());
                 }
             }
             needed

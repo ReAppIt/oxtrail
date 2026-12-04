@@ -1,7 +1,7 @@
 //! Ported from PostHog's `rust/feature-flags` (`flag_matching.rs`, `flag_match_reason.rs`, `flag_matching_utils.rs`,
 //! `handler/properties.rs`; MIT), see THIRD_PARTY_NOTICES.md. One request's evaluation; the caller does the reads.
 
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -9,14 +9,14 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use super::hash;
-use super::matching::match_property;
-use super::model::{Condition, Flag, Operator, Property, PropertyKind, enrollment_key};
+use super::matching::{Actual, Derived, MatchError, Work, lookup_key, match_actual};
+use super::model::{Condition, Flag, Operator, Payload, Property, PropertyKind, enrollment_key};
 use super::snapshot::{RequestFilter, Selection, Snapshot};
 
 pub type Properties = HashMap<String, Value>;
 
-/// Bytes of property values one request's filters may read; past it, the flags left answer `failed` (`timeout`).
-pub const MAX_MATCHED_BYTES: usize = 32 * 1024 * 1024;
+/// Work one request's filters may do, about 0.1 s; past it, the flags left answer `failed` (`timeout`).
+pub const MAX_WORK: u64 = 100_000_000;
 
 /// Person properties an absent `$initial_<name>` is filled from.
 const INITIAL_SOURCES: [&str; 44] = [
@@ -125,8 +125,10 @@ pub enum EvalError {
     Database,
     /// A flag this one depends on failed, and its value could change this answer.
     DependencyFailed,
-    /// The request's filters read [`MAX_MATCHED_BYTES`] of property values before this flag.
+    /// The request's filters did [`MAX_WORK`] before or in this flag.
     Exhausted,
+    /// The experience continuity overrides couldn't be read.
+    HashKeyOverride,
 }
 
 impl EvalError {
@@ -135,6 +137,7 @@ impl EvalError {
             Self::Database => "database_error",
             Self::DependencyFailed => "dependency_failed",
             Self::Exhausted => "timeout",
+            Self::HashKeyOverride => "hash_key_override_error",
         }
     }
 
@@ -143,6 +146,7 @@ impl EvalError {
             Self::Database => "Database connection error during evaluation",
             Self::DependencyFailed => "Flag dependency failed to evaluate",
             Self::Exhausted => "Flag evaluation exceeded the work one request may do",
+            Self::HashKeyOverride => "Failed to fetch hash key override for experience continuity",
         }
     }
 }
@@ -154,7 +158,7 @@ pub struct Match {
     pub variant: Option<String>,
     pub reason: Reason,
     pub condition_index: Option<usize>,
-    pub payload: Option<Value>,
+    pub payload: Option<Payload>,
 }
 
 impl Match {
@@ -293,26 +297,44 @@ enum GroupTypes {
     Failed,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 enum PersonState {
     /// Never read: an absent key is unknown, so a filter on it fails closed.
     Pending,
     Skipped,
-    Fetched(Properties),
+    Fetched,
 }
 
-/// One evaluated flag.
+/// One evaluated flag, by its index in the snapshot.
 #[derive(Debug)]
-pub struct Evaluated<'s> {
-    pub flag: &'s Flag,
+pub struct Evaluated {
+    pub index: usize,
     pub result: Result<Match, EvalError>,
 }
 
 /// The request's answer, in evaluation order.
 #[derive(Debug)]
-pub struct Evaluation<'s> {
-    pub flags: Vec<Evaluated<'s>>,
+pub struct Evaluation {
+    pub snapshot: Arc<Snapshot>,
+    pub flags: Vec<Evaluated>,
     pub errors: bool,
+}
+
+impl Evaluation {
+    pub fn empty(snapshot: Arc<Snapshot>) -> Self {
+        Self {
+            snapshot,
+            flags: Vec::new(),
+            errors: false,
+        }
+    }
+
+    /// Each evaluated flag with its result, in evaluation order.
+    pub fn iter(&self) -> impl Iterator<Item = (&Flag, &Result<Match, EvalError>)> {
+        self.flags
+            .iter()
+            .map(|evaluated| (&self.snapshot.flags()[evaluated.index], &evaluated.result))
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -321,28 +343,54 @@ enum Answer {
     NoMatch,
 }
 
-/// Evaluates a snapshot for one request: `new`, then the reads it asks for, then `evaluate`.
-pub struct Matcher<'s> {
-    snapshot: &'s Snapshot,
-    ctx: &'s Context,
+/// What [`Matcher::continuity`] asks to read: the overrides of these distinct ids' persons, the first's winning.
+#[derive(Debug, PartialEq)]
+pub struct ContinuityRead {
+    pub distinct_ids: Vec<String>,
+}
+
+type DerivedValues = HashMap<String, Arc<Derived>>;
+
+/// Evaluates a snapshot for one request: `new`, then the reads it asks for, then `evaluate`. It owns what it
+/// reads, so each step may run on a thread of its own.
+pub struct Matcher {
+    snapshot: Arc<Snapshot>,
+    ctx: Context,
     selection: Selection,
     errors: bool,
     group_types: GroupTypes,
     person: PersonState,
-    stored_groups: HashMap<i32, Properties>,
+    stored_person: Properties,
+    stored_groups: RefCell<HashMap<i32, Properties>>,
+    /// Group type indexes whose stored group was read, found or not.
+    fetched_groups: HashSet<i32>,
+    group_overrides: RefCell<HashMap<String, Properties>>,
     prepared: Vec<usize>,
     failed: HashMap<usize, EvalError>,
     results: HashMap<i64, FlagValue>,
     failed_ids: HashSet<i64>,
-    merged_person: OnceCell<Arc<Properties>>,
+    merged_person: Properties,
     merged_groups: RefCell<HashMap<i32, Arc<Properties>>>,
-    matched_bytes: Cell<usize>,
-    /// The flag being evaluated met [`MAX_MATCHED_BYTES`].
+    /// Each request value's parsed forms, by group type index (`None`: the person) and key.
+    derived: RefCell<HashMap<Option<i32>, DerivedValues>>,
+    group_context: bool,
+    work: Work,
+    /// The flag being evaluated ran out of [`MAX_WORK`].
     cut: Cell<bool>,
 }
 
-impl<'s> Matcher<'s> {
-    pub fn new(snapshot: &'s Snapshot, ctx: &'s Context, filter: &RequestFilter) -> Self {
+impl Matcher {
+    pub fn new(snapshot: Arc<Snapshot>, ctx: Context, filter: &RequestFilter) -> Self {
+        Self::with_work(snapshot, ctx, filter, MAX_WORK)
+    }
+
+    /// A matcher whose filters may do `work` units.
+    pub fn with_work(
+        snapshot: Arc<Snapshot>,
+        ctx: Context,
+        filter: &RequestFilter,
+        work: u64,
+    ) -> Self {
         let selection = snapshot.select(filter);
         Self {
             snapshot,
@@ -351,14 +399,19 @@ impl<'s> Matcher<'s> {
             selection,
             group_types: GroupTypes::Unread,
             person: PersonState::Pending,
-            stored_groups: HashMap::new(),
+            stored_person: Properties::new(),
+            stored_groups: RefCell::default(),
+            fetched_groups: HashSet::new(),
+            group_overrides: RefCell::default(),
             prepared: Vec::new(),
             failed: HashMap::new(),
             results: HashMap::new(),
             failed_ids: HashSet::new(),
-            merged_person: OnceCell::new(),
+            merged_person: Properties::new(),
             merged_groups: RefCell::default(),
-            matched_bytes: Cell::new(0),
+            derived: RefCell::default(),
+            group_context: false,
+            work: Work::new(work),
             cut: Cell::new(false),
         }
     }
@@ -367,8 +420,17 @@ impl<'s> Matcher<'s> {
         self.selection.stages.iter().flatten().copied()
     }
 
-    fn flag(&self, index: usize) -> &'s Flag {
+    fn flag(&self, index: usize) -> &Flag {
         &self.snapshot.flags()[index]
+    }
+
+    pub fn context(&self) -> &Context {
+        &self.ctx
+    }
+
+    /// Work the filters did so far.
+    pub fn work_spent(&self) -> u64 {
+        self.work.spent()
     }
 
     /// Whether every flag is left out, so the answer is empty without any read.
@@ -413,7 +475,7 @@ impl<'s> Matcher<'s> {
             self.person = PersonState::Skipped;
             return None;
         }
-        let ctx = self.ctx;
+        let ctx = &self.ctx;
         let supplied = |key: &str| {
             ctx.person_overrides.contains_key(key) || ctx.known_absent.person.contains(key)
         };
@@ -467,10 +529,13 @@ impl<'s> Matcher<'s> {
     pub fn stored(&mut self, stored: Result<Stored, ()>, asked: &Reads) {
         match stored {
             Ok(Stored { person, mut groups }) => {
-                self.person = PersonState::Fetched(person);
+                self.person = PersonState::Fetched;
+                self.stored_person = person;
+                let stored_groups = self.stored_groups.get_mut();
                 for (index, _) in &asked.groups {
                     let properties = groups.remove(index).unwrap_or_default();
-                    self.stored_groups.insert(*index, properties);
+                    stored_groups.insert(*index, properties);
+                    self.fetched_groups.insert(*index);
                 }
             }
             Err(()) => {
@@ -482,15 +547,50 @@ impl<'s> Matcher<'s> {
         }
     }
 
-    /// Evaluates the selected flags stage by stage.
-    pub fn evaluate(mut self) -> Evaluation<'s> {
-        let snapshot = self.snapshot;
+    /// The continuity overrides to read: PostHog reads them only when a selected continuity flag's hash matters.
+    pub fn continuity(&self) -> Option<ContinuityRead> {
         if self.is_empty() {
-            return Evaluation {
-                flags: Vec::new(),
-                errors: false,
-            };
+            return None;
         }
+        let needed = self.selected().any(|index| {
+            let flag = self.flag(index);
+            flag.has_experience_continuity()
+                && (flag.has_hash_dependent_variants() || flag.has_partial_rollout())
+        });
+        if !needed {
+            return None;
+        }
+        let mut distinct_ids = vec![self.ctx.distinct_id.clone()];
+        distinct_ids.extend(self.ctx.anon_distinct_id.clone());
+        Some(ContinuityRead { distinct_ids })
+    }
+
+    /// The overrides [`Self::continuity`] asked for by flag key, or `Err`: then every continuity flag fails.
+    pub fn set_continuity(&mut self, overrides: Result<HashMap<String, String>, ()>) {
+        match overrides {
+            Ok(overrides) => self.ctx.hash_key_overrides = overrides,
+            Err(()) => {
+                self.errors = true;
+                for index in self.selected().collect::<Vec<_>>() {
+                    if self.flag(index).ensure_experience_continuity {
+                        self.failed
+                            .entry(index)
+                            .or_insert(EvalError::HashKeyOverride);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Evaluates the selected flags stage by stage.
+    pub fn evaluate(mut self) -> Evaluation {
+        let snapshot = Arc::clone(&self.snapshot);
+        if self.is_empty() {
+            return Evaluation::empty(snapshot);
+        }
+        self.group_context = self.request_has_group_context();
+        self.merged_person = self.merge_person();
+        *self.group_overrides.get_mut() = std::mem::take(&mut self.ctx.group_overrides);
         for (index, flag) in snapshot.flags().iter().enumerate() {
             if self.selection.filtered_out[index] {
                 self.results.insert(flag.id, FlagValue::Boolean(false));
@@ -499,14 +599,14 @@ impl<'s> Matcher<'s> {
         self.failed_ids = self
             .failed
             .keys()
-            .map(|&index| self.flag(index).id)
+            .map(|&index| snapshot.flags()[index].id)
             .collect();
         let stages = std::mem::take(&mut self.selection.stages);
         let mut flags = Vec::new();
         for stage in stages {
             let mut stage_failed = Vec::new();
             for index in stage {
-                let flag = self.flag(index);
+                let flag = &snapshot.flags()[index];
                 let result = if let Some(&error) = self.failed.get(&index) {
                     Err(error)
                 } else if self.selection.missing[index] {
@@ -531,11 +631,12 @@ impl<'s> Matcher<'s> {
                     }
                     result
                 };
-                flags.push(Evaluated { flag, result });
+                flags.push(Evaluated { index, result });
             }
             self.failed_ids.extend(stage_failed);
         }
         Evaluation {
+            snapshot,
             flags,
             errors: self.errors,
         }
@@ -543,7 +644,7 @@ impl<'s> Matcher<'s> {
 
     fn get_match(&self, flag: &Flag) -> Result<Match, EvalError> {
         if flag.filters.feature_enrollment == Some(true)
-            && let Some(value) = self.person_properties().get(&enrollment_key(&flag.key))
+            && let Some(value) = self.merged_person.get(&enrollment_key(&flag.key))
         {
             return Ok(Match {
                 enabled: value == &Value::Bool(true) || value.as_str() == Some("true"),
@@ -574,7 +675,7 @@ impl<'s> Matcher<'s> {
         let mut answers: Vec<Answer> = Vec::new();
         let mut group_error = false;
         let mut group_error_can_exit = false;
-        let group_context = self.request_has_group_context();
+        let group_context = self.group_context;
         for (index, condition) in flag.filters.groups.iter().enumerate() {
             let aggregation = condition.aggregation(flag.aggregation());
             if aggregation.is_none()
@@ -668,12 +769,14 @@ impl<'s> Matcher<'s> {
                         true
                     }
                     PropertyKind::Person | PropertyKind::PersonMetadata | PropertyKind::Group => {
-                        let values = self.resolve(property, aggregation);
-                        if !self.spend(values.get(&property.key)) {
-                            return (false, Reason::NoConditionMatch);
+                        match self.property_matches(property, aggregation) {
+                            Ok(matched) => matched,
+                            Err(MatchError::Exhausted) => {
+                                self.cut.set(true);
+                                return (false, Reason::NoConditionMatch);
+                            }
+                            Err(_) => false,
                         }
-                        let partial = self.needs_partial_properties(property, aggregation);
-                        match_property(property, &values, partial, self.ctx.now).unwrap_or(false)
                     }
                 };
                 if !matched {
@@ -694,19 +797,53 @@ impl<'s> Matcher<'s> {
         }
     }
 
-    /// Counts a value a filter reads against [`MAX_MATCHED_BYTES`]; `false` once the request has read them all.
-    fn spend(&self, value: Option<&Value>) -> bool {
-        let cost = match value {
-            Some(Value::String(text)) => text.len(),
-            Some(other) => crate::intake::json_len(other),
-            None => 0,
+    /// One person or group filter against the request's merged values, each value read once per request.
+    fn property_matches(
+        &self,
+        property: &Property,
+        aggregation: Option<i32>,
+    ) -> Result<bool, MatchError> {
+        let scope = property.group_index(aggregation);
+        let group;
+        let values: &Properties = match scope {
+            Some(index) => {
+                group = self.group_properties(index);
+                &group
+            }
+            None if property.kind == PropertyKind::Group => return self.match_absent(property),
+            None => &self.merged_person,
         };
-        let spent = self.matched_bytes.get().saturating_add(cost.max(1));
-        self.matched_bytes.set(spent);
-        if spent > MAX_MATCHED_BYTES {
-            self.cut.set(true);
+        let key = lookup_key(property, property.prepared());
+        if self.needs_partial_properties(property, aggregation) && !values.contains_key(key) {
+            return Err(MatchError::MissingProperty);
         }
-        spent <= MAX_MATCHED_BYTES
+        let Some(value) = values.get(key) else {
+            return match_actual(property, None, self.ctx.now, &self.work);
+        };
+        let derived = self.derived(scope, key);
+        let actual = Actual {
+            value,
+            derived: &derived,
+        };
+        match_actual(property, Some(actual), self.ctx.now, &self.work)
+    }
+
+    fn match_absent(&self, property: &Property) -> Result<bool, MatchError> {
+        if self.needs_partial_properties(property, None) {
+            return Err(MatchError::MissingProperty);
+        }
+        match_actual(property, None, self.ctx.now, &self.work)
+    }
+
+    fn derived(&self, scope: Option<i32>, key: &str) -> Arc<Derived> {
+        let mut derived = self.derived.borrow_mut();
+        let scope = derived.entry(scope).or_default();
+        if let Some(found) = scope.get(key) {
+            return Arc::clone(found);
+        }
+        let created = Arc::new(Derived::default());
+        scope.insert(key.to_owned(), Arc::clone(&created));
+        created
     }
 
     fn condition_variant(
@@ -724,7 +861,7 @@ impl<'s> Matcher<'s> {
 
     /// The bucketing identifier: the group key, the device id, a continuity key, or the distinct id.
     fn identifier(&self, flag: &Flag, aggregation: Option<i32>) -> String {
-        let ctx = self.ctx;
+        let ctx = &self.ctx;
         if let Some(index) = aggregation {
             return self
                 .type_name(index)
@@ -787,7 +924,7 @@ impl<'s> Matcher<'s> {
         let Some(index) = property.group_index(aggregation) else {
             return false;
         };
-        if !self.request_has_group_context() {
+        if !self.group_context {
             return false;
         }
         let Some(name) = self.type_name(index) else {
@@ -802,66 +939,52 @@ impl<'s> Matcher<'s> {
             .groups
             .get(name)
             .is_some_and(|keys| keys.contains(&property.key));
-        !known_absent && !self.stored_groups.contains_key(&index)
+        !known_absent && !self.fetched_groups.contains(&index)
     }
 
-    fn resolve(&self, property: &Property, aggregation: Option<i32>) -> Arc<Properties> {
-        match property.group_index(aggregation) {
-            Some(index) => self.group_properties(index),
-            None if property.kind == PropertyKind::Group => Arc::default(),
-            None => self.person_properties(),
+    /// Stored ∪ overrides (overrides win), with the `$os` mirror and `$initial_*` fill, minus known-absent keys;
+    /// both are moved in, not copied.
+    fn merge_person(&mut self) -> Properties {
+        let fetched = matches!(self.person, PersonState::Fetched);
+        let mut merged = if fetched && !self.ctx.only_use_override_person_properties {
+            std::mem::take(&mut self.stored_person)
+        } else {
+            Properties::new()
+        };
+        merged.extend(std::mem::take(&mut self.ctx.person_overrides));
+        let absent = &self.ctx.known_absent.person;
+        let remove_absent =
+            |merged: &mut Properties| absent.iter().for_each(|key| _ = merged.remove(key));
+        remove_absent(&mut merged);
+        match (merged.get("$os"), merged.get("$os_name")) {
+            (Some(os), None) => _ = merged.insert("$os_name".into(), os.clone()),
+            (None, Some(os)) => _ = merged.insert("$os".into(), os.clone()),
+            _ => {}
         }
+        remove_absent(&mut merged);
+        for source in INITIAL_SOURCES {
+            if let Some(value) = merged.get(source).cloned() {
+                let initial = format!("$initial_{}", source.trim_start_matches('$'));
+                merged.entry(initial).or_insert(value);
+            }
+        }
+        remove_absent(&mut merged);
+        merged
     }
 
-    /// Stored ∪ overrides (overrides win), with the `$os` mirror and `$initial_*` fill, minus known-absent keys.
-    fn person_properties(&self) -> Arc<Properties> {
-        Arc::clone(self.merged_person.get_or_init(|| {
-            let ctx = self.ctx;
-            let mut merged = match &self.person {
-                PersonState::Fetched(stored) if !ctx.only_use_override_person_properties => {
-                    stored.clone()
-                }
-                _ => Properties::new(),
-            };
-            merged.extend(
-                ctx.person_overrides
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value.clone())),
-            );
-            let absent = &ctx.known_absent.person;
-            let remove_absent =
-                |merged: &mut Properties| absent.iter().for_each(|key| _ = merged.remove(key));
-            remove_absent(&mut merged);
-            match (merged.get("$os"), merged.get("$os_name")) {
-                (Some(os), None) => _ = merged.insert("$os_name".into(), os.clone()),
-                (None, Some(os)) => _ = merged.insert("$os".into(), os.clone()),
-                _ => {}
-            }
-            remove_absent(&mut merged);
-            for source in INITIAL_SOURCES {
-                if let Some(value) = merged.get(source).cloned() {
-                    let initial = format!("$initial_{}", source.trim_start_matches('$'));
-                    merged.entry(initial).or_insert(value);
-                }
-            }
-            remove_absent(&mut merged);
-            Arc::new(merged)
-        }))
-    }
-
-    /// Stored ∪ overrides for one group type (overrides win), minus its known-absent keys.
+    /// Stored ∪ overrides for one group type (overrides win), minus its known-absent keys; moved in, not copied.
     fn group_properties(&self, index: i32) -> Arc<Properties> {
         if let Some(found) = self.merged_groups.borrow().get(&index) {
             return Arc::clone(found);
         }
-        let mut merged = self.stored_groups.get(&index).cloned().unwrap_or_default();
+        let mut merged = self
+            .stored_groups
+            .borrow_mut()
+            .remove(&index)
+            .unwrap_or_default();
         if let Some(name) = self.type_name(index) {
-            if let Some(overrides) = self.ctx.group_overrides.get(name) {
-                merged.extend(
-                    overrides
-                        .iter()
-                        .map(|(key, value)| (key.clone(), value.clone())),
-                );
+            if let Some(overrides) = self.group_overrides.borrow_mut().remove(name) {
+                merged.extend(overrides);
             }
             for key in self.ctx.known_absent.groups.get(name).into_iter().flatten() {
                 merged.remove(key);

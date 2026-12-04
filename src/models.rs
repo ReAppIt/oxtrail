@@ -882,6 +882,23 @@ pub struct FeatureFlag {
     /// Unix time in milliseconds.
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+
+    /// Bytes the flag holds once compiled (`flags::model::Flag::weight`); `None` on rows written before it.
+    pub weight: Option<i64>,
+}
+
+/// A person's bucketing key for one experience-continuity flag, PostHog's `posthog_featureflaghashkeyoverride`.
+#[derive(Debug, toasty::Model)]
+#[key(project_id, person_id, feature_flag_key)]
+pub struct FlagHashKeyOverride {
+    pub project_id: uuid::Uuid,
+
+    pub person_id: uuid::Uuid,
+
+    pub feature_flag_key: String,
+
+    /// The `$anon_distinct_id` the person had when the flag first needed it.
+    pub hash_key: String,
 }
 
 /// A survey the SDKs show, as PostHog's `posthog_survey`; the JSON fields are stored as validated.

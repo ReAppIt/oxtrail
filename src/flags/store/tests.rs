@@ -10,11 +10,11 @@ fn empty() -> Arc<Snapshot> {
 fn a_load_that_overlaps_a_write_is_not_kept() {
     let project = Uuid::now_v7();
     let mut cache = Cache::default();
-    let read_before_the_write = cache.generation;
+    let read_before_the_write = cache.generation(project);
     cache.forget(project);
     cache.keep(project, read_before_the_write, empty(), 10);
     assert!(cache.hit(project).is_none());
-    let read_after_the_write = cache.generation;
+    let read_after_the_write = cache.generation(project);
     cache.keep(project, read_after_the_write, empty(), 10);
     assert!(cache.hit(project).is_some());
     cache.forget(project);
@@ -23,20 +23,33 @@ fn a_load_that_overlaps_a_write_is_not_kept() {
 }
 
 #[test]
+fn a_write_to_one_project_keeps_another_projects_load() {
+    let (written, loaded) = (Uuid::now_v7(), Uuid::now_v7());
+    let mut cache = Cache::default();
+    let read = cache.generation(loaded);
+    cache.forget(written);
+    cache.keep(loaded, read, empty(), 10);
+    assert!(cache.hit(loaded).is_some());
+}
+
+/// A snapshot's weight in the cache tests.
+const WEIGHT: usize = 1024;
+
+#[test]
 fn the_cache_is_bounded_and_drops_the_least_used() {
     let mut cache = Cache::default();
     let first = Uuid::now_v7();
-    cache.insert(first, empty(), FLAG_WEIGHT);
+    cache.insert(first, empty(), WEIGHT);
     let mut projects = Vec::new();
     for _ in 0..MAX_CACHED_PROJECTS {
         let project = Uuid::now_v7();
-        cache.insert(project, empty(), FLAG_WEIGHT);
+        cache.insert(project, empty(), WEIGHT);
         projects.push(project);
     }
     assert_eq!(cache.entries.len(), MAX_CACHED_PROJECTS);
     assert!(cache.hit(first).is_none());
     cache.hit(projects[0]);
-    cache.insert(Uuid::now_v7(), empty(), MAX_CACHED_BYTES - FLAG_WEIGHT);
+    cache.insert(Uuid::now_v7(), empty(), MAX_CACHED_BYTES - WEIGHT);
     assert!(cache.bytes <= MAX_CACHED_BYTES);
     assert!(cache.entries.contains_key(&projects[0]));
     cache.insert(Uuid::now_v7(), empty(), MAX_CACHED_BYTES + 1);

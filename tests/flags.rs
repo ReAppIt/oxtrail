@@ -989,14 +989,40 @@ async fn a_project_holds_at_most_2000_flags() {
     );
 }
 
+async fn weight(setup: &Setup, key: &str) -> i64 {
+    let rows = toasty::sql::query("SELECT weight FROM feature_flags WHERE key = ?1")
+        .column_types([toasty::stmt::Type::I64])
+        .bind(key.to_owned())
+        .exec(&mut setup.db.clone())
+        .await
+        .unwrap();
+    match &rows[0] {
+        toasty::stmt::Value::Record(record) => match record.fields[0] {
+            toasty::stmt::Value::I64(weight) => weight,
+            ref other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    }
+}
+
 #[tokio::test]
-async fn a_projects_flags_hold_at_most_8_mib_of_filters() {
+async fn a_projects_flags_hold_at_most_8_mib_once_compiled() {
     let setup = Setup::new().await;
     let flag = setup.boolean("checkout").await;
     let id = flag["id"].as_i64().unwrap();
-    let own = flag["filters"].to_string().len();
-    let filler = |bytes: usize| format!(r#"{{"groups":[],"x":"{}"}}"#, "a".repeat(bytes - 20));
-    insert_flags(&setup, 1, &filler(8 * 1024 * 1024 - own)).await;
+    let own = weight(&setup, "checkout").await;
+    assert!(own > flag["filters"].to_string().len() as i64);
+    insert_flags(&setup, 1, r#"{"groups":[]}"#).await;
+    let filler = |bytes: i64| {
+        let mut db = setup.db.clone();
+        async move {
+            toasty::sql::statement("UPDATE feature_flags SET weight = ?1 WHERE key = 'filler-0'")
+                .bind(bytes)
+                .exec(&mut db)
+                .await
+        }
+    };
+    filler(8 * 1024 * 1024 - own).await.unwrap();
     let (status, answer) = setup
         .send(
             Method::PATCH,
@@ -1005,11 +1031,7 @@ async fn a_projects_flags_hold_at_most_8_mib_of_filters() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{answer}");
-    toasty::sql::statement("UPDATE feature_flags SET filters = ?1 WHERE key = 'filler-0'")
-        .bind(filler(8 * 1024 * 1024 - own + 1))
-        .exec(&mut setup.db.clone())
-        .await
-        .unwrap();
+    filler(8 * 1024 * 1024 - own + 1).await.unwrap();
     let (status, answer) = setup
         .send(
             Method::PATCH,
@@ -1020,7 +1042,7 @@ async fn a_projects_flags_hold_at_most_8_mib_of_filters() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(
         answer["detail"],
-        "The project's flags would have 8388609 bytes of filters in all; a project can have at most 8388608."
+        "The project's flags would hold 8388609 bytes once compiled; a project can hold at most 8388608."
     );
 }
 
@@ -1562,7 +1584,523 @@ async fn a_flags_body_is_bounded_before_it_is_read_and_decoded_inside_the_budget
     let large = json!({"distinct_id": "ann", "person_properties": {"bio": "a".repeat(40_000)}});
     assert_eq!(
         setup.flags("/flags/?v=2", large).await.0,
-        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::GATEWAY_TIMEOUT,
         "the body and its decoded text are more than the budget holds"
+    );
+}
+
+#[tokio::test]
+async fn a_flags_body_counts_its_parsed_tree_and_is_refused_with_the_504_sdks_retry() {
+    let setup = Setup::with(|state| state.in_flight = Budget::new(64 * 1024)).await;
+    let zeros =
+        |count: usize| json!({"distinct_id": "ann", "person_properties": {"k0": vec![0; count]}});
+    assert_eq!(
+        setup.flags("/flags/?v=2", zeros(400)).await.0,
+        StatusCode::OK
+    );
+    // 8 KB of text, whose 4,000 values take about 200 KB once parsed.
+    let request = Request::post("/flags/?v=2")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"token": setup.token, "distinct_id": "ann", "person_properties": {"k0": vec![0; 4_000]}})
+                .to_string(),
+        ))
+        .unwrap();
+    let response = setup.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+}
+
+// Ported from PostHog's `rust/feature-flags/tests/test_experience_continuity.rs` (MIT), see THIRD_PARTY_NOTICES.md.
+
+impl Setup {
+    /// A continuity flag at 50%, or split 50/50 between `control` and `test` when `variants`.
+    async fn continuity_flag(&self, key: &str, variants: bool) {
+        let filters = if variants {
+            json!({"groups": [{"rollout_percentage": 100}], "multivariate": {"variants": [
+                {"key": "control", "rollout_percentage": 50}, {"key": "test", "rollout_percentage": 50}]}})
+        } else {
+            json!({"groups": [{"rollout_percentage": 50}]})
+        };
+        self.create(json!({"key": key, "filters": filters, "ensure_experience_continuity": true}))
+            .await;
+    }
+
+    async fn enabled(&self, key: &str, body: Value) -> bool {
+        let (status, answer) = self.flags("/flags/?v=2", body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        answer["flags"][key]["enabled"].as_bool().unwrap()
+    }
+
+    async fn variant(&self, key: &str, body: Value) -> String {
+        let (status, answer) = self.flags("/flags/?v=2", body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        answer["flags"][key]["variant"].as_str().unwrap().to_owned()
+    }
+
+    /// The first `{prefix}{n}` whose own hash gives `enabled`.
+    async fn bucketed(&self, key: &str, prefix: &str, enabled: bool) -> String {
+        for n in 0..100 {
+            let id = format!("{prefix}{n}");
+            if self.enabled(key, json!({"distinct_id": id})).await == enabled {
+                return id;
+            }
+        }
+        panic!("no {prefix} id evaluates to {enabled}");
+    }
+
+    /// `(person, flag key, hash key)` of every stored override of this project.
+    async fn hash_keys(&self) -> Vec<(uuid::Uuid, String, String)> {
+        use toasty::stmt::{Type, Value as Sql};
+        let rows = toasty::sql::query(
+            "SELECT person_id, feature_flag_key, hash_key FROM flag_hash_key_overrides WHERE project_id = ?1",
+        )
+        .column_types([Type::Bytes, Type::String, Type::String])
+        .bind(self.project_id.as_bytes().to_vec())
+        .exec(&mut self.db.clone())
+        .await
+        .unwrap();
+        rows.into_iter()
+            .map(|row| match row {
+                Sql::Record(record) => match &record.fields[..] {
+                    [Sql::Bytes(person), Sql::String(key), Sql::String(hash_key)] => (
+                        uuid::Uuid::from_slice(person).unwrap(),
+                        key.clone(),
+                        hash_key.clone(),
+                    ),
+                    other => panic!("{other:?}"),
+                },
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    /// Waits until the writer has stored an override with `hash_key` for `distinct_id`'s person.
+    async fn until_stored(&self, distinct_id: &str, hash_key: &str) {
+        let person = persons::store::person_id(self.project_id, distinct_id);
+        for _ in 0..1_000 {
+            if self
+                .hash_keys()
+                .await
+                .iter()
+                .any(|(owner, _, stored)| *owner == person && stored == hash_key)
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("no override {hash_key} stored for {distinct_id}");
+    }
+}
+
+#[tokio::test]
+async fn continuity_keeps_the_anonymous_value_after_identify() {
+    let setup = Setup::new().await;
+    setup.continuity_flag("experience", false).await;
+    let user = setup.bucketed("experience", "user-", false).await;
+    let anon = setup.bucketed("experience", "anon-", true).await;
+    setup.ingest(&[("$pageview", &user, json!({}))]).await;
+    assert!(
+        setup
+            .enabled(
+                "experience",
+                json!({"distinct_id": user, "$anon_distinct_id": anon})
+            )
+            .await
+    );
+    setup.until_stored(&user, &anon).await;
+    assert!(
+        setup
+            .enabled("experience", json!({"distinct_id": user}))
+            .await,
+        "without $anon_distinct_id the stored override holds"
+    );
+}
+
+#[tokio::test]
+async fn a_distinct_id_linked_to_the_person_later_reads_its_override() {
+    let setup = Setup::new().await;
+    setup.continuity_flag("merge-test", false).await;
+    let initial = setup.bucketed("merge-test", "initial-", false).await;
+    let anon = setup.bucketed("merge-test", "anon-", true).await;
+    setup.ingest(&[("$pageview", &initial, json!({}))]).await;
+    let body = json!({"distinct_id": initial, "$anon_distinct_id": anon});
+    assert!(setup.enabled("merge-test", body).await);
+    setup.until_stored(&initial, &anon).await;
+    let merged = setup.bucketed("merge-test", "merged-", false).await;
+    setup
+        .ingest(&[("$identify", &initial, json!({"$anon_distinct_id": merged}))])
+        .await;
+    assert!(
+        setup
+            .enabled("merge-test", json!({"distinct_id": merged}))
+            .await
+    );
+}
+
+#[tokio::test]
+async fn a_merge_moves_the_merged_persons_overrides_to_the_survivor() {
+    let setup = Setup::new().await;
+    setup.continuity_flag("merge-move", false).await;
+    let visitor = setup.bucketed("merge-move", "visitor-", false).await;
+    let member = setup.bucketed("merge-move", "member-", false).await;
+    let anon = setup.bucketed("merge-move", "anon-", true).await;
+    setup
+        .ingest(&[
+            ("$pageview", &visitor, json!({})),
+            ("$pageview", &member, json!({})),
+        ])
+        .await;
+    let body = json!({"distinct_id": visitor, "$anon_distinct_id": anon});
+    assert!(setup.enabled("merge-move", body).await);
+    setup.until_stored(&visitor, &anon).await;
+    setup
+        .ingest(&[("$identify", &member, json!({"$anon_distinct_id": visitor}))])
+        .await;
+    let survivor = persons::store::person_id(setup.project_id, &member);
+    assert_eq!(
+        setup.hash_keys().await,
+        [(survivor, "merge-move".to_owned(), anon.clone())]
+    );
+    assert!(
+        setup
+            .enabled("merge-move", json!({"distinct_id": member}))
+            .await
+    );
+}
+
+#[tokio::test]
+async fn anon_distinct_id_in_person_properties_sets_the_override() {
+    let setup = Setup::new().await;
+    setup.continuity_flag("experience", false).await;
+    let user = setup.bucketed("experience", "user-", false).await;
+    let anon = setup.bucketed("experience", "anon-", true).await;
+    setup.ingest(&[("$pageview", &user, json!({}))]).await;
+    let body = json!({"distinct_id": user, "person_properties": {"$anon_distinct_id": anon, "other_prop": "x"}});
+    assert!(setup.enabled("experience", body).await);
+    setup.until_stored(&user, &anon).await;
+    assert!(
+        setup
+            .enabled("experience", json!({"distinct_id": user}))
+            .await
+    );
+}
+
+#[tokio::test]
+async fn a_top_level_anon_distinct_id_wins_over_person_properties() {
+    let setup = Setup::new().await;
+    setup.continuity_flag("experience", false).await;
+    let on = setup.bucketed("experience", "on-", true).await;
+    let off = setup.bucketed("experience", "off-", false).await;
+    setup
+        .ingest(&[("$pageview", "precedence", json!({}))])
+        .await;
+    let body = json!({"distinct_id": "precedence", "$anon_distinct_id": on,
+        "person_properties": {"$anon_distinct_id": off}});
+    assert!(setup.enabled("experience", body).await);
+}
+
+#[tokio::test]
+async fn without_a_person_the_anon_distinct_id_picks_the_variant_and_nothing_is_stored() {
+    let setup = Setup::new().await;
+    setup.continuity_flag("no-person", true).await;
+    let anon_variant = setup
+        .variant("no-person", json!({"distinct_id": "anon_user_123"}))
+        .await;
+    let body = json!({"distinct_id": "identified_user_456", "$anon_distinct_id": "anon_user_123"});
+    assert_eq!(setup.variant("no-person", body).await, anon_variant);
+    assert_eq!(setup.hash_keys().await, []);
+}
+
+/// Two distinct ids whose own hashes give `control` and `test`.
+async fn split(setup: &Setup, key: &str) -> (String, String) {
+    let (mut control, mut test) = (None, None);
+    for n in 0..40 {
+        let id = format!("cookieless_visitor_{n}");
+        match setup
+            .variant(key, json!({"distinct_id": id}))
+            .await
+            .as_str()
+        {
+            "control" => control.get_or_insert(id),
+            _ => test.get_or_insert(id),
+        };
+        if let (Some(control), Some(test)) = (&control, &test) {
+            return (control.clone(), test.clone());
+        }
+    }
+    panic!("no split of {key}");
+}
+
+#[tokio::test]
+async fn the_cookieless_sentinel_is_no_hash_key() {
+    let setup = Setup::new().await;
+    setup.continuity_flag("sentinel", true).await;
+    let (control, test) = split(&setup, "sentinel").await;
+    for (distinct_id, expected) in [(&control, "control"), (&test, "test")] {
+        setup.ingest(&[("$pageview", distinct_id, json!({}))]).await;
+        let body = json!({"distinct_id": distinct_id, "$anon_distinct_id": "$posthog_cookieless"});
+        assert_eq!(setup.variant("sentinel", body).await, expected);
+    }
+    assert_eq!(setup.hash_keys().await, []);
+}
+
+#[tokio::test]
+async fn a_stored_sentinel_override_is_replaced() {
+    let setup = Setup::new().await;
+    setup.continuity_flag("stored-sentinel", true).await;
+    let (control, test) = split(&setup, "stored-sentinel").await;
+    setup.ingest(&[("$pageview", &control, json!({}))]).await;
+    let person = persons::store::person_id(setup.project_id, &control);
+    toasty::sql::statement(
+        "INSERT INTO flag_hash_key_overrides (project_id, person_id, feature_flag_key, hash_key) VALUES (?1, ?2, ?3, ?4)",
+    )
+    .bind(setup.project_id.as_bytes().to_vec())
+    .bind(person.as_bytes().to_vec())
+    .bind("stored-sentinel".to_owned())
+    .bind("$posthog_cookieless".to_owned())
+    .exec(&mut setup.db.clone())
+    .await
+    .unwrap();
+    let body = json!({"distinct_id": control, "$anon_distinct_id": test});
+    assert_eq!(setup.variant("stored-sentinel", body).await, "test");
+    setup.until_stored(&control, &test).await;
+    assert_eq!(
+        setup
+            .variant("stored-sentinel", json!({"distinct_id": control}))
+            .await,
+        "test"
+    );
+    assert_eq!(
+        setup.hash_keys().await,
+        [(person, "stored-sentinel".to_owned(), test.clone())]
+    );
+}
+
+#[tokio::test]
+async fn flags_are_evaluated_in_turns_and_a_full_gate_answers_the_504_sdks_retry() {
+    use oxtrail::flags::gate::Gate;
+    use oxtrail::flags::store::Snapshots;
+    let mut shared = None;
+    let mut setup = Setup::with(|state| {
+        let snapshots = Snapshots::with_gate(
+            state.db.clone(),
+            Gate::new(1, 0, std::time::Duration::from_secs(60)),
+        );
+        state.flags = snapshots.clone();
+        shared = Some(snapshots);
+    })
+    .await;
+    let snapshots = shared.unwrap();
+    setup.boolean("checkout").await;
+    let ask = json!({"distinct_id": "ann"});
+    let (status, answer) = setup.flags("/flags/?v=2", ask.clone()).await;
+    assert_eq!(
+        (status, &answer["flags"]["checkout"]["enabled"]),
+        (StatusCode::OK, &json!(true))
+    );
+    let shop = setup.token.clone();
+    setup.switch(setup.create_project("Empty").await);
+    assert_eq!(
+        setup.flags("/flags/?v=2", ask.clone()).await.0,
+        StatusCode::OK
+    );
+
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let held = tokio::spawn({
+        let snapshots = snapshots.clone();
+        async move { snapshots.gate().run(move || wait.recv().ok()).await }
+    });
+    while snapshots.gate().free_turns() > 0 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        setup.flags("/flags/?v=2", ask.clone()).await.0,
+        StatusCode::OK,
+        "a project without flags takes no turn"
+    );
+    setup.token = shop;
+    assert_eq!(
+        setup.flags("/flags/?v=2", ask.clone()).await,
+        (
+            StatusCode::GATEWAY_TIMEOUT,
+            json!("Evaluation pool busy, timed out after 0ms. Please retry.")
+        )
+    );
+    release.send(()).unwrap();
+    held.await.unwrap().unwrap();
+    assert_eq!(setup.flags("/flags/?v=2", ask).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn without_a_session_a_known_and_an_unknown_token_answer_alike() {
+    let setup = Setup::new().await;
+    let answer = |token: String| {
+        let request = Request::get(format!(
+            "/api/projects/@current/feature_flags/?token={token}"
+        ))
+        .body(Body::empty())
+        .unwrap();
+        let app = setup.app.clone();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            (status, bytes)
+        }
+    };
+    let known = answer(setup.token.clone()).await;
+    assert_eq!(known.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(answer("phc_nope".to_owned()).await, known);
+}
+
+#[tokio::test]
+async fn a_changed_project_setting_or_token_is_served_at_once() {
+    let setup = Setup::new().await;
+    let recording = || setup.flags("/flags/?v=2&config=true", json!({"distinct_id": "ann"}));
+    let (status, answer) = recording().await;
+    assert_eq!(
+        (status, &answer["sessionRecording"]),
+        (StatusCode::OK, &json!(false))
+    );
+    let path = format!("/api/projects/{}/", setup.project);
+    let (status, _) = setup
+        .call(
+            Method::PATCH,
+            &path,
+            json!({"session_recording_opt_in": true}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, answer) = recording().await;
+    assert_eq!(answer["sessionRecording"]["endpoint"], "/s/");
+
+    let (status, reset) = setup
+        .call(Method::PATCH, &format!("{path}reset_token/"), Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reset}");
+    assert_eq!(
+        recording().await.0,
+        StatusCode::UNAUTHORIZED,
+        "the old token"
+    );
+    let body = json!({"distinct_id": "ann", "token": reset["api_token"]});
+    assert_eq!(setup.flags("/flags/?v=2", body).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn config_answers_hold_their_surveys_in_the_budget() {
+    let setup = Setup::with(|state| state.in_flight = Budget::new(16 * 1024)).await;
+    let config = |file: &str| {
+        let request = Request::get(format!("/array/{}/{file}", setup.token))
+            .body(Body::empty())
+            .unwrap();
+        let app = setup.app.clone();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let cached = response.headers().get(header::CACHE_CONTROL).is_some();
+            (response.status(), cached)
+        }
+    };
+    assert_eq!(config("config").await, (StatusCode::OK, true));
+    let surveys = format!("/api/projects/{}/surveys/", setup.project);
+    let question =
+        |n: usize| json!({"type": "open", "question": format!("{n} {}", "q".repeat(4_000))});
+    let body = json!({"name": "Long", "type": "popover", "questions": (0..5).map(question).collect::<Vec<_>>()});
+    let (status, survey) = setup.call(Method::POST, &surveys, body).await;
+    assert_eq!(status, StatusCode::CREATED, "{survey}");
+    let launch = format!("{surveys}{}/launch/", survey["id"].as_str().unwrap());
+    assert_eq!(
+        setup.call(Method::POST, &launch, Value::Null).await.0,
+        StatusCode::OK
+    );
+    let project = format!("/api/projects/{}/", setup.project);
+    let opt_in = json!({"surveys_opt_in": true});
+    assert_eq!(
+        setup.call(Method::PATCH, &project, opt_in).await.0,
+        StatusCode::OK
+    );
+
+    for file in ["config", "config.js"] {
+        assert_eq!(
+            config(file).await,
+            (StatusCode::SERVICE_UNAVAILABLE, false),
+            "{file}"
+        );
+    }
+    for path in ["/flags/?v=2&config=true", "/decide/?v=4"] {
+        let body = json!({"distinct_id": "ann"});
+        assert_eq!(
+            setup.flags(path, body).await.0,
+            StatusCode::GATEWAY_TIMEOUT,
+            "{path}"
+        );
+    }
+    let without = setup
+        .flags("/flags/?v=2", json!({"distinct_id": "ann"}))
+        .await;
+    assert_eq!(without.0, StatusCode::OK, "no surveys without config");
+}
+
+fn regex_filters(pattern: &str, operator: &str) -> Value {
+    json!({"groups": [{"properties": [
+        {"key": "email", "type": "person", "operator": operator, "value": pattern}], "rollout_percentage": 100}]})
+}
+
+#[tokio::test]
+async fn a_regex_past_the_engine_bound_is_refused_at_write_and_matches_nothing_at_load() {
+    let setup = Setup::new().await;
+    let (status, answer) = setup
+        .send(
+            Method::POST,
+            "",
+            json!({"key": "wide", "filters": regex_filters(r"\w{209}", "regex")}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        answer["detail"]
+            .as_str()
+            .unwrap()
+            .ends_with("invalid regex pattern"),
+        "{answer}"
+    );
+    insert_flags(
+        &setup,
+        1,
+        &regex_filters(r"\w{209}", "not_regex").to_string(),
+    )
+    .await;
+    let body = json!({"distinct_id": "ann", "person_properties": {"email": "short"}});
+    let (_, answer) = setup.flags("/flags/?v=2", body).await;
+    assert_eq!(answer["flags"]["filler-0"]["enabled"], false, "{answer}");
+    assert_eq!(
+        answer["flags"]["filler-0"]["reason"]["code"],
+        "no_condition_match"
+    );
+}
+
+#[tokio::test]
+async fn a_regex_weighs_its_compiled_automata_against_the_project_bound() {
+    let setup = Setup::new().await;
+    for n in 0..3 {
+        setup
+            .create(
+                json!({"key": format!("word-{n}"), "filters": regex_filters(r"\w{10}", "regex")}),
+            )
+            .await;
+    }
+    let (status, answer) = setup
+        .send(
+            Method::POST,
+            "",
+            json!({"key": "word-3", "filters": regex_filters(r"\w{10}", "regex")}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let detail = answer["detail"].as_str().unwrap();
+    assert!(
+        detail.ends_with("bytes once compiled; a project can hold at most 8388608."),
+        "{detail}"
     );
 }

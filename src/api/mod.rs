@@ -454,6 +454,7 @@ async fn update_project(
     })
     .exec(&mut db)
     .await;
+    state.tokens.forget_project(project.id);
     match updated {
         Ok(()) => Json(project_json(&project)).into_response(),
         Err(error) => unavailable(error),
@@ -481,22 +482,20 @@ async fn reset_token(
         Ok(token) => token,
         Err(error) => return unavailable(error),
     };
-    let old = project.api_token.clone();
     let mut db = state.db.clone();
-    match toasty::update!(project { api_token: token })
+    let updated = toasty::update!(project { api_token: token })
         .exec(&mut db)
-        .await
-    {
-        Ok(()) => {
-            state.tokens.forget(&old);
-            Json(project_json(&project)).into_response()
-        }
+        .await;
+    state.tokens.forget_project(project.id);
+    match updated {
+        Ok(()) => Json(project_json(&project)).into_response(),
         Err(error) => unavailable(error),
     }
 }
 
 /// `@current` in a project path with `?token=` (or `api_key`) is that token's project, as PostHog scopes the
-/// SDKs' requests; a token of no project answers 404. Runs before routing.
+/// SDKs' requests; a token of no project names no project, so the route answers as for any unknown one.
+/// Runs before routing.
 pub async fn current_by_token(
     State(state): State<AppState>,
     mut request: axum::extract::Request,
@@ -517,14 +516,7 @@ pub async fn current_by_token(
         return next.run(request).await;
     };
     let project = match state.tokens.project_id(&token).await {
-        Ok(Some(project)) => project.to_string(),
-        Ok(None) => {
-            return problem(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "There is no such project.",
-            );
-        }
+        Ok(project) => project.unwrap_or(uuid::Uuid::nil()).to_string(),
         Err(error) => return unavailable(error),
     };
     segments[3] = &project;

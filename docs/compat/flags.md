@@ -30,12 +30,21 @@ A deleted flag gives up its key: it becomes `<key>:deleted:<id>`, and restoring 
 Routes, query parameters, body encodings and the shape each SDK asks for are in [intake.md](intake.md) §3.
 
 **Order of work.** The body is bounded before it is read (2 MiB on the wire, from `Content-Length` and while it
-arrives; 4 MiB once decoded) and decoded inside intake's memory budget (503 when the budget is spent). Then the
-known-absent lists are checked (400), the token is checked (401), `distinct_id` is required unless
-`disable_flags` is true (400), and the project's flags are read from its snapshot. A project without flags, or a
-request with `disable_flags: true`, gets the empty answer without any other read. Nothing is written: a request
-reads the snapshot, the group types (only when a flag aggregates by group), and the stored person and groups
-(only when a flag reads a property the request doesn't carry), each read off the request's task.
+arrives; 4 MiB once decoded) and decoded inside intake's memory budget, which counts the body, its decoded text and
+the values it parses to, counted before they are built (504 with `Retry-After: 1` when the budget is spent: the
+SDKs retry 502 and 504 for flags, not 503). A body of up to 64 KiB without compression is decoded on the request's
+task, any other in an evaluation turn. Then the known-absent lists are checked (400), the token is checked (401),
+`distinct_id` is required unless `disable_flags` is true (400), and the project's flags are read from its
+snapshot. A project without flags, or a request with `disable_flags: true`, gets the empty answer without any
+other read or turn.
+
+**Turns.** Evaluation, and building a project's snapshot, run on the blocking pool in turns: half the cores, at
+least one, at once. Up to 1,024 requests a turn wait for one, each at most 2 s; past either, the request answers 504
+`Evaluation pool busy, timed out after <ms>ms. Please retry.`, PostHog's answer when its evaluation pool is busy.
+Between turns a request reads only what its flags need, off its task: the group types (when a flag aggregates by
+group), the stored person and groups (when a flag reads a property the request doesn't carry), and the continuity
+hash keys (below). The answer is encoded once, stored payloads as they are stored, and held in intake's budget
+until it is sent. Nothing is written on the request's task.
 
 **Evaluation** is PostHog's, step for step:
 
@@ -52,7 +61,9 @@ reads the snapshot, the group types (only when a flag aggregates by group), and 
   or sends `only_use_override_person_properties`. `$initial_*` and `$os` fall back as PostHog's do.
 - Matching follows PostHog's legacy rules: `exact` is truthy-equal (`"true"` matches `true`, numbers match their
   text), a property set to `null` counts as set, and dates (`is_date_before`, `is_date_after`, `is_date_exact`,
-  relative `-7d`) are read in UTC. `regex` uses `fancy_regex` with a 10,000-step backtrack limit, as PostHog does.
+  relative `-7d`) are read in UTC. `regex` uses `fancy_regex` with a 10,000-backtrack limit, as PostHog does;
+each automaton it compiles to is bounded (§7), and a stored pattern past the bound matches nothing and is logged.
+A request value is parsed once for every filter that reads it (as a date, number, version or lowered text).
 - A flag that depends on another (`type: "flag"`) sees that flag's answer for this request; dependencies are
   evaluated in stages computed when the snapshot is built.
 - A condition on a group type whose key the request doesn't send (`groups`) is skipped; a flag left with no
@@ -66,8 +77,16 @@ reads the snapshot, the group types (only when a flag aggregates by group), and 
   flags for server SDKs and `server` flags for browsers and apps, and a caller that is neither gets only `all`
   flags; `only_evaluate_survey_feature_flags` keeps only survey flags. Inactive and deleted flags are never
   evaluated or listed.
-- Experience continuity: a continuity flag hashes on `$anon_distinct_id` when the request sends one, else on the
-  distinct id. Overrides are not stored yet (§5).
+- Experience continuity (`ensure_experience_continuity`), as PostHog: when a selected continuity flag's value
+  depends on the hash (a rollout under 100% or variants), the persons of `distinct_id` and `$anon_distinct_id`
+  and their stored hash keys are read. A continuity flag hashes on the stored key (the distinct id's person
+  first), else on `$anon_distinct_id`, else on the distinct id. When the request sends `$anon_distinct_id` (other
+  than the cookieless sentinel `$posthog_cookieless`), a person was found and an active continuity flag has no key
+  for them, the writer stores `$anon_distinct_id` for every active continuity flag each found person lacks (a
+  stored sentinel is replaced, any other key kept); the answer already uses it. Nothing is stored for a distinct
+  id without a person, as in PostHog. A merge moves the merged person's keys to the survivor, which keeps its own
+  on a clash; Oxtrail deletes persons and projects only by merging. When the keys can't be read, every continuity
+  flag answers `failed` with `hash_key_override_error`.
 
 **Answers.** Every shape of [intake.md](intake.md) §3, with the project's flags:
 
@@ -86,7 +105,8 @@ reads the snapshot, the group types (only when a flag aggregates by group), and 
 - `/decide?v=2`: `featureFlags`, enabled flags only; `/decide` without `v`: the list of enabled keys.
 - A flag that can't be evaluated is `failed: true`, `enabled: false`, with `errorsWhileComputingFlags: true`:
   `database_error` when the person or groups couldn't be read, `dependency_failed` when a flag it depends on
-  failed, and `timeout` past the matching budget (§7). The other flags still answer.
+  failed, `timeout` past the matching work (§7), and `hash_key_override_error` when the continuity keys couldn't
+  be read. The other flags still answer.
 - `config=true` and `/decide` merge the project's remote config, as [intake.md](intake.md) §3 describes.
 
 **Remote config.** `hasFeatureFlags` is true when the project has at least one active, undeleted flag (survey flags
@@ -145,7 +165,6 @@ Other paths under `feature_flags/` answer 404 `Oxtrail doesn't serve feature fla
 | `evaluation_reasons/`, `my_flags/`, `<id>/test_evaluation/` | 404 `Oxtrail doesn't serve feature flags … yet.` |
 | `/flags/definitions`, `/api/feature_flag/local_evaluation/`, `remote_config/` | 404, JSON |
 | `<id>/status/`, `<id>/versions/…`, `user_blast_radius/`, `copy_flags/`, `scheduled_changes/` | 404 |
-| Experience-continuity overrides (`$anon_distinct_id` stored per person) | not stored; see §2 |
 | `last_called_at`, usage | `null`, none |
 | Cohort filters, holdouts, rules v2 (`filters.version`) | 400 at write time |
 | The dashboard's flag screens | none |
@@ -162,8 +181,11 @@ Other paths under `feature_flags/` answer 404 `Oxtrail doesn't serve feature fla
 - `bulk_keys` reads deleted flags too, as PostHog does.
 - The activity log is always empty, and `last_called_at` always `null`.
 - An unknown `evaluation_runtime` in a `/flags` request reads as `all`.
-- A request whose matching passes the budget (§7) gets `failed` flags; PostHog has no such bound.
-- A body whose decoding doesn't fit intake's memory budget answers 503, which the SDKs retry.
+- A request whose matching passes its work (§7) gets `failed` flags; PostHog has no such bound.
+- A body whose decoding doesn't fit intake's memory budget, or an answer that doesn't, answers 504, which the SDKs
+  retry.
+- Continuity keys are stored by the writer after the answer, where PostHog stores them before; the answer is the
+  same. A `$anon_distinct_id` over 400 characters (PostHog's column) is used for the answer and not stored.
 
 ## 7. Limits
 
@@ -176,7 +198,7 @@ bound). Each is tested at its value and one past it (`src/flags/validate/tests.r
 |---|---|---|
 | Live flags in one project | 2,000 | 400, PostHog's message |
 | `filters` of one flag, as compact JSON | 512 KiB | 400, PostHog's message |
-| `filters` of all of a project's live flags | 8 MiB | 400 |
+| Memory all of a project's live flags hold once compiled (filters, values, payloads, regex automata and their caches) | 8 MiB | 400 |
 | Conditions of one flag | 100 | 400 |
 | Property filters of one condition | 50 | 400 |
 | Values of one property filter | 1,000 | 400 |
@@ -194,10 +216,14 @@ bound). Each is tested at its value and one past it (`src/flags/validate/tests.r
 | `bulk_delete` ids; `bulk_keys` ids | 2,000; 2,000 | 400 |
 | `bulk_update_tags` ids; tags; ids × tags | 500; 100; 10,000 | 400 |
 | A flag's tags after `bulk_update_tags` | 100 | that flag is skipped with the reason |
-| `/flags` body: on the wire; decoded | 2 MiB; 4 MiB | 413 |
+| `/flags` body: on the wire; decoded | 2 MiB; 4 MiB | 413; 400 |
 | `person_property_keys_known_absent`; each group type's `group_property_keys_known_absent` | 1,000; 1,000 | 400, PostHog's text |
 | `distinct_id` | 200 characters | cut to it |
-| Property values one `/flags` request matches, summed over every flag's property filters | 32 MiB | the flag that passes it and every later flag with filters answer `failed` (`timeout`) |
-| A regex's backtracking while matching | 10,000 steps | the filter doesn't match, as in PostHog |
+| Matching work of one `/flags` request: 100 units a filter, a unit a byte read or derived (50 a byte parsed as a date; 4 a byte through a regex, or (n+1) × min(n+1, 10,001) per automaton of a pattern with a lookaround or a backreference, over n bytes) | 100,000,000 units, about 0.1 s | the flag that passes it and every later flag with filters answer `failed` (`timeout`) |
+| A regex's backtracking while matching | 10,000 backtracks | the filter doesn't match, as in PostHog |
+| Each automaton a regex compiles to; its lazy DFA cache on each thread | 1 MiB; 256 KiB | 400 `invalid regex pattern`; a stored one matches nothing and is logged |
+| Evaluations at once; requests waiting a turn; the wait | half the cores, at least 1; 1,024 a turn; 2 s | 504, PostHog's text |
+| A `/flags` request's body, decoded text, parsed values and answer | intake's budget (256 MiB for all requests) | 504, `Retry-After: 1` |
 
-The snapshot cache keeps at most 1,024 projects' flags and 64 MiB of them, dropping the least used.
+The snapshot cache keeps at most 1,024 projects' flags and 64 MiB of what they hold once compiled, dropping the
+least used.

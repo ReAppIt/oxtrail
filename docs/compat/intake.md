@@ -226,8 +226,10 @@ NaN/Infinity → null.
 **Errors.** No token → 401 `{"type":"authentication_error","code":"not_authenticated","detail":"No API token provided.
 ...","attr":null}`; unknown token → 401, same with `"code":"authentication_failed"`; missing `distinct_id` → 400 text
 `The distinct_id field is missing from the request. ...`; bad body or content type → 400 text `Failed to decode
-request: ...`; too large → 413. Oxtrail also answers 400 for a known-absent list of the wrong shape or over its bound
-([flags.md](flags.md) §7), and 503 when the body doesn't fit intake's memory budget (§8).
+request: ...`; too large on the wire → 413, decoded → 400. Oxtrail also answers 400 for a known-absent list of the
+wrong shape or over its bound ([flags.md](flags.md) §7), and 504 when the body, its parsed values or the answer don't
+fit intake's memory budget (§8) or no evaluation turn comes ([flags.md](flags.md) §2): the SDKs retry 502 and 504
+for flags, not 503.
 
 **What the SDKs read.**
 - All read `flags`, else `featureFlags`/`featureFlagPayloads`; `errorsWhileComputingFlags` (true: merge into the
@@ -367,10 +369,10 @@ has them; Oxtrail's own otherwise. An SDK sending as PostHog's SDKs do stays far
 | Legacy capture body | 20 MiB on the wire, 100 MiB decoded (gzip, base64 and lz-string alike) | 413 | PostHog: `BATCH_BODY_SIZE`, `EVENT_PAYLOAD_MAX_BYTES` (5 × it) |
 | One legacy event | 1 MiB of JSON as sent, checked before it's read; 1 MiB of properties once prepared, not counting what GeoIP (§9) adds | 413 for the request | PostHog: its Kafka message limit (`1000000`) |
 | Capture V1 body | 10 MiB on the wire, 50 MiB decoded | 413 `payload_too_large` | PostHog: `V1_MAX_COMPRESSED_BODY_BYTES`, `V1_MAX_DECOMPRESSED_BODY_BYTES` |
-| `/flags` and `/decide` body | 2 MiB on the wire, checked from `Content-Length` and while it arrives; 4 MiB decoded, counted in the budget below | 413 | PostHog: its flags service's body limits |
+| `/flags` and `/decide` body | 2 MiB on the wire, checked from `Content-Length` and while it arrives; 4 MiB decoded, counted in the budget below with the values it parses to and the answer | 413; 400 decoded | PostHog: its flags service's body limits |
 | One Capture V1 event | 1 MiB of properties, not counting what GeoIP (§9) adds | stored with `{}` | Oxtrail |
 | Decoding | 2 to 4 requests (the cores) decode and read their events at once, off the threads that answer requests; the others wait | waits | Oxtrail (PostHog: an optional `CONCURRENCY_LIMIT`) |
-| In flight | 256 MiB, shared by every intake request: bodies as they arrive (one of more than 25 MiB is left to its route's 413), then what they decode to and the events made from them | 503, which the SDKs retry (V1: its JSON error) | Oxtrail |
+| In flight | 256 MiB, shared by every intake request: bodies as they arrive (one of more than 25 MiB is left to its route's 413), then what they decode to, the events made from them, and the answers of `/flags`, `/decide` and the remote config until they are sent | 503, which the SDKs retry (V1: its JSON error; `/flags` and `/decide`: 504) | Oxtrail |
 | Waiting to be written | 100,000 events, and 256 MiB of events, logs and recordings (an event counts twice its properties, a recording block its compressed bytes and its console lines) | 503 (V1 with `Retry-After: 1`) | Oxtrail |
 | One write transaction | 1,000 events, or 16 MiB of them and of the person and group properties they read and rewrite (each group once, however many events change it) | the rest go in the next | Oxtrail |
 | Person and group properties | 655,360 bytes of JSON each ([persons.md](persons.md) §4, [groups.md](groups.md) §2) | the change isn't applied, the event is stored; the groups API answers 400 | PostHog for persons (`DEFAULT_PERSON_PROPERTIES_DB_CONSTRAINT_LIMIT_BYTES`); Oxtrail for groups, at the same size |

@@ -13,8 +13,8 @@ use super::model::{CompiledRegex, Operator};
 pub const MAX_FLAGS: usize = 2_000;
 /// A flag's `filters` as compact JSON (PostHog's `MAX_FEATURE_FLAG_FILTER_SIZE_BYTES`).
 pub const MAX_FILTERS_BYTES: usize = 512 * 1024;
-/// The `filters` of all live flags of one project together.
-pub const MAX_PROJECT_FILTERS_BYTES: usize = 8 * 1024 * 1024;
+/// Bytes all live flags of one project hold together once compiled (`Flag::weight`).
+pub const MAX_PROJECT_WEIGHT: usize = 8 * 1024 * 1024;
 pub const MAX_CONDITIONS: usize = 100;
 pub const MAX_PROPERTIES: usize = 50;
 pub const MAX_VALUES: usize = 1_000;

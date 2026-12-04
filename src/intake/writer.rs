@@ -99,6 +99,13 @@ enum Write {
     FillDefinitions,
     /// The next events of the web analytics fill.
     FillWeb(Option<crate::web::Run>),
+    /// Experience continuity: `hash_key` for each flag of `flag_keys` the persons have none for.
+    HashKeyOverrides {
+        project: uuid::Uuid,
+        persons: Vec<uuid::Uuid>,
+        hash_key: String,
+        flag_keys: Vec<String>,
+    },
 }
 
 /// A write, the request waiting to hear it was stored and how many rows it deleted, and its share
@@ -280,6 +287,31 @@ impl EventWriter {
     /// adds definitions; web queries answer that they are being rebuilt until it is done.
     pub async fn fill_web(&self) -> Result<u64, QueueFull> {
         self.queued_job(Write::FillWeb(None)).await
+    }
+
+    /// Queues the hash key overrides a `/flags` request found missing and returns at once; a full queue drops
+    /// them, and the next request asks again.
+    pub fn store_hash_key_overrides(
+        &self,
+        project: uuid::Uuid,
+        persons: Vec<uuid::Uuid>,
+        hash_key: String,
+        flag_keys: Vec<String>,
+    ) -> Result<(), QueueFull> {
+        let (stored, _) = oneshot::channel();
+        let write = Write::HashKeyOverrides {
+            project,
+            persons,
+            hash_key,
+            flag_keys,
+        };
+        self.jobs
+            .try_send(Job {
+                write,
+                stored,
+                _budget: None,
+            })
+            .map_err(|_| QueueFull)
     }
 
     /// How far the web analytics fill is.
@@ -749,6 +781,14 @@ async fn write_step(
             .map(Some),
             Write::FillDefinitions => crate::definitions::fill_step(db).await,
             Write::FillWeb(run) => crate::web::fill_step(db, run, web).await,
+            Write::HashKeyOverrides {
+                project,
+                persons,
+                hash_key,
+                flag_keys,
+            } => crate::flags::continuity::store(db, *project, persons, hash_key, flag_keys)
+                .await
+                .map(|()| Some(0)),
         };
         match result {
             Ok(done) => return Ok(done),

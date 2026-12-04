@@ -105,11 +105,11 @@ pub fn router(state: AppState) -> Router {
         .merge(intake)
         .merge(dashboard)
         .layer(middleware::from_fn_with_state(state.clone(), bounded))
-        .layer(catch_panics())
         .with_state(state.clone());
     Router::new()
         .fallback_service(app.map_request(api_path))
         .layer(middleware::from_fn_with_state(state, api::current_by_token))
+        .layer(catch_panics())
 }
 
 /// Runs the request with its statements in the slots of [`crate::db::Reads`], and one budget for the answers of all

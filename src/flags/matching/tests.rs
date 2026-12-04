@@ -6,20 +6,15 @@ use serde_json::json;
 use super::*;
 
 fn property(operator: Option<Operator>, value: Option<Value>) -> Property {
-    let mut property = Property {
+    let property = Property {
         key: "key".into(),
         value,
         operator,
         kind: PropertyKind::Person,
         group_type_index: None,
-        regex: None,
+        prepared: Default::default(),
     };
-    if matches!(operator, Some(Operator::Regex | Operator::NotRegex)) {
-        property.regex = property
-            .value
-            .as_ref()
-            .map(|value| CompiledRegex::new(&text(value)));
-    }
+    property.prepared();
     property
 }
 
@@ -696,6 +691,54 @@ fn relative_dates_with_and_without_minus() {
     assert_eq!(parse_date("5h", now()), Some(now() - Duration::hours(5)));
     assert_eq!(parse_date("10000d", now()), None);
     assert!(parse_date("9999d", now()).is_some());
+}
+
+/// The month and year loops `relative` replaced, kept as its oracle.
+fn stepped(number: i64, unit: char, now: NaiveDateTime) -> Option<NaiveDateTime> {
+    let mut result = now;
+    for _ in 0..number {
+        let (year, month) = match (unit, result.month()) {
+            ('m', 1) => (result.year() - 1, 12),
+            ('m', month) => (result.year(), month - 1),
+            (_, month) => (result.year() - 1, month),
+        };
+        let day = if unit == 'm' || month == 2 {
+            result.day().min(last_day(year, month))
+        } else {
+            result.day()
+        };
+        result = NaiveDate::from_ymd_opt(year, month, day)?.and_time(result.time());
+    }
+    Some(result)
+}
+
+#[test]
+fn relative_months_and_years_equal_the_loops_they_replaced() {
+    let starts = [
+        (2024, 2, 29),
+        (2024, 3, 31),
+        (2025, 1, 31),
+        (2025, 8, 31),
+        (2025, 12, 31),
+        (2026, 3, 30),
+        (2026, 5, 29),
+        (2000, 2, 29),
+    ];
+    for (year, month, day) in starts {
+        let now = NaiveDate::from_ymd_opt(year, month, day)
+            .unwrap()
+            .and_hms_opt(12, 30, 0)
+            .unwrap();
+        for unit in ['m', 'y'] {
+            for number in (0..400).chain([1_000, 2_023, 9_999]) {
+                assert_eq!(
+                    relative(number, unit, now),
+                    stepped(number, unit, now),
+                    "{number}{unit} from {now}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

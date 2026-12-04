@@ -396,8 +396,8 @@ async fn request_bodies_in_flight_share_one_budget() {
         .unwrap();
     drop(sender);
     let finished = slow.await.unwrap().unwrap();
-    // Decoding its body counts too, and doesn't fit beside the body in this budget.
-    assert_eq!(finished.status(), StatusCode::SERVICE_UNAVAILABLE);
+    // Decoding its body counts too, and doesn't fit beside the body; flags answer the 504 the SDKs retry.
+    assert_eq!(finished.status(), StatusCode::GATEWAY_TIMEOUT);
     assert_eq!(
         setup.within(10, post("/batch/", second)).await.0,
         StatusCode::OK
@@ -432,6 +432,34 @@ async fn decoded_bytes_count_against_the_budget() {
         roomy.within(30, post("/batch/", bomb)).await.0,
         StatusCode::OK
     );
+}
+
+#[tokio::test]
+async fn only_flags_and_decide_answer_a_spent_budget_with_the_504_sdks_retry() {
+    let setup = Setup::with(|state| {
+        state.in_flight = oxtrail::intake::budget::Budget::new(16 * 1024);
+    })
+    .await;
+    let surveys = format!("/api/surveys/?token={}", setup.token);
+    assert_eq!(
+        setup.within(10, post(&surveys, "{}")).await.0,
+        StatusCode::OK
+    );
+    let large = json!({ "token": setup.token, "distinct_id": "d", "pad": "x".repeat(32 * 1024) })
+        .to_string();
+    for (path, status) in [
+        ("/flags/?v=2", StatusCode::GATEWAY_TIMEOUT),
+        ("/decide/?v=4", StatusCode::GATEWAY_TIMEOUT),
+        (surveys.as_str(), StatusCode::SERVICE_UNAVAILABLE),
+        ("/batch/", StatusCode::SERVICE_UNAVAILABLE),
+        ("/e/", StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        assert_eq!(
+            setup.within(10, post(path, large.clone())).await.0,
+            status,
+            "{path}"
+        );
+    }
 }
 
 #[tokio::test]
