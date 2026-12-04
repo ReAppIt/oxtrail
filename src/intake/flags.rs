@@ -51,8 +51,8 @@ enum Shape {
     DecideEnabled,
 }
 
-/// The remote config of a project without surveys; flags as [`has_feature_flags`] says, session recording and web
-/// vitals as `project` sets them.
+/// The remote config: flags as [`has_feature_flags`] says, `surveys` false until
+/// [`crate::surveys::public::with_surveys`] sets them, session recording and web vitals as `project` sets them.
 pub fn remote_config(project: Option<&Project>, has_feature_flags: bool) -> Value {
     let recording = project
         .filter(|project| project.session_recording_opt_in == Some(true))
@@ -234,6 +234,17 @@ pub async fn flags(
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
     };
+    let surveys = if include_config {
+        match crate::surveys::public::remote(&state, &project).await {
+            Ok(surveys) => surveys,
+            Err(error) => {
+                tracing::error!(%error, "reading the running surveys failed");
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+        }
+    } else {
+        None
+    };
     let mut body = match distinct_id.filter(|_| !flags_disabled && !snapshot.flags().is_empty()) {
         None => empty_body(shape),
         Some(distinct_id) => {
@@ -275,7 +286,8 @@ pub async fn flags(
             body.entry(key).or_insert(value);
         }
     }
-    Json(body).into_response()
+    let text = crate::surveys::public::with_surveys(body, surveys.as_deref());
+    ([(header::CONTENT_TYPE, "application/json")], text).into_response()
 }
 
 /// The request's evaluation context: its distinct id and overrides, devices, and the keys it says are absent.
@@ -635,9 +647,19 @@ pub async fn config(
         }
     };
 
-    let config = remote_config(Some(&project), has_feature_flags(&state, project.id).await);
+    let surveys = match crate::surveys::public::remote(&state, &project).await {
+        Ok(surveys) => surveys,
+        Err(error) => {
+            tracing::error!(%error, "reading the running surveys failed");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    };
+    let config = crate::surveys::public::with_surveys(
+        remote_config(Some(&project), has_feature_flags(&state, project.id).await),
+        surveys.as_deref(),
+    );
     let mut response = if file == "config" {
-        Json(config).into_response()
+        ([(header::CONTENT_TYPE, "application/json")], config).into_response()
     } else {
         // `token` is only letters, digits, `_` and `-` (checked above), so it is safe inside the quotes.
         let script = format!(

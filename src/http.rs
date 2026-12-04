@@ -45,6 +45,8 @@ pub struct AppState {
     pub reads: crate::db::Reads,
     /// Each project's compiled feature flags, dropped after every flag write.
     pub flags: crate::flags::store::Snapshots,
+    /// Each project's running surveys, as the SDKs fetch them.
+    pub surveys: Arc<crate::surveys::Cache>,
 }
 
 impl AppState {
@@ -56,6 +58,7 @@ impl AppState {
             symbols: Symbols::new(db.clone(), scratch, symbols::DEFAULT_MAX_TOTAL_BYTES),
             tokens: ProjectTokens::new(db.clone()),
             flags: crate::flags::store::Snapshots::new(db.clone()),
+            surveys: events.surveys(),
             db,
             events,
             allow_registration: false,

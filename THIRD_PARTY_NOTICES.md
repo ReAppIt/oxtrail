@@ -61,6 +61,12 @@ runtime detection (`handler/flags.rs`, `utils/user_agent.rs`) and their test vec
 names of `posthog/models/tag.py` and the operators of `posthog/models/property/property.py`: its rules, codes and
 messages. `src/api/flags.rs` adapts the flags API (`products/feature_flags/backend/api/feature_flag.py`) and the
 bulk tag endpoint (`posthog/api/tagged_item.py`): their fields, filters, actions and messages.
+`src/surveys/` adapts PostHog's surveys (`products/surveys/backend/`, `rust/hypercache-server/src/api/surveys.rs`):
+`validate.rs` the serializers' checks and messages and the question-id carry-over (`api/survey.py`), `html.rs` the
+HTML allow list of survey texts (`nh3_clean_with_allow_list`), `public.rs` the payload the SDKs fetch
+(`SurveyAPISerializer`) and the `/api/surveys` token rules, `results.rs` the stats, responses and per-question results
+(`responses/{stats,fetch_rows,per_question_stats}.py`), and `api.rs` the viewset's routes, launch and stop rules, name
+hint and filters.
 Nothing comes from
 PostHog's `ee/` directory, which is not under this license.
 

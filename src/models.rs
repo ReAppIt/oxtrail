@@ -38,6 +38,9 @@ pub struct Project {
 
     /// The web vitals it captures, a JSON array of `LCP`, `CLS`, `FCP`, `INP`; all when unset.
     pub autocapture_web_vitals_allowed_metrics: Option<String>,
+
+    /// Remote config gives the SDKs the running surveys; off when unset, as in PostHog.
+    pub surveys_opt_in: Option<bool>,
 }
 
 /// One event as an SDK sent it.
@@ -842,4 +845,92 @@ pub struct FeatureFlag {
     /// Unix time in milliseconds.
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+}
+
+/// A survey the SDKs show, as PostHog's `posthog_survey`; the JSON fields are stored as validated.
+#[derive(Debug, Clone, toasty::Model)]
+#[key(project_id, id)]
+#[unique(project_id, name)]
+#[index(project_id, created_at_ms)]
+pub struct Survey {
+    pub project_id: uuid::Uuid,
+
+    /// A UUIDv7.
+    pub id: uuid::Uuid,
+
+    /// At most 400 characters.
+    pub name: String,
+
+    /// Never in what the SDKs fetch.
+    pub description: String,
+
+    /// `popover`, `widget` or `api`.
+    #[column("type")]
+    pub kind: String,
+
+    /// A JSON array; every question has an `id`.
+    pub questions: String,
+
+    /// JSON objects, as given.
+    pub conditions: Option<String>,
+    pub appearance: Option<String>,
+
+    /// `once`, `recurring` or `always`.
+    pub schedule: Option<String>,
+
+    /// Unix time in milliseconds: launched, stopped.
+    pub start_date_ms: Option<i64>,
+    pub end_date_ms: Option<i64>,
+
+    pub archived: bool,
+
+    /// Response submissions after which the writer stops the survey.
+    pub responses_limit: Option<i64>,
+
+    pub enable_partial_responses: Option<bool>,
+
+    /// A JSON object of language codes, and the language of the untranslated text.
+    pub translations: Option<String>,
+    pub base_language: Option<String>,
+
+    pub created_by: Option<uuid::Uuid>,
+
+    /// Unix time in milliseconds.
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// A stored `survey shown`, `survey sent`, `survey dismissed` or `survey abandoned`, as survey results read it.
+#[derive(Debug, toasty::Model)]
+#[key(project_id, uuid)]
+#[index(project_id, survey_id, kind, timestamp_ms)]
+pub struct SurveyEvent {
+    pub project_id: uuid::Uuid,
+
+    /// The event's uuid.
+    pub uuid: uuid::Uuid,
+
+    /// The event's `$survey_id`, a survey of the project.
+    pub survey_id: uuid::Uuid,
+
+    /// `shown`, `sent`, `dismissed` or `abandoned`.
+    pub kind: String,
+
+    /// The event's time; Unix time in milliseconds.
+    pub timestamp_ms: i64,
+
+    pub distinct_id: String,
+
+    /// `$survey_submission_id` when set and not empty, else the event's uuid.
+    pub submission: String,
+
+    /// `$survey_iteration`.
+    pub iteration: Option<i64>,
+
+    /// `$survey_completed` of a `survey sent`; `$survey_partially_completed` of a dismissal or abandonment.
+    pub completed: Option<bool>,
+    pub partially_completed: Option<bool>,
+
+    /// The event's `$survey_response…` properties, a JSON object; `None` when there are none.
+    pub answers: Option<String>,
 }

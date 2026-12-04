@@ -3,7 +3,7 @@
 
 pub(crate) mod definitions;
 mod flags;
-mod insights;
+pub(crate) mod insights;
 pub(crate) mod rows;
 pub(crate) mod taxonomy;
 
@@ -34,6 +34,7 @@ pub fn routes() -> Router<AppState> {
         .merge(flags::routes())
         .merge(definitions::routes())
         .merge(crate::groups::api::routes())
+        .merge(crate::surveys::api::routes())
         .route("/api/organizations/", get(list_organizations))
         .route("/api/organizations/{organization}/", get(get_organization))
         .route(
@@ -99,7 +100,7 @@ pub(crate) fn project_json(project: &Project) -> Value {
         "autocapture_web_vitals_allowed_metrics": web_vitals_metrics(project),
         "capture_performance_opt_in": false,
         "heatmaps_opt_in": false,
-        "surveys_opt_in": false,
+        "surveys_opt_in": project.surveys_opt_in.unwrap_or(false),
         "created_at": iso(project.created_at_ms),
     })
 }
@@ -191,6 +192,16 @@ pub fn not_served(path: &str) -> Response {
         Some("members") if segments.first() == Some(&"organizations") => {
             "organization members".to_owned()
         }
+        Some("surveys") => match words.get(1).map(String::as_str) {
+            Some("summarize responses" | "summary headline") => "survey summaries".to_owned(),
+            Some("generate translations") => "survey translations".to_owned(),
+            Some("archive response" | "unarchive response") => {
+                "archived survey responses".to_owned()
+            }
+            Some(other) => format!("survey {other}"),
+            None => "surveys".to_owned(),
+        },
+        Some("external surveys") => "hosted surveys".to_owned(),
         Some(_) => words.join(" "),
     };
     (
@@ -331,6 +342,7 @@ struct ProjectChanges {
     capture_console_log_opt_in: Option<bool>,
     session_recording_retention_period: Option<String>,
     autocapture_web_vitals_opt_in: Option<bool>,
+    surveys_opt_in: Option<bool>,
     /// `null` means all four.
     #[serde(default, deserialize_with = "present")]
     autocapture_web_vitals_allowed_metrics: Option<Value>,
@@ -419,6 +431,7 @@ async fn update_project(
     let web_vitals = changes
         .autocapture_web_vitals_opt_in
         .or(project.autocapture_web_vitals_opt_in);
+    let surveys = changes.surveys_opt_in.or(project.surveys_opt_in);
     let web_vitals_metrics = match changes
         .autocapture_web_vitals_allowed_metrics
         .as_ref()
@@ -437,6 +450,7 @@ async fn update_project(
         logs_retention_days: logs_days,
         autocapture_web_vitals_opt_in: web_vitals,
         autocapture_web_vitals_allowed_metrics: web_vitals_metrics,
+        surveys_opt_in: surveys,
     })
     .exec(&mut db)
     .await;

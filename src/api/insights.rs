@@ -144,7 +144,7 @@ fn page(base: &str, params: &ListParams, count: usize, results: Vec<Value>) -> J
 }
 
 /// PostHog's `UserBasic`.
-pub(super) fn user_basic(users: &HashMap<uuid::Uuid, User>, id: Option<uuid::Uuid>) -> Value {
+pub(crate) fn user_basic(users: &HashMap<uuid::Uuid, User>, id: Option<uuid::Uuid>) -> Value {
     match id.and_then(|id| users.get(&id)) {
         Some(user) => json!({
             "id": user.id,
@@ -161,7 +161,7 @@ pub(super) fn user_basic(users: &HashMap<uuid::Uuid, User>, id: Option<uuid::Uui
     }
 }
 
-pub(super) async fn users(db: &mut toasty::Db) -> toasty::Result<HashMap<uuid::Uuid, User>> {
+pub(crate) async fn users(db: &mut toasty::Db) -> toasty::Result<HashMap<uuid::Uuid, User>> {
     Ok(User::all()
         .exec(db)
         .await?

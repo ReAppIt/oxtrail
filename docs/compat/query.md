@@ -372,6 +372,7 @@ queries, the events list, logs' `filterGroup` and the recordings list (`properti
 | Web statistics rows (`limit`, cut to it, not refused) | 50,000 | §10 |
 | Recordings `events` and `actions` together; event and group property filters; `session_ids`; `distinct_ids` | 32; 32; 1,000; 1,000 | [replay.md](replay.md) §4.1 |
 | Logs `severityLevels`; `serviceNames` | 1,000; 1,000 | [logs.md](logs.md) §2 |
+| Surveys: questions, choices, texts, a survey's size, surveys per project, result pages and ranges | see table | [surveys.md](surveys.md) §7 |
 
 A funnel's `time_to_convert` answer has at most 91 bins, and a web overview five numbers.
 
@@ -398,9 +399,10 @@ query's statements, not by the request, so a query whose client went away keeps 
 error tracking, recordings, definitions and all of intake never wait for one.
 
 **Statement slots.** Every statement a request runs for a query its user shapes takes one of a slot per core: every
-kind above, the events list, persons, logs, error tracking, recordings, groups and taxonomy. That is half of the
-connection pool (two connections per core); the other half stays free for what is light by construction:
-`/_health`, signing in, intake, lookups by id, and the writer and its fills. A statement waits in order for its slot,
+kind above, the events list, persons, logs, error tracking, recordings, groups, taxonomy, and the surveys list and
+results. That is half of the connection pool (two connections per core); the other half stays free for what is light
+by construction: `/_health`, signing in, intake (the running surveys of remote config included), lookups by id, and
+the writer and its fills. A statement waits in order for its slot,
 without a time limit and without a connection; a request whose client goes away while it waits leaves the line, and
 a statement that has started keeps its slot until it ends. Turns are taken first, so heavy queries hold at most
 `OXTRAIL_CONCURRENT_QUERIES` slots and the rest stay open for the lists.

@@ -281,7 +281,11 @@ async fn projects_by_number_or_uuid_on_every_path() {
             "/api/organizations/@current/members",
             "organization members",
         ),
-        (Method::GET, "/api/projects/1/surveys/", "surveys"),
+        (
+            Method::POST,
+            "/api/projects/1/surveys/0b1f6f3a-0c51-4c7e-9b5e-2b8f8f8f8f8f/summarize_responses/",
+            "survey summaries",
+        ),
     ] {
         let (status, body) = setup.call(method, path, None).await;
         assert_eq!(

@@ -815,6 +815,140 @@ describe("feature flags", () => {
   });
 });
 
+describe("surveys", () => {
+  let survey = "";
+  let questions: string[] = [];
+  const surveyPath = () => new RegExp(`/surveys/${survey}/$`);
+
+  /** Sends survey events to Oxtrail as posthog-js does, then waits until the stats count `sent` responses. */
+  async function respond(sent: number, events: [string, string, object][]) {
+    const auth = {
+      authorization: `Bearer ${harness.seed.key}`,
+      "content-type": "application/json",
+    };
+    const at = `${harness.oxtrail}/api/projects/${harness.seed.project}`;
+    const project = await (await fetch(`${at}/`, { headers: auth })).json();
+    const batch = events.map(([event, user, properties]) => ({
+      event,
+      distinct_id: user,
+      timestamp: new Date().toISOString(),
+      properties: { $survey_id: survey, ...properties },
+    }));
+    const sentTo = await fetch(`${harness.oxtrail}/batch/`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ api_key: project.api_token, batch }),
+    });
+    expect(sentTo.status).toBe(200);
+    for (let attempt = 0; attempt < 200; attempt++) {
+      const stats = await (await fetch(`${at}/surveys/${survey}/stats/`, { headers: auth })).json();
+      if (stats.stats?.["survey sent"]?.total_count === sent) return;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    throw new Error(`the stats never counted ${sent} responses`);
+  }
+
+  test("survey-create", async () => {
+    const answer = await answers(
+      "survey-create",
+      {
+        name: "Checkout feedback",
+        type: "popover",
+        questions: [
+          { type: "rating", question: "How easy was checkout?", scale: 5, display: "number" },
+          { type: "open", question: "What would make it easier?", optional: true },
+        ],
+      },
+      "Checkout feedback",
+    );
+    const created = oxtrailSaid(answer, /\/surveys\/$/);
+    survey = created.id;
+    questions = created.questions.map((question: { id: string }) => question.id);
+    expect(created.start_date).toBeNull();
+  });
+
+  test("surveys-get-all", () => answers("surveys-get-all", { search: "checkout" }, survey));
+  test("survey-get", () => answers("survey-get", { id: survey }, "What would make it easier?"));
+
+  test("survey-update", async () => {
+    const answer = await answers(
+      "survey-update",
+      { id: survey, name: "Checkout feedback, December" },
+      "Checkout feedback, December",
+    );
+    expect(oxtrailSaid(answer, surveyPath()).questions[0].id).toBe(questions[0]);
+  });
+
+  test("survey-launch", async () => {
+    const answer = await answers("survey-launch", { id: survey });
+    expect(oxtrailSaid(answer, /\/launch\/$/).start_date).not.toBeNull();
+  });
+
+  test("survey-stats", async () => {
+    await respond(2, [
+      ["survey shown", "alice", {}],
+      ["survey sent", "alice", { [`$survey_response_${questions[0]}`]: "5" }],
+      ["survey shown", "bob", {}],
+      [
+        "survey sent",
+        "bob",
+        {
+          [`$survey_response_${questions[0]}`]: "2",
+          [`$survey_response_${questions[1]}`]: "A guest checkout",
+        },
+      ],
+      ["survey shown", "carol", {}],
+      ["survey dismissed", "carol", {}],
+    ]);
+    const answer = await answers(
+      "survey-stats",
+      { id: survey, include_per_question_stats: true },
+      "survey sent",
+    );
+    const { stats, rates } = oxtrailSaid(answer, /\/stats\//);
+    expect(stats["survey shown"].unique_persons).toBe(3);
+    expect(stats["survey sent"].unique_persons).toBe(2);
+    expect(stats["survey dismissed"].unique_persons).toBe(1);
+    expect(rates.response_rate).toBe(66.67);
+  });
+
+  test("surveys-global-stats", async () => {
+    const answer = await answers("surveys-global-stats", {}, "response_rate");
+    expect(oxtrailSaid(answer, /\/surveys\/stats\//).stats["survey sent"].total_count).toBe(2);
+  });
+
+  test("surveys-responses-list", async () => {
+    const answer = await answers("surveys-responses-list", { id: survey }, "A guest checkout");
+    const { results } = oxtrailSaid(answer, /\/responses\//);
+    expect(results.map((row: { distinct_id: string }) => row.distinct_id).sort()).toEqual([
+      "alice",
+      "bob",
+    ]);
+  });
+
+  test("surveys-responses-list by score", async () => {
+    const answer = await answers("surveys-responses-list", {
+      id: survey,
+      question_id: questions[0],
+      score_lte: 3,
+    });
+    const { results } = oxtrailSaid(answer, /\/responses\//);
+    expect(results.map((row: { distinct_id: string }) => row.distinct_id)).toEqual(["bob"]);
+  });
+
+  test("survey-stop", async () => {
+    const answer = await answers("survey-stop", { id: survey });
+    expect(oxtrailSaid(answer, /\/stop\/$/).end_date).not.toBeNull();
+  });
+
+  test("survey-delete archives the survey, as PostHog's tool does", async () => {
+    const answer = await answers("survey-delete", { id: survey });
+    expect(oxtrailSaid(answer, surveyPath()).archived).toBe(true);
+    const listed = await answers("surveys-get-all", { archived: false });
+    expect(oxtrailSaid(listed, /\/surveys\/\?/).results).toEqual([]);
+  });
+});
+
 describe("tools Oxtrail has no endpoint for", () => {
   const id = 1;
   for (const [tool, args, feature] of [
@@ -850,4 +984,12 @@ describe("tools Oxtrail has no endpoint for", () => {
       expect(answer.text).toMatch(`Oxtrail doesn't serve ${feature} yet.`);
     });
   }
+
+  test("surveys-summarize-responses-create says Oxtrail doesn't serve survey summaries", async () => {
+    const answer = await call("surveys-summarize-responses-create", {
+      id: "0b1f6f3a-0c51-4c7e-9b5e-2b8f8f8f8f8f",
+    });
+    expect(answer.isError).toBe(true);
+    expect(answer.text).toMatch("Oxtrail doesn't serve survey summaries yet.");
+  });
 });
