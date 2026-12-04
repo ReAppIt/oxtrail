@@ -78,6 +78,26 @@ export function signIn(posthog: PostHog, email: string) {
   Sentry.setUser({ id: posthog.getDistinctId() });
 }
 
+/** Signs `userId` in on the pro plan, as `signIn` does; resolves once posthog-react-native has their flags. */
+export async function loadFlags(posthog: PostHog, userId: string) {
+  await posthog.ready();
+  // identify sends `$set` with its event only, not with the flags request it starts.
+  posthog.setPersonPropertiesForFlags({ plan: "pro" }, false);
+  posthog.identify(userId, { $set: { plan: "pro" } });
+  await posthog.reloadFeatureFlagsAsync();
+}
+
+/** Reports the flags tests/e2e/flags.ts makes as `flags_read`: new-checkout's state and payload, button-color's variant. */
+export function reportFlags(posthog: PostHog) {
+  const rollout = posthog.getFeatureFlagResult("new-checkout");
+  const variant = posthog.getFeatureFlagResult("button-color");
+  posthog.capture("flags_read", {
+    rollout: rollout?.enabled ?? false,
+    variant: variant?.variant ?? null,
+    payload: rollout?.payload ?? null,
+  });
+}
+
 export function linkLoyaltyCard(posthog: PostHog, email: string) {
   posthog.alias(`loyalty-${email}`);
 }

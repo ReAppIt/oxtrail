@@ -3,6 +3,8 @@ package com.oxtrail.shop
 import android.content.Context
 import android.util.Log
 import com.posthog.PostHog
+import com.posthog.PostHogFeatureFlagsCallback
+import com.posthog.PostHogFeatureFlagsLoaded
 import com.posthog.android.PostHogAndroid
 import com.posthog.android.PostHogAndroidConfig
 import io.sentry.Sentry
@@ -107,6 +109,26 @@ object Shop {
         PostHog.reset()
         PostHog.register("shop_run", run)
         shareUser()
+    }
+
+    /** Signs [userId] in on the pro plan, as [signIn] does, and calls [loaded] once posthog-android has their flags. */
+    fun loadFlags(userId: String, loaded: () -> Unit) {
+        PostHog.identify(userId, userProperties = mapOf("plan" to "pro"))
+        PostHog.reloadFeatureFlags(
+            object : PostHogFeatureFlagsCallback {
+                override fun loaded(flags: PostHogFeatureFlagsLoaded) = loaded()
+            },
+        )
+    }
+
+    /** Reports the flags tests/e2e/flags.ts makes as `flags_read`: new-checkout's state and payload, button-color's variant. */
+    fun reportFlags() {
+        val rollout = PostHog.getFeatureFlagResult("new-checkout")
+        val variant = PostHog.getFeatureFlagResult("button-color")
+        val properties = mutableMapOf<String, Any>("rollout" to (rollout?.enabled ?: false))
+        variant?.variant?.let { properties["variant"] = it }
+        rollout?.payload?.let { properties["payload"] = it }
+        PostHog.capture("flags_read", properties = properties)
     }
 
     fun flush() {

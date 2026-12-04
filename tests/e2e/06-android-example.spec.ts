@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import { expect } from "@playwright/test";
 
 import { createProject, signIn, test } from "./admin.ts";
+import { expectFlagsReachApp } from "./flags.ts";
 import { expectShop, launchedSurvey, tab, unreachableAtFirst } from "./mobile-shop.ts";
 
 const androidProject = fileURLToPath(new URL("../../examples/android/", import.meta.url));
@@ -70,7 +71,7 @@ test(
       // Robolectric starts the activity, which posthog-android names as a screen.
       screens: { Cart: 1, MainActivity: 1 },
       service: "android-shop",
-      upAt: oxtrail.upAt(),
+      late: oxtrail.late(),
     });
 
     // Both SDKs send the Throwable's own frames, and Sentry's user is PostHog's distinct ID: one issue, one user.
@@ -145,5 +146,31 @@ test(
     await expect(
       page.getByRole("list", { name: "Answers to question 2, newest first" }),
     ).toContainText("A darker mug");
+  },
+);
+
+test(
+  "posthog-android: flags made in the portal reach the app, and one turned off there goes off",
+  { tag: "@robolectric" },
+  async ({ page, baseURL }) => {
+    test.setTimeout(900_000); // two Gradle runs, warm after the shop's, cold without it
+    await signIn(page);
+    await expectFlagsReachApp(page, baseURL ?? "", {
+      name: "Android",
+      property: "plan",
+      value: "pro",
+      run: async (env) => {
+        await promisify(execFile)(
+          process.platform === "win32" ? "gradlew.bat" : "./gradlew",
+          ["--quiet", ":app:testDebugUnitTest", "--tests", "com.oxtrail.shop.FlagsRunner"],
+          {
+            cwd: androidProject,
+            env: { ...process.env, ...env },
+            maxBuffer: 64 * 1024 * 1024,
+            timeout: 420_000,
+          },
+        );
+      },
+    });
   },
 );

@@ -4,9 +4,12 @@ import { promisify } from "node:util";
 import { type Page, expect } from "@playwright/test";
 
 import { createProject, signIn, test } from "./admin.ts";
+import { expectFlagsReachApp } from "./flags.ts";
 import { expectShop, tab, unreachableAtFirst } from "./mobile-shop.ts";
 
 test.skip(!!spawnSync("flutter", ["--version"]).error, "needs Flutter on the PATH");
+
+const example = fileURLToPath(new URL("../../examples/flutter/", import.meta.url));
 
 /** Opens the Errors tab's issue of the failed checkout whose latest report came from `library`. */
 async function openPaymentIssue(page: Page, library: string) {
@@ -38,7 +41,7 @@ test("posthog_flutter and sentry_flutter: the shop's events, person, group, scre
   const oxtrail = await unreachableAtFirst(baseURL ?? "", { logs: false });
   try {
     await promisify(execFile)("flutter", ["test", "test/shop_runner_test.dart"], {
-      cwd: fileURLToPath(new URL("../../examples/flutter/", import.meta.url)),
+      cwd: example,
       env: {
         ...process.env,
         OXTRAIL_HOST: oxtrail.url,
@@ -73,7 +76,7 @@ test("posthog_flutter and sentry_flutter: the shop's events, person, group, scre
     ],
     sendsNull: false,
     screens: { Cart: 1 },
-    upAt: oxtrail.upAt(),
+    late: oxtrail.late(),
   });
 
   // Under flutter_test posthog_flutter reads test_api's Chain.capture chain, Sentry the bare trace: two issues.
@@ -84,4 +87,25 @@ test("posthog_flutter and sentry_flutter: the shop's events, person, group, scre
       "Shop._chargeCard",
     );
   }
+});
+
+test("posthog_flutter: flags made in the portal reach the app, and one turned off there goes off", async ({
+  page,
+  baseURL,
+}) => {
+  test.setTimeout(420_000); // two flutter test runs, the first compiling when the shop's run didn't
+  await signIn(page);
+  await expectFlagsReachApp(page, baseURL ?? "", {
+    name: "Flutter",
+    property: "plan",
+    value: "pro",
+    run: async (env) => {
+      await promisify(execFile)("flutter", ["test", "test/flags_runner_test.dart"], {
+        cwd: example,
+        env: { ...process.env, ...env },
+        maxBuffer: 64 * 1024 * 1024,
+        timeout: 180_000,
+      });
+    },
+  });
 });

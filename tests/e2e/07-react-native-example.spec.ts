@@ -4,6 +4,7 @@ import { promisify } from "node:util";
 import { expect } from "@playwright/test";
 
 import { createProject, signIn, test } from "./admin.ts";
+import { expectFlagsReachApp } from "./flags.ts";
 import { expectShop, launchedSurvey, tab, unreachableAtFirst } from "./mobile-shop.ts";
 
 test("posthog-react-native and Sentry's React Native SDK: the shop's events, person, group, screens, logs and one error issue show in the dashboard", async ({
@@ -30,6 +31,7 @@ test("posthog-react-native and Sentry's React Native SDK: the shop's events, per
           OXTRAIL_TOKEN: token,
           SENTRY_DSN: dsn.trim(),
           RUN_ID: run,
+          OXTRAIL_DELIVERED: oxtrail.delivered,
         },
         maxBuffer: 64 * 1024 * 1024,
         timeout: 240_000,
@@ -61,7 +63,7 @@ test("posthog-react-native and Sentry's React Native SDK: the shop's events, per
     sendsNull: true,
     screens: { Cart: 1 },
     service: "react-native-shop",
-    upAt: oxtrail.upAt(),
+    late: oxtrail.late(),
   });
 
   // The same error.stack, parsed alike, and Sentry's user is PostHog's distinct ID: one issue, one user.
@@ -95,4 +97,35 @@ test("posthog-react-native: a launched survey comes with the remote config", asy
       timeout: 150_000,
     },
   );
+});
+
+test("posthog-react-native: flags made in the portal reach the app, and one turned off there goes off", async ({
+  page,
+  baseURL,
+}) => {
+  test.setTimeout(300_000); // two Jest runs, each compiling React Native and the SDK when its cache is cold
+  await signIn(page);
+  await expectFlagsReachApp(page, baseURL ?? "", {
+    name: "React Native",
+    property: "plan",
+    value: "pro",
+    run: async (env) => {
+      await promisify(execFile)(
+        process.execPath,
+        [
+          "node_modules/jest/bin/jest.js",
+          "--runInBand",
+          "--ci",
+          "--testPathPatterns",
+          "flags-runner",
+        ],
+        {
+          cwd: fileURLToPath(new URL("../../examples/react-native/", import.meta.url)),
+          env: { ...process.env, ...env },
+          maxBuffer: 64 * 1024 * 1024,
+          timeout: 120_000,
+        },
+      );
+    },
+  });
 });
