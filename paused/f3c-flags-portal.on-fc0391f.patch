@@ -1,0 +1,1779 @@
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/components/flag-status.tsx tree/apps/app/src/components/flag-status.tsx
+--- base/apps/app/src/components/flag-status.tsx	1970-01-01 01:00:00
++++ tree/apps/app/src/components/flag-status.tsx	2026-12-05 02:31:49
+@@ -0,0 +1,35 @@
++import { useId } from "react";
++
++import { lastCalledInWords } from "@/lib/flags";
++import { formatTime } from "@/lib/format";
++
++/** A flag's last call, relative, with the exact time as its title; "Never" without one. */
++export function LastCalled({ at }: { at: string | null | undefined }) {
++  if (!at) return <span>Never</span>;
++  return (
++    <time dateTime={at} title={formatTime(at)}>
++      {lastCalledInWords(at, Date.now())}
++    </time>
++  );
++}
++
++/** "Stale", described by the server's reason: `describedBy` names visible text, else the reason is read after it. */
++export function StaleBadge({ reason, describedBy }: { reason?: string; describedBy?: string }) {
++  const own = useId();
++  return (
++    <>
++      <span
++        aria-describedby={describedBy ?? (reason ? own : undefined)}
++        title={reason}
++        className="inline-block rounded-sm border px-1 text-xs font-medium whitespace-nowrap"
++      >
++        Stale
++      </span>
++      {reason && !describedBy ? (
++        <span id={own} className="sr-only">
++          {reason}
++        </span>
++      ) : null}
++    </>
++  );
++}
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/components/flag-test.tsx tree/apps/app/src/components/flag-test.tsx
+--- base/apps/app/src/components/flag-test.tsx	1970-01-01 01:00:00
++++ tree/apps/app/src/components/flag-test.tsx	2026-12-05 02:43:00
+@@ -0,0 +1,353 @@
++import { Button } from "@oxtrail/ui/components/button";
++import { Input } from "@oxtrail/ui/components/input";
++import { Check, CircleAlert, X } from "lucide-react";
++import { type FormEvent, useEffect, useRef, useState } from "react";
++
++import { type Described, FieldError, Labelled } from "@/components/field";
++import {
++  type FeatureFlag,
++  type FlagProperty,
++  type FlagTest,
++  type GroupType,
++  type TestedCondition,
++  api,
++} from "@/lib/api";
++import {
++  type TestForm,
++  type TestPlace,
++  filterInWords,
++  payloadText,
++  rolloutInTest,
++  storedValue,
++  testBodyOf,
++  testFailure,
++  testedConditionName,
++  testedGroupTypes,
++  textOf,
++  valueInWords,
++} from "@/lib/flags";
++
++const FOCUS: Record<TestPlace, string> = {
++  distinct_id: "test-distinct-id",
++  person_id: "test-person-id",
++  groups: "test-groups",
++  who: "test-distinct-id",
++  busy: "test-failure",
++  form: "test-failure",
++};
++
++/** What the flag gives one user, by distinct id or person id and a key per group type it reads; sent on submit. */
++export function FlagTestPanel({
++  projectId,
++  flag,
++  groupTypes,
++  keyOf,
++}: {
++  projectId: string;
++  flag: FeatureFlag;
++  groupTypes: GroupType[];
++  keyOf: (id: string) => string | undefined;
++}) {
++  const types = testedGroupTypes(flag, groupTypes);
++  const [form, setForm] = useState<TestForm>({ distinctId: "", personId: "", groups: {} });
++  const [sending, setSending] = useState(false);
++  const [failure, setFailure] = useState<{ place: TestPlace; message: string }>();
++  const [result, setResult] = useState<{ answer: FlagTest; asked: TestForm }>();
++  const [asked, setAsked] = useState<TestForm>();
++  const focus = useRef<string>(undefined);
++
++  useEffect(() => {
++    if (!focus.current) return;
++    document.getElementById(focus.current)?.focus();
++    focus.current = undefined;
++  }, [failure]);
++
++  async function send(sent: TestForm) {
++    setAsked(sent);
++    setSending(true);
++    setFailure(undefined);
++    try {
++      const answer = await api.testFlag(projectId, flag.id, testBodyOf(sent));
++      setResult({ answer, asked: sent });
++    } catch (error) {
++      const failed = testFailure(error);
++      setResult(undefined);
++      focus.current = FOCUS[failed.place];
++      setFailure(failed);
++    } finally {
++      setSending(false);
++    }
++  }
++
++  function submit(event: FormEvent<HTMLFormElement>) {
++    event.preventDefault();
++    void send(form);
++  }
++
++  const at = (place: TestPlace) => (failure?.place === place ? failure.message : undefined);
++  const who = at("who");
++  const withWho = (described: Described): Described => ({
++    "aria-describedby":
++      [described["aria-describedby"], who ? "test-who-error" : ""].filter(Boolean).join(" ") ||
++      undefined,
++    "aria-invalid": described["aria-invalid"] ?? (who ? true : undefined),
++  });
++
++  return (
++    <section aria-labelledby="test-heading" className="grid gap-4">
++      <div>
++        <h2 id="test-heading" className="text-lg font-semibold">
++          Test for a user
++        </h2>
++        <p className="mt-1 text-sm text-muted-foreground">
++          What an app would get from this flag for one user, and why, from what Oxtrail stores now.
++        </p>
++      </div>
++      <form noValidate onSubmit={submit} className="grid gap-4">
++        <fieldset className="grid gap-2" aria-describedby={who ? "test-who-error" : undefined}>
++          <legend className="mb-2 text-sm font-medium">Who: a distinct ID or a person ID</legend>
++          <FieldError id="test-who-error" message={who} />
++          <div className="flex flex-wrap items-start gap-3">
++            <div className="w-full max-w-xs">
++              <Labelled
++                id="test-distinct-id"
++                label="Distinct ID"
++                hint="The ID an app's SDK sends for the user."
++                error={at("distinct_id")}
++              >
++                {(described) => (
++                  <Input
++                    id="test-distinct-id"
++                    autoComplete="off"
++                    spellCheck={false}
++                    value={form.distinctId}
++                    onChange={(change) => setForm({ ...form, distinctId: change.target.value })}
++                    {...withWho(described)}
++                  />
++                )}
++              </Labelled>
++            </div>
++            <div className="w-full max-w-xs">
++              <Labelled
++                id="test-person-id"
++                label="Person ID"
++                hint="The UUID on the person's page."
++                error={at("person_id")}
++              >
++                {(described) => (
++                  <Input
++                    id="test-person-id"
++                    autoComplete="off"
++                    spellCheck={false}
++                    value={form.personId}
++                    onChange={(change) => setForm({ ...form, personId: change.target.value })}
++                    {...withWho(described)}
++                  />
++                )}
++              </Labelled>
++            </div>
++          </div>
++        </fieldset>
++        {types.length > 0 ? (
++          <fieldset
++            id="test-groups"
++            tabIndex={-1}
++            className="grid gap-2 outline-none"
++            aria-describedby={at("groups") ? "test-groups-error" : undefined}
++          >
++            <legend className="mb-2 text-sm font-medium">Groups the flag reads</legend>
++            <FieldError id="test-groups-error" message={at("groups")} />
++            <div className="flex flex-wrap items-start gap-3">
++              {types.map((type) => (
++                <div key={type.group_type_index} className="w-full max-w-xs">
++                  <Labelled
++                    id={`test-group-${type.group_type_index}`}
++                    label={`${type.name_singular || type.group_type} key`}
++                    hint={`As the app names it: posthog.group("${type.group_type}", key).`}
++                  >
++                    {(described) => (
++                      <Input
++                        id={`test-group-${type.group_type_index}`}
++                        autoComplete="off"
++                        spellCheck={false}
++                        value={form.groups[type.group_type] ?? ""}
++                        onChange={(change) =>
++                          setForm({
++                            ...form,
++                            groups: { ...form.groups, [type.group_type]: change.target.value },
++                          })
++                        }
++                        {...described}
++                      />
++                    )}
++                  </Labelled>
++                </div>
++              ))}
++            </div>
++          </fieldset>
++        ) : null}
++        <div>
++          <Button type="submit" disabled={sending}>
++            {sending ? "Testing…" : "Test"}
++          </Button>
++        </div>
++        {at("busy") || at("form") ? (
++          <div className="grid justify-items-start gap-2">
++            <p
++              id="test-failure"
++              tabIndex={-1}
++              role="alert"
++              className="flex items-center gap-1 text-sm text-destructive outline-none"
++            >
++              <CircleAlert aria-hidden className="size-4 shrink-0" />
++              {at("busy") ?? at("form")}
++            </p>
++            {at("busy") && asked ? (
++              <Button variant="outline" onClick={() => void send(asked)}>
++                Try again
++              </Button>
++            ) : null}
++          </div>
++        ) : null}
++      </form>
++      {result ? <TestResult {...result} keyOf={keyOf} /> : null}
++    </section>
++  );
++}
++
++function whoOf(asked: TestForm) {
++  const groups = Object.entries(asked.groups).filter(([, key]) => key !== "");
++  const person =
++    asked.distinctId !== "" ? `distinct ID ${asked.distinctId}` : `person ${asked.personId}`;
++  return groups.length === 0
++    ? person
++    : `${person}, with ${groups.map(([type, key]) => `${type} ${key}`).join(" and ")}`;
++}
++
++/** The answer top to bottom: the value, why, the payload, the stored properties read, then each condition. */
++function TestResult({
++  answer,
++  asked,
++  keyOf,
++}: {
++  answer: FlagTest;
++  asked: TestForm;
++  keyOf: (id: string) => string | undefined;
++}) {
++  const decided = answer.conditions.find((condition) => condition.matched);
++  const properties = Object.entries(answer.person_properties);
++  return (
++    <section
++      aria-labelledby="test-result-heading"
++      className="grid gap-4 rounded-lg border p-4 text-sm"
++    >
++      <h3 id="test-result-heading" className="font-semibold break-all">
++        Result for {whoOf(asked)}
++      </h3>
++      <dl className="grid gap-x-6 gap-y-2 sm:grid-cols-[max-content_minmax(0,1fr)]">
++        <dt className="text-muted-foreground">Value</dt>
++        <dd className="font-medium">{valueInWords(answer.result)}</dd>
++        <dt className="text-muted-foreground">Reason</dt>
++        <dd>{answer.reason_description ?? answer.reason}</dd>
++        <dt className="text-muted-foreground">Matched condition</dt>
++        <dd>{decided ? testedConditionName(decided.index) : "None"}</dd>
++        <dt className="text-muted-foreground">Payload</dt>
++        <dd className="min-w-0">
++          {answer.payload === null || answer.payload === undefined ? (
++            "None"
++          ) : (
++            <pre className="overflow-x-auto rounded-md bg-muted p-2 font-mono text-xs">
++              {payloadText(answer.payload)}
++            </pre>
++          )}
++        </dd>
++      </dl>
++      <div className="grid gap-2">
++        <h4 className="font-medium">Stored person properties the flag reads</h4>
++        {properties.length === 0 ? (
++          <p className="text-muted-foreground">None stored for this user.</p>
++        ) : (
++          <dl className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-6 gap-y-1">
++            {properties.map(([key, value]) => (
++              <div key={key} className="contents">
++                <dt className="font-mono break-all">{key}</dt>
++                <dd className="font-mono break-all">{textOf(value)}</dd>
++              </div>
++            ))}
++          </dl>
++        )}
++      </div>
++      <div className="grid gap-2">
++        <h4 id="test-conditions-heading" className="font-medium">
++          Conditions, in the order they're tried
++        </h4>
++        {answer.conditions.length === 0 ? (
++          <p className="text-muted-foreground">The flag has no condition sets.</p>
++        ) : (
++          <ol aria-labelledby="test-conditions-heading" className="grid gap-3">
++            {answer.conditions.map((condition) => (
++              <TestedConditionItem
++                key={condition.index}
++                condition={condition}
++                answer={answer}
++                keyOf={keyOf}
++              />
++            ))}
++          </ol>
++        )}
++      </div>
++    </section>
++  );
++}
++
++function TestedConditionItem({
++  condition,
++  answer,
++  keyOf,
++}: {
++  condition: TestedCondition;
++  answer: FlagTest;
++  keyOf: (id: string) => string | undefined;
++}) {
++  const name = testedConditionName(condition.index);
++  const Mark = condition.matched ? Check : X;
++  return (
++    <li aria-label={name} className="grid gap-2 rounded-lg border p-3">
++      <p className="flex items-center gap-1.5 font-medium">
++        <Mark aria-hidden className="size-4 shrink-0" />
++        {name}: {condition.matched ? "matched, it decides the value" : "not matched"}
++      </p>
++      <p className="text-muted-foreground">{condition.explanation}</p>
++      {condition.properties.length === 0 ? (
++        <p>No filters: everyone it covers matches.</p>
++      ) : (
++        <ul aria-label={`Filters of ${name}`} className="grid gap-2">
++          {condition.properties.map((property, at) => (
++            <li key={at} className="grid gap-0.5 rounded-md bg-muted/50 px-3 py-2">
++              <p>
++                <span className="font-mono break-all">
++                  {filterInWords(property as unknown as FlagProperty, keyOf)}
++                </span>
++                : {property.matched ? "matches" : "doesn't match"}
++              </p>
++              <p>
++                Stored value:{" "}
++                <span className="font-mono break-all">{storedValue(property.actual_value)}</span>
++              </p>
++              <p className="text-muted-foreground">{property.explanation}</p>
++            </li>
++          ))}
++        </ul>
++      )}
++      <p>
++        {rolloutInTest(condition, answer)}
++        {condition.variant ? (
++          <>
++            {" "}
++            · serves the variant <span className="font-mono">{condition.variant}</span>
++          </>
++        ) : null}
++      </p>
++    </li>
++  );
++}
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/components/flag-usage.tsx tree/apps/app/src/components/flag-usage.tsx
+--- base/apps/app/src/components/flag-usage.tsx	1970-01-01 01:00:00
++++ tree/apps/app/src/components/flag-usage.tsx	2026-12-05 02:43:00
+@@ -0,0 +1,258 @@
++import { Button } from "@oxtrail/ui/components/button";
++import {
++  type ChartConfig,
++  ChartContainer,
++  ChartLegend,
++  ChartLegendContent,
++  ChartTooltip,
++  ChartTooltipContent,
++} from "@oxtrail/ui/components/chart";
++import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@oxtrail/ui/components/empty";
++import { Label } from "@oxtrail/ui/components/label";
++import { NativeSelect, NativeSelectOption } from "@oxtrail/ui/components/native-select";
++import { Link } from "@tanstack/react-router";
++import { CircleAlert } from "lucide-react";
++import { useEffect, useState } from "react";
++import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from "recharts";
++
++import { LastCalled } from "@/components/flag-status";
++import { SERIES_COLORS } from "@/components/trends-chart";
++import { type FeatureFlag, type FlagUsage, api } from "@/lib/api";
++import {
++  USAGE_DAYS,
++  type UsageDays,
++  dayLabel,
++  readFailure,
++  responseName,
++  usageBars,
++} from "@/lib/flags";
++
++const numberFormat = new Intl.NumberFormat();
++
++/** The flag's calls a day by response over `days`, as a stacked chart and a table; `onDays` picks the range. */
++export function FlagUsagePanel({
++  projectId,
++  flag,
++  days,
++  onDays,
++}: {
++  projectId: string;
++  flag: FeatureFlag;
++  days: UsageDays;
++  onDays: (days: UsageDays) => void;
++}) {
++  const [usage, setUsage] = useState<FlagUsage>();
++  const [failure, setFailure] = useState<{ busy: boolean; message: string }>();
++  const [attempt, setAttempt] = useState(0);
++
++  useEffect(() => {
++    const abort = new AbortController();
++    setUsage(undefined);
++    setFailure(undefined);
++    api.flagUsage(projectId, flag.id, days, abort.signal).then(setUsage, (error: unknown) => {
++      if (!abort.signal.aborted) setFailure(readFailure(error));
++    });
++    return () => abort.abort();
++  }, [projectId, flag.id, flag.version, days, attempt]);
++
++  return (
++    <section aria-labelledby="usage-heading" className="grid gap-4">
++      <div className="flex flex-wrap items-end justify-between gap-3">
++        <div>
++          <h2 id="usage-heading" className="text-lg font-semibold">
++            Usage
++          </h2>
++          <p className="mt-1 text-sm text-muted-foreground">
++            The calls apps reported, by the value they got, a UTC day at a time.
++          </p>
++        </div>
++        <div className="grid gap-1">
++          <Label htmlFor="usage-days">Range</Label>
++          <NativeSelect
++            id="usage-days"
++            value={String(days)}
++            onChange={(change) => onDays(Number(change.target.value) as UsageDays)}
++            className="w-40"
++          >
++            {USAGE_DAYS.map((option) => (
++              <NativeSelectOption key={option} value={option}>
++                Last {option} days
++              </NativeSelectOption>
++            ))}
++          </NativeSelect>
++        </div>
++      </div>
++      {failure ? (
++        <div className="grid justify-items-start gap-2">
++          <p role="alert" className="flex items-center gap-1 text-sm text-destructive">
++            <CircleAlert aria-hidden className="size-4 shrink-0" />
++            {failure.message}
++          </p>
++          {failure.busy ? (
++            <Button variant="outline" onClick={() => setAttempt(attempt + 1)}>
++              Try again
++            </Button>
++          ) : null}
++        </div>
++      ) : usage ? (
++        <UsageResult projectId={projectId} flag={flag} usage={usage} />
++      ) : (
++        <p role="status" className="text-sm text-muted-foreground">
++          Loading the usage…
++        </p>
++      )}
++    </section>
++  );
++}
++
++function UsageResult({
++  projectId,
++  flag,
++  usage,
++}: {
++  projectId: string;
++  flag: FeatureFlag;
++  usage: FlagUsage;
++}) {
++  const events = (
++    <Link
++      to="/project/$projectId/events"
++      params={{ projectId }}
++      search={{ event: "$feature_flag_called" }}
++      className="underline underline-offset-4"
++    >
++      $feature_flag_called events
++    </Link>
++  );
++  if (usage.total === 0 && !usage.last_called_at) {
++    return (
++      <Empty className="border">
++        <EmptyHeader>
++          <EmptyTitle>Never called</EmptyTitle>
++          <EmptyDescription>
++            No app has reported reading this flag. PostHog's SDKs send a $feature_flag_called event
++            when an app reads a flag, once for each value it gets, and Oxtrail counts each one here.
++          </EmptyDescription>
++        </EmptyHeader>
++      </Empty>
++    );
++  }
++  const summary = (
++    <p className="text-sm">
++      <span className="font-medium tabular-nums">{numberFormat.format(usage.total)}</span>{" "}
++      {usage.total === 1 ? "call" : "calls"} in the last {usage.days} days · last called{" "}
++      <LastCalled at={usage.last_called_at} /> · each one is in the {events}
++    </p>
++  );
++  if (usage.total === 0) {
++    return (
++      <div className="grid gap-2">
++        {summary}
++        <p className="text-sm text-muted-foreground">No calls in this range.</p>
++      </div>
++    );
++  }
++  const { bars, points, folded } = usageBars(flag, usage, SERIES_COLORS.length);
++  const config: ChartConfig = Object.fromEntries(
++    bars.map((bar) => [bar.key, { label: bar.label, theme: SERIES_COLORS[bar.slot] }]),
++  );
++  const daily = usage.dates.map((_, at) =>
++    usage.series.reduce((sum, series) => sum + (series.counts[at] ?? 0), 0),
++  );
++  return (
++    <div className="grid gap-3">
++      {summary}
++      <ChartContainer config={config} className="aspect-auto h-64 w-full">
++        <BarChart data={points} margin={{ top: 8, right: 16, bottom: 0, left: 0 }}>
++          <CartesianGrid vertical={false} />
++          <XAxis dataKey="label" tickLine={false} axisLine={false} minTickGap={24} />
++          <YAxis
++            width={48}
++            tickLine={false}
++            axisLine={false}
++            allowDecimals={false}
++            tickFormatter={(value: number) => numberFormat.format(value)}
++          />
++          <ChartTooltip content={<ChartTooltipContent />} />
++          <ChartLegend content={<ChartLegendContent />} />
++          {bars.map((bar) => (
++            <Bar
++              key={bar.key}
++              dataKey={bar.key}
++              stackId="responses"
++              fill={`var(--color-${bar.key})`}
++              isAnimationActive={false}
++            />
++          ))}
++        </BarChart>
++      </ChartContainer>
++      {folded ? (
++        <p className="text-sm text-muted-foreground">
++          The chart draws {SERIES_COLORS.length - 1} responses and stacks the rest as other
++          responses; the table lists each one.
++        </p>
++      ) : null}
++      <div className="overflow-x-auto" tabIndex={0} role="region" aria-label="Usage as a table">
++        <table className="w-full text-sm">
++          <thead>
++            <tr className="border-b text-left">
++              <th scope="col" className="py-2 pr-4 font-medium">
++                Response
++              </th>
++              <th scope="col" className="py-2 pr-4 text-right font-medium">
++                Calls
++              </th>
++              {usage.dates.map((date) => (
++                <th
++                  key={date}
++                  scope="col"
++                  className="py-2 pr-4 text-right font-normal whitespace-nowrap text-muted-foreground"
++                >
++                  <time dateTime={date}>{dayLabel(date)}</time>
++                </th>
++              ))}
++            </tr>
++          </thead>
++          <tbody>
++            {usage.series.map((series) => {
++              const { name, literal } = responseName(series.response);
++              return (
++                <tr key={series.response} className="border-b">
++                  <th
++                    scope="row"
++                    className={`py-2 pr-4 text-left font-normal break-all ${literal ? "font-mono" : ""}`}
++                  >
++                    {name}
++                  </th>
++                  <td className="py-2 pr-4 text-right tabular-nums">
++                    {numberFormat.format(series.total)}
++                  </td>
++                  {series.counts.map((count, at) => (
++                    <td key={at} className="py-2 pr-4 text-right tabular-nums">
++                      {numberFormat.format(count)}
++                    </td>
++                  ))}
++                </tr>
++              );
++            })}
++          </tbody>
++          <tfoot>
++            <tr>
++              <th scope="row" className="py-2 pr-4 text-left font-medium whitespace-nowrap">
++                All responses
++              </th>
++              <td className="py-2 pr-4 text-right font-medium tabular-nums">
++                {numberFormat.format(usage.total)}
++              </td>
++              {daily.map((count, at) => (
++                <td key={at} className="py-2 pr-4 text-right tabular-nums">
++                  {numberFormat.format(count)}
++                </td>
++              ))}
++            </tr>
++          </tfoot>
++        </table>
++      </div>
++    </div>
++  );
++}
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/components/person-flags.tsx tree/apps/app/src/components/person-flags.tsx
+--- base/apps/app/src/components/person-flags.tsx	1970-01-01 01:00:00
++++ tree/apps/app/src/components/person-flags.tsx	2026-12-05 02:35:03
+@@ -0,0 +1,164 @@
++import { Button } from "@oxtrail/ui/components/button";
++import { Label } from "@oxtrail/ui/components/label";
++import { NativeSelect, NativeSelectOption } from "@oxtrail/ui/components/native-select";
++import { Link } from "@tanstack/react-router";
++import { CircleAlert } from "lucide-react";
++import { useEffect, useState } from "react";
++
++import { type EvaluationReasons, api } from "@/lib/api";
++import { readFailure, reasonInWords, valueInWords } from "@/lib/flags";
++
++type Loaded = {
++  reasons?: EvaluationReasons;
++  ids?: Map<string, number>;
++  failure?: { busy: boolean; message: string };
++};
++
++/** Every flag's value for one of the person's distinct ids, from `evaluation_reasons/`, read once opened. */
++export function PersonFlags({
++  projectId,
++  distinctIds,
++}: {
++  projectId: string;
++  distinctIds: string[];
++}) {
++  const [open, setOpen] = useState(false);
++  const [distinctId, setDistinctId] = useState(distinctIds[0] ?? "");
++  const [loaded, setLoaded] = useState<Loaded>({});
++  const [attempt, setAttempt] = useState(0);
++
++  useEffect(() => {
++    if (!open) return;
++    const abort = new AbortController();
++    setLoaded({});
++    const listed = Promise.all([
++      api.featureFlags(projectId, { limit: "1000" }),
++      api.featureFlags(projectId, { archived: "true", limit: "1000" }),
++    ]).then(
++      (pages) => new Map(pages.flatMap((page) => page.results).map((flag) => [flag.key, flag.id])),
++      () => new Map<string, number>(),
++    );
++    Promise.all([api.evaluationReasons(projectId, distinctId, abort.signal), listed]).then(
++      ([reasons, ids]) => setLoaded({ reasons, ids }),
++      (error: unknown) => {
++        if (!abort.signal.aborted) setLoaded({ failure: readFailure(error, true) });
++      },
++    );
++    return () => abort.abort();
++  }, [open, projectId, distinctId, attempt]);
++
++  const rows = Object.entries(loaded.reasons ?? {}).sort(([a], [b]) => a.localeCompare(b));
++  return (
++    <section aria-labelledby="person-flags-heading" className="grid gap-4">
++      <div className="flex flex-wrap items-center justify-between gap-3">
++        <h2 id="person-flags-heading" className="text-lg font-semibold">
++          Feature flags
++        </h2>
++        <Button
++          variant="outline"
++          aria-expanded={open}
++          aria-controls="person-flags"
++          onClick={() => setOpen(!open)}
++        >
++          {open ? "Hide feature flags" : "Show feature flags"}
++        </Button>
++      </div>
++      <div id="person-flags" hidden={!open} className="grid gap-3">
++        {distinctIds.length > 1 ? (
++          <div className="grid gap-1">
++            <Label htmlFor="person-flags-id">Evaluated for distinct ID</Label>
++            <NativeSelect
++              id="person-flags-id"
++              value={distinctId}
++              onChange={(change) => setDistinctId(change.target.value)}
++              className="w-72 max-w-full"
++            >
++              {distinctIds.map((id) => (
++                <NativeSelectOption key={id} value={id}>
++                  {id}
++                </NativeSelectOption>
++              ))}
++            </NativeSelect>
++          </div>
++        ) : null}
++        <p className="text-sm text-muted-foreground">
++          What /flags answers an app that sends the distinct ID{" "}
++          <span className="font-mono break-all">{distinctId}</span>, from what Oxtrail stores now.
++        </p>
++        {loaded.failure ? (
++          <div className="grid justify-items-start gap-2">
++            <p role="alert" className="flex items-center gap-1 text-sm text-destructive">
++              <CircleAlert aria-hidden className="size-4 shrink-0" />
++              {loaded.failure.message}
++            </p>
++            {loaded.failure.busy ? (
++              <Button variant="outline" onClick={() => setAttempt(attempt + 1)}>
++                Try again
++              </Button>
++            ) : null}
++          </div>
++        ) : !loaded.reasons ? (
++          open ? (
++            <p role="status" className="text-sm text-muted-foreground">
++              Loading the flags…
++            </p>
++          ) : null
++        ) : rows.length === 0 ? (
++          <p className="text-sm text-muted-foreground">
++            The project has no flags /flags evaluates.
++          </p>
++        ) : (
++          <div className="overflow-x-auto">
++            <table className="w-full text-sm">
++              <caption className="sr-only">Each flag's value for this person</caption>
++              <thead>
++                <tr className="border-b text-left">
++                  <th scope="col" className="py-2 pr-4 font-medium">
++                    Flag
++                  </th>
++                  <th scope="col" className="py-2 pr-4 font-medium">
++                    Value
++                  </th>
++                  <th scope="col" className="py-2 pr-4 font-medium">
++                    Reason
++                  </th>
++                </tr>
++              </thead>
++              <tbody>
++                {rows.map(([key, { value, evaluation }]) => {
++                  const id = loaded.ids?.get(key);
++                  return (
++                    <tr key={key} className="border-b align-top last:border-0">
++                      <th scope="row" className="py-2 pr-4 text-left font-normal">
++                        <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-1">
++                          {id === undefined ? (
++                            <span className="font-mono break-all">{key}</span>
++                          ) : (
++                            <Link
++                              to="/project/$projectId/flags/$flagId"
++                              params={{ projectId, flagId: String(id) }}
++                              className="font-mono break-all underline underline-offset-4"
++                            >
++                              {key}
++                            </Link>
++                          )}
++                          {evaluation.reason === "disabled" ? (
++                            <span className="rounded-sm border px-1 text-xs font-medium">
++                              Disabled
++                            </span>
++                          ) : null}
++                        </span>
++                      </th>
++                      <td className="py-2 pr-4">{valueInWords(value)}</td>
++                      <td className="py-2 pr-4">{reasonInWords(evaluation)}</td>
++                    </tr>
++                  );
++                })}
++              </tbody>
++            </table>
++          </div>
++        )}
++      </div>
++    </section>
++  );
++}
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/lib/api.ts tree/apps/app/src/lib/api.ts
+--- base/apps/app/src/lib/api.ts	2026-12-05 02:20:57
++++ tree/apps/app/src/lib/api.ts	2026-12-05 02:29:08
+@@ -545,11 +545,77 @@
+   bucketing_identifier: string | null;
+   tags: string[];
+   last_called_at: string | null;
++  /** PostHog's staleness of the flag; `GET <id>/status/` gives the reason. */
++  status?: "ACTIVE" | "STALE" | "ARCHIVED" | "DELETED";
+ };
+ 
++/** `GET feature_flags/<id>/status/`: PostHog's staleness checker. */
++export type FlagStatus = {
++  status: "active" | "stale" | "archived" | "deleted";
++  reason: string;
++  reason_states_rollout: boolean;
++};
++
++/** `GET feature_flags/<id>/usage/?days=`: calls a UTC day by response, largest first; `$other` sums the rest. */
++export type FlagUsage = {
++  flag_key: string;
++  days: number;
++  date_from: string;
++  date_to: string;
++  dates: string[];
++  total: number;
++  last_called_at: string | null;
++  series: { response: string; total: number; counts: number[] }[];
++};
++
++/** One filter of a tested condition: what it asks, the value stored, and the server's explanation. */
++export type TestedProperty = {
++  key: string;
++  type: string;
++  operator: string;
++  value: unknown;
++  actual_value: unknown;
++  matched: boolean;
++  explanation: string;
++};
++
++/** One release condition of a test; `index` is -1 for enrollment and -2 for a holdout. */
++export type TestedCondition = {
++  index: number;
++  properties: TestedProperty[];
++  rollout_percentage: number;
++  variant: string | null;
++  matched: boolean;
++  properties_matched: boolean;
++  rollout_excluded: boolean;
++  explanation: string;
++};
++
++/** `POST feature_flags/<id>/test_evaluation/`: what the flag gives one person, and why. */
++export type FlagTest = {
++  flag_key: string;
++  result: boolean | string;
++  reason: string;
++  reason_description: string | null;
++  condition_index: number | null;
++  payload: unknown;
++  person_properties: Record<string, unknown>;
++  evaluation_distinct_id: string | null;
++  conditions: TestedCondition[];
++};
++
++/** `GET feature_flags/evaluation_reasons/`: each flag's value for one distinct id; a disabled one has no description. */
++export type EvaluationReasons = Record<
++  string,
++  {
++    value: boolean | string;
++    evaluation: { reason: string; condition_index: number | null; description?: string | null };
++  }
++>;
++
+ export type FlagListFilters = {
+   search?: string;
+-  active?: "true" | "false";
++  active?: "true" | "false" | "STALE";
+   archived?: "true";
+   deleted?: "true";
+   type?: "boolean" | "multivariant" | "remote_config";
+@@ -730,6 +796,30 @@
+     request<{ id: number; key: string; name: string }[]>(
+       "GET",
+       `/api/projects/${project}/feature_flags/${id}/dependent_flags/`,
++    ),
++  flagStatus: (project: string, id: number) =>
++    request<FlagStatus>("GET", `/api/projects/${project}/feature_flags/${id}/status/`),
++  flagUsage: (project: string, id: number, days: number, signal?: AbortSignal) =>
++    request<FlagUsage>(
++      "GET",
++      `/api/projects/${project}/feature_flags/${id}/usage/${query({ days: String(days) })}`,
++      undefined,
++      signal,
++    ),
++  /** Evaluates through `/flags`: a busy server answers 503. */
++  testFlag: (project: string, id: number, body: Record<string, unknown>) =>
++    request<FlagTest>(
++      "POST",
++      `/api/projects/${project}/feature_flags/${id}/test_evaluation/`,
++      body,
++    ),
++  /** Every flag `/flags` evaluates for `distinctId`, disabled ones as `reason: "disabled"`. */
++  evaluationReasons: (project: string, distinctId: string, signal?: AbortSignal) =>
++    request<EvaluationReasons>(
++      "GET",
++      `/api/projects/${project}/feature_flags/evaluation_reasons/${query({ distinct_id: distinctId })}`,
++      undefined,
++      signal,
+     ),
+   /** `events` and `console_log_filters` are JSON lists, as PostHog's list takes them. */
+   recordings: (
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/lib/flags.test.ts tree/apps/app/src/lib/flags.test.ts
+--- base/apps/app/src/lib/flags.test.ts	2026-12-05 02:20:57
++++ tree/apps/app/src/lib/flags.test.ts	2026-12-05 02:41:45
+@@ -1,25 +1,42 @@
+ import { describe, expect, test } from "vite-plus/test";
+ 
+-import type { FeatureFlag, FlagFilters, GroupType } from "@/lib/api";
++import { ApiError, type FeatureFlag, type FlagFilters, type GroupType } from "@/lib/api";
+ import {
+   bodyOf,
+   changesOf,
++  dayLabel,
+   distributeEqually,
+   filterInWords,
+   formOf,
++  lastCalledInWords,
+   move,
+   newCondition,
+   newFilter,
+   operatorsFor,
++  payloadText,
+   placeOf,
++  readFailure,
++  reasonInWords,
+   rebase,
++  responseName,
++  responseSlots,
++  rolloutInTest,
+   rolloutInWords,
+   seedVariants,
+   snippets,
++  storedValue,
++  testBodyOf,
++  testFailure,
++  testedConditionName,
++  testedGroupTypes,
++  usageBars,
++  usageDaysOf,
++  valueInWords,
+   valueOf,
+   variantDraft,
+   variantSum,
+ } from "@/lib/flags";
++import { BUSY } from "@/lib/surveys";
+ 
+ function flag(changes: Partial<FeatureFlag> = {}): FeatureFlag {
+   return {
+@@ -457,5 +474,231 @@
+     );
+     expect(grouped.js).toContain('posthog.group("company", "<group key>")');
+     expect(grouped.node).toContain('groups: { "company": "<group key>" }');
++  });
++});
++
++describe("the per-user test", () => {
++  test("a value and a condition in words", () => {
++    expect(valueInWords(true)).toBe("On");
++    expect(valueInWords(false)).toBe("Off");
++    expect(valueInWords(null)).toBe("Off");
++    expect(valueInWords("test")).toBe("Variant test");
++    expect(testedConditionName(0)).toBe("Condition set 1");
++    expect(testedConditionName(2)).toBe("Condition set 3");
++    expect(testedConditionName(-1)).toBe("Early access enrollment");
++    expect(testedConditionName(-2)).toBe("Holdout");
++    expect(storedValue(null)).toBe("not stored");
++    expect(storedValue(undefined)).toBe("not stored");
++    expect(storedValue("pro")).toBe("pro");
++    expect(storedValue(5)).toBe("5");
++    expect(storedValue(["a", "b"])).toBe('["a","b"]');
++    expect(storedValue(false)).toBe("false");
++  });
++
++  test("a key for each group type the flag reads, by its aggregation or a group filter", () => {
++    const project: GroupType = { ...company, group_type: "project", group_type_index: 1 };
++    const team: GroupType = { ...company, group_type: "team", group_type_index: 3 };
++    expect(testedGroupTypes(flag(), [company, project, team])).toEqual([]);
++    expect(
++      testedGroupTypes(flag({ filters: { groups: [], aggregation_group_type_index: 1 } }), [
++        company,
++        project,
++        team,
++      ]),
++    ).toEqual([project]);
++    const mixed = flag({
++      filters: {
++        aggregation_group_type_index: 3,
++        groups: [
++          { aggregation_group_type_index: 0, properties: [] },
++          {
++            properties: [
++              { key: "plan", type: "group", group_type_index: 3, operator: "exact", value: "x" },
++            ],
++          },
++        ],
++      },
++    });
++    expect(testedGroupTypes(mixed, [team, company, project])).toEqual([company, team]);
++    // A type the project no longer has can't be named in `groups`.
++    expect(testedGroupTypes(mixed, [company])).toEqual([company]);
++  });
++
++  test("the request sends what was typed, leaving out what's empty, so the server names what's missing", () => {
++    expect(testBodyOf({ distinctId: "", personId: "", groups: {} })).toEqual({});
++    expect(testBodyOf({ distinctId: " alice ", personId: "", groups: { company: "" } })).toEqual({
++      distinct_id: " alice ",
++    });
++    expect(
++      testBodyOf({ distinctId: "alice", personId: "0192", groups: { company: "acme", team: "" } }),
++    ).toEqual({ distinct_id: "alice", person_id: "0192", groups: { company: "acme" } });
++  });
++
++  test("a refusal stands at the field it names; both ids for one of the two; busy for 429 and 503", () => {
++    const refusal = (status: number, message: string, attr?: string) =>
++      testFailure(new ApiError(status, "invalid", message, attr));
++    expect(refusal(400, "This field may not be blank.", "distinct_id")).toEqual({
++      place: "distinct_id",
++      message: "This field may not be blank.",
++    });
++    expect(
++      refusal(400, "Ensure this field has no more than 200 characters.", "person_id").place,
++    ).toBe("person_id");
++    expect(refusal(400, "groups must be a JSON object", "groups").place).toBe("groups");
++    expect(refusal(400, "Cannot provide both distinct_id and person_id")).toEqual({
++      place: "who",
++      message: "Cannot provide both distinct_id and person_id",
++    });
++    expect(refusal(400, "Either distinct_id or person_id must be provided").place).toBe("who");
++    expect(refusal(404, "Person not found for person_id: x")).toEqual({
++      place: "person_id",
++      message: "Person not found for person_id: x",
++    });
++    expect(refusal(404, "Not found.").place).toBe("form");
++    expect(
++      refusal(400, "Could not reconstruct flag at timestamp due to incomplete history."),
++    ).toEqual({
++      place: "form",
++      message: "Could not reconstruct flag at timestamp due to incomplete history.",
++    });
++    expect(refusal(503, "Feature flag evaluation service is temporarily unavailable.")).toEqual({
++      place: "busy",
++      message: BUSY,
++    });
++    expect(refusal(429, "Too many requests").place).toBe("busy");
++    expect(testFailure(new TypeError("Failed to fetch")).place).toBe("form");
++  });
++
++  test("a failed read: busy for 429 and 503, in the server's words when asked", () => {
++    const busy = new ApiError(503, "unknown", "Feature flag evaluation service is down.");
++    expect(readFailure(busy)).toEqual({ busy: true, message: BUSY });
++    expect(readFailure(busy, true)).toEqual({
++      busy: true,
++      message: "Feature flag evaluation service is down.",
++    });
++    expect(readFailure(new ApiError(429, "throttled", "Slow down"))).toEqual({
++      busy: true,
++      message: BUSY,
++    });
++    expect(readFailure(new ApiError(400, "required", "This field is required."), true)).toEqual({
++      busy: false,
++      message: "This field is required.",
++    });
++    expect(readFailure(new TypeError("Failed to fetch")).busy).toBe(false);
++  });
++
++  test("a payload as the app gets it: stored JSON text as it is, a parsed value as JSON", () => {
++    expect(payloadText('{"theme": "dark"}')).toBe('{"theme": "dark"}');
++    expect(payloadText({ theme: "dark" })).toBe('{\n  "theme": "dark"\n}');
++    expect(payloadText(5)).toBe("5");
++  });
++
++  test("a condition's rollout: not reached, leaving the user out, or taking them in", () => {
++    const condition = {
++      index: 0,
++      rollout_percentage: 50,
++      matched: false,
++      properties_matched: true,
++      rollout_excluded: false,
++    };
++    const matched = { reason: "condition_match", condition_index: 0 };
++    expect(rolloutInTest({ ...condition, properties_matched: false }, matched)).toBe(
++      "Rollout: 50%, not reached: the filters don't match",
++    );
++    expect(rolloutInTest({ ...condition, matched: true }, matched)).toBe(
++      "Rollout: 50%, which takes this user in",
++    );
++    expect(rolloutInTest({ ...condition, rollout_excluded: true }, matched)).toBe(
++      "Rollout: 50%, which leaves this user out",
++    );
++    // The answer's reason names the condition whose rollout left them out.
++    const out = { reason: "out_of_rollout_bound", condition_index: 0 };
++    expect(rolloutInTest(condition, out)).toBe("Rollout: 50%, which leaves this user out");
++    expect(rolloutInTest({ ...condition, index: 1 }, out)).toBe("Rollout: 50%");
++  });
++
++  test("a person's reason: the server's description, or that the flag is disabled", () => {
++    expect(
++      reasonInWords({ reason: "condition_match", description: "Matched condition set 1" }),
++    ).toBe("Matched condition set 1");
++    expect(reasonInWords({ reason: "disabled", description: null })).toBe("The flag is disabled");
++    expect(reasonInWords({ reason: "disabled" })).toBe("The flag is disabled");
++  });
++});
++
++describe("usage", () => {
++  test("the range is 7, 30 or 90 days, 30 for anything else", () => {
++    expect(usageDaysOf("7")).toBe(7);
++    expect(usageDaysOf(90)).toBe(90);
++    expect(usageDaysOf("45")).toBe(30);
++    expect(usageDaysOf(undefined)).toBe(30);
++  });
++
++  test("responses by name: $other and null in words, the rest as sent", () => {
++    expect(responseName("$other")).toEqual({ name: "Other responses", literal: false });
++    expect(responseName("null")).toEqual({ name: "No response", literal: false });
++    expect(responseName("true")).toEqual({ name: "true", literal: true });
++    expect(responseName("control")).toEqual({ name: "control", literal: true });
++  });
++
++  test("a response's colour is fixed by the flag, whatever the range holds", () => {
++    const boolean = flag();
++    expect([...responseSlots(boolean, ["false", "true", "$other", "null"], 8)]).toEqual([
++      ["false", 1],
++      ["true", 0],
++      ["$other", 7],
++      ["null", 2],
++    ]);
++    // A range without `true` keeps `false` in its slot.
++    expect(responseSlots(boolean, ["false"], 8).get("false")).toBe(1);
++    const multivariate = flag({ filters: { groups: [], ...variants } });
++    const wide = responseSlots(multivariate, ["test", "old", "false", "control", "null"], 8);
++    expect(Object.fromEntries(wide)).toEqual({ control: 0, test: 1, false: 2, null: 3, old: 4 });
++    expect(responseSlots(multivariate, ["test"], 8).get("test")).toBe(1);
++    // Past the palette, responses share the last colour with $other.
++    const many = responseSlots(boolean, ["a", "b", "c", "d", "e", "f"], 8);
++    expect([...many.values()]).toEqual([3, 4, 5, 6, 7, 7]);
++  });
++
++  test("the chart stacks each day by response, the last colour summing what's past the palette", () => {
++    const usage = {
++      dates: ["2026-12-03", "2026-12-04"],
++      series: [
++        { response: "true", total: 5, counts: [2, 3] },
++        { response: "x", total: 4, counts: [1, 3] },
++        { response: "$other", total: 2, counts: [0, 2] },
++        { response: "false", total: 1, counts: [1, 0] },
++      ],
++    };
++    const { bars, points, folded } = usageBars(flag(), usage, 4, "en-US");
++    expect(bars).toEqual([
++      { key: "r0", slot: 0, label: "true" },
++      { key: "r1", slot: 1, label: "false" },
++      { key: "r3", slot: 3, label: "Other responses" },
++    ]);
++    expect(points).toEqual([
++      { date: "2026-12-03", label: "Dec 3", r0: 2, r1: 1, r3: 1 },
++      { date: "2026-12-04", label: "Dec 4", r0: 3, r1: 0, r3: 5 },
++    ]);
++    expect(folded).toBe(true);
++    const plain = usageBars(flag(), { ...usage, series: usage.series.slice(0, 1) }, 8, "en-US");
++    expect(plain.bars).toEqual([{ key: "r0", slot: 0, label: "true" }]);
++    expect(plain.folded).toBe(false);
++  });
++
++  test("days and last calls in words", () => {
++    expect(dayLabel("2026-12-04", "en-US")).toBe("Dec 4");
++    expect(dayLabel("not a day", "en-US")).toBe("not a day");
++    const now = Date.parse("2026-12-05T12:00:00Z");
++    const ago = (seconds: number) => new Date(now - seconds * 1000).toISOString();
++    expect(lastCalledInWords(null, now, "en-US")).toBe("Never");
++    expect(lastCalledInWords(ago(0), now, "en-US")).toBe("now");
++    expect(lastCalledInWords(ago(-30), now, "en-US")).toBe("now");
++    expect(lastCalledInWords(ago(30), now, "en-US")).toBe("30 seconds ago");
++    expect(lastCalledInWords(ago(5 * 60), now, "en-US")).toBe("5 minutes ago");
++    expect(lastCalledInWords(ago(3 * 3600), now, "en-US")).toBe("3 hours ago");
++    expect(lastCalledInWords(ago(86_400), now, "en-US")).toBe("yesterday");
++    expect(lastCalledInWords(ago(40 * 86_400), now, "en-US")).toBe("40 days ago");
++    expect(lastCalledInWords(ago(400 * 86_400), now, "en-US")).toBe("400 days ago");
+   });
+ });
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/lib/flags.ts tree/apps/app/src/lib/flags.ts
+--- base/apps/app/src/lib/flags.ts	2026-12-05 02:20:57
++++ tree/apps/app/src/lib/flags.ts	2026-12-05 02:41:25
+@@ -1,14 +1,18 @@
+-import type {
+-  EvaluationRuntime,
+-  FeatureFlag,
+-  FlagCondition,
+-  FlagFilters,
+-  FlagProperty,
+-  FlagVariant,
+-  GroupType,
++import {
++  ApiError,
++  type EvaluationRuntime,
++  type FeatureFlag,
++  type FlagCondition,
++  type FlagFilters,
++  type FlagProperty,
++  type FlagTest,
++  type FlagUsage,
++  type FlagVariant,
++  type GroupType,
++  type TestedCondition,
+ } from "@/lib/api";
+ import { plural } from "@/lib/groups";
+-import { numberOrText, same } from "@/lib/surveys";
++import { BUSY, numberOrText, same } from "@/lib/surveys";
+ 
+ export type FlagKind = "boolean" | "multivariate" | "remote_config";
+ 
+@@ -630,4 +634,218 @@
+     js: flag.evaluation_runtime === "server" ? null : js,
+     node: flag.evaluation_runtime === "client" ? null : node,
+   };
++}
++
++/** A flag's value in words: "On", "Off", or "Variant control". */
++export function valueInWords(value: unknown): string {
++  if (value === true) return "On";
++  if (value === false || value === null || value === undefined) return "Off";
++  return `Variant ${textOf(value)}`;
++}
++
++/** A tested condition's name: its set's number, or PostHog's enrollment (-1) and holdout (-2) entries. */
++export function testedConditionName(index: number) {
++  if (index === -1) return "Early access enrollment";
++  if (index === -2) return "Holdout";
++  return `Condition set ${index + 1}`;
++}
++
++/** A value the test read from the person or group; "not stored" when they lack it. */
++export function storedValue(value: unknown) {
++  if (value === null || value === undefined) return "not stored";
++  return typeof value === "string" ? value : JSON.stringify(value);
++}
++
++/** The group types `flag` reads, by its aggregation or a group filter: a test names a key for each. */
++export function testedGroupTypes(
++  flag: Pick<FeatureFlag, "filters">,
++  types: GroupType[],
++): GroupType[] {
++  const indexes = new Set<number>();
++  const add = (index: number | null | undefined) => {
++    if (typeof index === "number") indexes.add(index);
++  };
++  add(flag.filters.aggregation_group_type_index);
++  for (const condition of flag.filters.groups ?? []) {
++    add(condition.aggregation_group_type_index);
++    for (const filter of condition.properties ?? []) {
++      if (filter.type === "group") add(filter.group_type_index);
++    }
++  }
++  return types
++    .filter((type) => indexes.has(type.group_type_index))
++    .sort((a, b) => a.group_type_index - b.group_type_index);
++}
++
++/** The test's fields as typed: group keys by group type name. */
++export type TestForm = { distinctId: string; personId: string; groups: Record<string, string> };
++
++/** The test request; an empty field isn't sent, so the server says which one it needs. */
++export function testBodyOf(form: TestForm): Record<string, unknown> {
++  const groups = Object.entries(form.groups).filter(([, key]) => key !== "");
++  return {
++    ...(form.distinctId === "" ? {} : { distinct_id: form.distinctId }),
++    ...(form.personId === "" ? {} : { person_id: form.personId }),
++    ...(groups.length > 0 ? { groups: Object.fromEntries(groups) } : {}),
++  };
++}
++
++/** Where a test's failure shows: a field, both ids ("who"), the busy notice with Try again, or the form. */
++export type TestPlace = "distinct_id" | "person_id" | "groups" | "who" | "busy" | "form";
++
++const UNREACHABLE = "Oxtrail can't be reached. Check your connection and try again.";
++
++/** A test's failure at its place: the field `attr` names, an unknown person at the person id, 429 and 503 busy. */
++export function testFailure(error: unknown): { place: TestPlace; message: string } {
++  if (!(error instanceof ApiError)) return { place: "form", message: UNREACHABLE };
++  const { status, attr, message } = error;
++  if (status === 429 || status === 503) return { place: "busy", message: BUSY };
++  if (status === 404 && message.startsWith("Person not found")) {
++    return { place: "person_id", message };
++  }
++  if (attr === "distinct_id" || attr === "person_id" || attr === "groups") {
++    return { place: attr, message };
++  }
++  if (status === 400 && !attr && /distinct_id|person_id/.test(message)) {
++    return { place: "who", message };
++  }
++  return { place: "form", message };
++}
++
++/** A failed read in words; `busy` (429 or 503) offers Try again, with the server's sentence when `asSent`. */
++export function readFailure(error: unknown, asSent = false): { busy: boolean; message: string } {
++  if (!(error instanceof ApiError)) return { busy: false, message: UNREACHABLE };
++  const busy = error.status === 429 || error.status === 503;
++  return { busy, message: busy && !asSent ? BUSY : error.message };
++}
++
++/** The ranges the usage panel offers, in days; the address keeps any other than the default. */
++export const USAGE_DAYS = [7, 30, 90] as const;
++export type UsageDays = (typeof USAGE_DAYS)[number];
++export const DEFAULT_USAGE_DAYS: UsageDays = 30;
++
++export function usageDaysOf(value: unknown): UsageDays {
++  return USAGE_DAYS.find((days) => days === Number(value)) ?? DEFAULT_USAGE_DAYS;
++}
++
++/** A `$feature_flag_response` as the usage panel names it; `literal` responses show as code. */
++export function responseName(response: string): { name: string; literal: boolean } {
++  if (response === "$other") return { name: "Other responses", literal: false };
++  if (response === "null") return { name: "No response", literal: false };
++  return { name: response, literal: true };
++}
++
++/**
++ * Each response's colour slot out of `size`, fixed by the flag and not the range: its own answers in its order,
++ * then no response, then any other by name; `$other` and anything past the last slot share the last.
++ */
++export function responseSlots(
++  flag: Pick<FeatureFlag, "filters">,
++  responses: readonly string[],
++  size: number,
++): Map<string, number> {
++  const variants = (flag.filters.multivariate?.variants ?? []).map((variant) => variant.key);
++  const own = variants.length > 0 ? [...variants, "false"] : ["true", "false"];
++  const others = responses
++    .filter((response) => !own.includes(response) && response !== "null" && response !== "$other")
++    .sort();
++  const order = [...own, "null", ...others];
++  const last = size - 1;
++  return new Map(
++    responses.map((response) => [
++      response,
++      response === "$other" ? last : Math.min(order.indexOf(response), last),
++    ]),
++  );
++}
++
++/** A UTC day of the usage answer as a short label, such as "Dec 4". */
++export function dayLabel(date: string, locale?: string) {
++  const day = new Date(`${date}T00:00:00Z`);
++  return Number.isNaN(day.getTime())
++    ? date
++    : new Intl.DateTimeFormat(locale, { month: "short", day: "numeric", timeZone: "UTC" }).format(
++        day,
++      );
++}
++
++/** The usage chart: a bar per slot below the last, stacked by day; the last slot sums the rest as other responses. */
++export function usageBars(
++  flag: Pick<FeatureFlag, "filters">,
++  usage: Pick<FlagUsage, "dates" | "series">,
++  size: number,
++  locale?: string,
++) {
++  const slots = responseSlots(
++    flag,
++    usage.series.map((series) => series.response),
++    size,
++  );
++  const last = size - 1;
++  const keyOf = (response: string) => `r${slots.get(response) ?? last}`;
++  const bars: { key: string; slot: number; label: string }[] = [];
++  for (const series of usage.series) {
++    const slot = slots.get(series.response) ?? last;
++    if (slot !== last)
++      bars.push({ key: keyOf(series.response), slot, label: responseName(series.response).name });
++  }
++  const rest = usage.series.filter((series) => (slots.get(series.response) ?? last) === last);
++  if (rest.length > 0) bars.push({ key: `r${last}`, slot: last, label: "Other responses" });
++  const points = usage.dates.map((date, at) => {
++    const point: Record<string, number | string> = { date, label: dayLabel(date, locale) };
++    for (const bar of bars) point[bar.key] = 0;
++    for (const series of usage.series) {
++      const key = keyOf(series.response);
++      point[key] = (point[key] as number) + (series.counts[at] ?? 0);
++    }
++    return point;
++  });
++  const folded = rest.some((series) => series.response !== "$other");
++  return { bars, points, folded };
++}
++
++// Days, not months: the staleness reasons count days.
++const UNITS: [Intl.RelativeTimeFormatUnit, number][] = [
++  ["day", 86_400],
++  ["hour", 3_600],
++  ["minute", 60],
++];
++
++/** Time since a call in words, such as "3 minutes ago"; "Never" without one. */
++export function lastCalledInWords(iso: string | null | undefined, now: number, locale?: string) {
++  if (!iso) return "Never";
++  const at = new Date(iso).getTime();
++  if (Number.isNaN(at)) return iso;
++  const seconds = Math.max(0, Math.floor((now - at) / 1000));
++  const words = new Intl.RelativeTimeFormat(locale, { numeric: "auto" });
++  const [unit, size] = UNITS.find(([, length]) => seconds >= length) ?? ["second", 1];
++  return words.format(-Math.floor(seconds / size), unit);
++}
++
++/** Why `/flags` gave a person a flag's value: the server's description, or that the flag is disabled. */
++export function reasonInWords(evaluation: { reason: string; description?: string | null }) {
++  if (evaluation.description) return evaluation.description;
++  return evaluation.reason === "disabled" ? "The flag is disabled" : evaluation.reason;
++}
++
++/** A test's payload as text: a string as it is (the stored JSON text), anything else as indented JSON. */
++export function payloadText(payload: unknown) {
++  return typeof payload === "string" ? payload : JSON.stringify(payload, null, 2);
++}
++
++/** A tested condition's rollout in words; the answer's `out_of_rollout_bound` at its index also says it left them out. */
++export function rolloutInTest(
++  condition: Pick<
++    TestedCondition,
++    "index" | "rollout_percentage" | "matched" | "properties_matched" | "rollout_excluded"
++  >,
++  answer: Pick<FlagTest, "reason" | "condition_index">,
++) {
++  const rollout = `Rollout: ${condition.rollout_percentage}%`;
++  if (!condition.properties_matched) return `${rollout}, not reached: the filters don't match`;
++  const excluded =
++    condition.rollout_excluded ||
++    (answer.reason === "out_of_rollout_bound" && answer.condition_index === condition.index);
++  if (excluded) return `${rollout}, which leaves this user out`;
++  return condition.matched ? `${rollout}, which takes this user in` : rollout;
+ }
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/lib/surveys.ts tree/apps/app/src/lib/surveys.ts
+--- base/apps/app/src/lib/surveys.ts	2026-12-05 02:20:57
++++ tree/apps/app/src/lib/surveys.ts	2026-12-05 02:35:03
+@@ -439,13 +439,13 @@
+   ).length;
+ }
+ 
++export const BUSY =
++  "Oxtrail is busy answering other requests, so this can't be read now. Try again.";
++
+ /** A results request's failure in words: busy for a 429, the server's sentence for a refusal. */
+ export function failureOf(error: unknown): { busy: boolean; message: string } {
+   if (error instanceof ApiError && error.status === 429) {
+-    return {
+-      busy: true,
+-      message: "Oxtrail is busy answering other requests, so this can't be read now. Try again.",
+-    };
++    return { busy: true, message: BUSY };
+   }
+   return {
+     busy: false,
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/flags/$flagId/index.tsx tree/apps/app/src/routes/_app/project/$projectId/flags/$flagId/index.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/flags/$flagId/index.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/routes/_app/project/$projectId/flags/$flagId/index.tsx	2026-12-05 02:33:51
+@@ -2,23 +2,40 @@
+ import { Input } from "@oxtrail/ui/components/input";
+ import { Label } from "@oxtrail/ui/components/label";
+ import { NativeSelect, NativeSelectOption } from "@oxtrail/ui/components/native-select";
+-import { Link, createFileRoute, getRouteApi, useRouter } from "@tanstack/react-router";
++import { Link, createFileRoute, getRouteApi, useNavigate, useRouter } from "@tanstack/react-router";
+ import { CircleAlert } from "lucide-react";
+ import { type FormEvent, type ReactNode, useState } from "react";
+ 
+ import { CopyButton } from "@/components/copy-button";
++import { LastCalled, StaleBadge } from "@/components/flag-status";
++import { FlagTestPanel } from "@/components/flag-test";
++import { FlagUsagePanel } from "@/components/flag-usage";
+ import { ApiError, type FeatureFlag, type GroupType, api } from "@/lib/api";
+ import { formatTime } from "@/lib/format";
+-import { filterInWords, kindOf, rolloutInWords, snippets, who } from "@/lib/flags";
++import {
++  DEFAULT_USAGE_DAYS,
++  type UsageDays,
++  filterInWords,
++  kindOf,
++  rolloutInWords,
++  snippets,
++  usageDaysOf,
++  who,
++} from "@/lib/flags";
+ 
+ const project = getRouteApi("/_app/project/$projectId");
+ 
+ export const Route = createFileRoute("/_app/project/$projectId/flags/$flagId/")({
+   head: () => ({ meta: [{ title: "Feature flag · Oxtrail" }] }),
++  validateSearch: (search: Record<string, unknown>): { days?: UsageDays } => {
++    const days = usageDaysOf(search.days);
++    return { days: days === DEFAULT_USAGE_DAYS ? undefined : days };
++  },
+   loader: async ({ params }) => {
+-    const [flag, groupTypes] = await Promise.all([
++    const [flag, groupTypes, status] = await Promise.all([
+       api.featureFlag(params.projectId, params.flagId),
+       api.groupTypes(params.projectId),
++      api.flagStatus(params.projectId, Number(params.flagId)).catch(() => null),
+     ]);
+     const readsFlags = (flag.filters.groups ?? []).some((group) =>
+       (group.properties ?? []).some((filter) => filter.type === "flag"),
+@@ -29,7 +46,7 @@
+         ? api.featureFlags(params.projectId, { limit: "1000" }).then((page) => page.results)
+         : [],
+     ]);
+-    return { flag, groupTypes, dependents, others };
++    return { flag, groupTypes, status, dependents, others };
+   },
+   component: FlagPage,
+ });
+@@ -46,8 +63,10 @@
+ }
+ 
+ function FlagPage() {
+-  const { flag, groupTypes, dependents, others } = Route.useLoaderData();
++  const { flag, groupTypes, status, dependents, others } = Route.useLoaderData();
+   const { projectId } = Route.useParams();
++  const { days = DEFAULT_USAGE_DAYS } = Route.useSearch();
++  const navigate = useNavigate({ from: Route.fullPath });
+   const kind = kindOf(flag);
+   const keyOf = (id: string) => others.find((other) => String(other.id) === id)?.key;
+ 
+@@ -64,7 +83,10 @@
+               Feature flags
+             </Link>
+           </p>
+-          <h2 className="font-mono text-lg font-semibold break-all">{flag.key}</h2>
++          <div className="flex flex-wrap items-center gap-2">
++            <h2 className="font-mono text-lg font-semibold break-all">{flag.key}</h2>
++            {status?.status === "stale" ? <StaleBadge describedBy="flag-status-reason" /> : null}
++          </div>
+           {flag.name ? <p className="break-words text-muted-foreground">{flag.name}</p> : null}
+           <p className="mt-1 text-sm font-medium">{stateOf(flag, groupTypes)}</p>
+           <p className="text-sm text-muted-foreground">
+@@ -76,6 +98,15 @@
+             · Version {flag.version} · Changed {formatTime(flag.updated_at)}
+             {flag.last_modified_by ? ` by ${flag.last_modified_by.email}` : ""}
+           </p>
++          <p className="text-sm text-muted-foreground">
++            Last called: <LastCalled at={flag.last_called_at} />
++            {status ? (
++              <>
++                {" "}
++                · <span id="flag-status-reason">{status.reason}</span>
++              </>
++            ) : null}
++          </p>
+         </div>
+         {flag.deleted ? null : (
+           <Link
+@@ -126,33 +157,24 @@
+ 
+       <Snippets flag={flag} groupTypes={groupTypes} />
+ 
+-      <section aria-labelledby="usage-heading" className="grid gap-2">
+-        <h2 id="usage-heading" className="text-lg font-semibold">
+-          Usage
+-        </h2>
+-        <p className="text-sm text-muted-foreground">
+-          Oxtrail doesn't chart a flag's calls yet, nor when it was last called. Each call an SDK
+-          reports is a{" "}
+-          <Link
+-            to="/project/$projectId/events"
+-            params={{ projectId }}
+-            search={{ event: "$feature_flag_called" }}
+-            className="underline underline-offset-4"
+-          >
+-            $feature_flag_called event
+-          </Link>
+-          .
+-        </p>
+-      </section>
++      <FlagUsagePanel
++        projectId={projectId}
++        flag={flag}
++        days={days}
++        onDays={(chosen) =>
++          void navigate({
++            search: (previous) => ({
++              ...previous,
++              days: chosen === DEFAULT_USAGE_DAYS ? undefined : chosen,
++            }),
++            resetScroll: false,
++          })
++        }
++      />
+ 
+-      <section aria-labelledby="test-heading" className="grid gap-2">
+-        <h2 id="test-heading" className="text-lg font-semibold">
+-          Test for a user
+-        </h2>
+-        <p className="text-sm text-muted-foreground">
+-          Not in Oxtrail yet: what this flag gives one user, and why.
+-        </p>
+-      </section>
++      {flag.deleted ? null : (
++        <FlagTestPanel projectId={projectId} flag={flag} groupTypes={groupTypes} keyOf={keyOf} />
++      )}
+     </article>
+   );
+ }
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/flags/index.tsx tree/apps/app/src/routes/_app/project/$projectId/flags/index.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/flags/index.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/routes/_app/project/$projectId/flags/index.tsx	2026-12-05 02:34:21
+@@ -12,8 +12,9 @@
+ import { Switch } from "@oxtrail/ui/components/switch";
+ import { Link, createFileRoute, useNavigate } from "@tanstack/react-router";
+ import { CircleAlert } from "lucide-react";
+-import { type FormEvent, useState } from "react";
++import { type FormEvent, useEffect, useRef, useState } from "react";
+ 
++import { LastCalled, StaleBadge } from "@/components/flag-status";
+ import {
+   ApiError,
+   type CountedPage,
+@@ -30,6 +31,7 @@
+   ["all", "All but archived"],
+   ["enabled", "Enabled"],
+   ["disabled", "Disabled"],
++  ["stale", "Stale"],
+   ["archived", "Archived"],
+   ["deleted", "Deleted"],
+ ] as const;
+@@ -54,7 +56,14 @@
+ /** The list's filters as the API takes them. */
+ function filtersOf({ status, type, search }: FlagsSearch): FlagListFilters {
+   return {
+-    active: status === "enabled" ? "true" : status === "disabled" ? "false" : undefined,
++    active:
++      status === "enabled"
++        ? "true"
++        : status === "disabled"
++          ? "false"
++          : status === "stale"
++            ? "STALE"
++            : undefined,
+     archived: status === "archived" ? "true" : undefined,
+     deleted: status === "deleted" ? "true" : undefined,
+     type,
+@@ -67,7 +76,7 @@
+   return value === "all" ? undefined : (value as Exclude<T, "all">);
+ }
+ 
+-/** One page of the list; the server's `next` drops the filters, so pages go by offset. */
++/** One page of the list, by offset. */
+ function page(project: string, search: FlagsSearch, offset: number) {
+   return api.featureFlags(project, {
+     ...filtersOf(search),
+@@ -237,7 +246,21 @@
+   const [busy, setBusy] = useState<number>();
+   const [status, setStatus] = useState("");
+   const [failure, setFailure] = useState("");
++  const [reasons, setReasons] = useState<Record<number, string>>({});
++  const asked = useRef(new Set<number>());
+ 
++  // The list's rows carry no reason, so each stale row's comes from its `status/`, asked once.
++  useEffect(() => {
++    for (const flag of flags) {
++      if (flag.status !== "STALE" || asked.current.has(flag.id)) continue;
++      asked.current.add(flag.id);
++      api.flagStatus(projectId, flag.id).then(
++        (checked) => setReasons((known) => ({ ...known, [flag.id]: checked.reason })),
++        () => undefined,
++      );
++    }
++  }, [projectId, flags]);
++
+   async function showMore() {
+     setStatus("Loading…");
+     try {
+@@ -293,6 +316,9 @@
+                 Enabled
+               </th>
+               <th scope="col" className="py-2 pr-4 font-medium">
++                Last called
++              </th>
++              <th scope="col" className="py-2 pr-4 font-medium">
+                 Created
+               </th>
+             </tr>
+@@ -301,13 +327,16 @@
+             {flags.map((flag) => (
+               <tr key={flag.id} className="border-b align-top last:border-0">
+                 <th scope="row" className="max-w-md py-2 pr-4 text-left font-normal">
+-                  <Link
+-                    to="/project/$projectId/flags/$flagId"
+-                    params={{ projectId, flagId: String(flag.id) }}
+-                    className="font-mono font-medium break-all underline underline-offset-4"
+-                  >
+-                    {flag.key}
+-                  </Link>
++                  <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-1">
++                    <Link
++                      to="/project/$projectId/flags/$flagId"
++                      params={{ projectId, flagId: String(flag.id) }}
++                      className="font-mono font-medium break-all underline underline-offset-4"
++                    >
++                      {flag.key}
++                    </Link>
++                    {flag.status === "STALE" ? <StaleBadge reason={reasons[flag.id]} /> : null}
++                  </span>
+                   {flag.name ? <p className="truncate text-muted-foreground">{flag.name}</p> : null}
+                 </th>
+                 <td className="py-2 pr-4">{rolloutInWords(flag, groupTypes)}</td>
+@@ -326,6 +355,9 @@
+                       }}
+                     />
+                   )}
++                </td>
++                <td className="py-2 pr-4 whitespace-nowrap">
++                  <LastCalled at={flag.last_called_at} />
+                 </td>
+                 <td className="py-2 pr-4 whitespace-nowrap">{formatTime(flag.created_at)}</td>
+               </tr>
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/persons/$personId.tsx tree/apps/app/src/routes/_app/project/$projectId/persons/$personId.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/persons/$personId.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/routes/_app/project/$projectId/persons/$personId.tsx	2026-12-05 02:34:55
+@@ -2,6 +2,7 @@
+ 
+ import { EventsTable } from "@/components/events-table";
+ import { GeoipAttribution } from "@/components/geoip";
++import { PersonFlags } from "@/components/person-flags";
+ import { Properties } from "@/components/properties";
+ import { api } from "@/lib/api";
+ import { formatTime } from "@/lib/format";
+@@ -49,6 +50,7 @@
+           </div>
+         ) : null}
+       </section>
++      <PersonFlags projectId={projectId} distinctIds={person.distinct_ids} />
+       <section aria-labelledby="person-events">
+         <h2 id="person-events" className="text-lg font-semibold">
+           Events
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/docs/compat/flags.md tree/docs/compat/flags.md
+--- base/docs/compat/flags.md	2026-12-05 02:20:57
++++ tree/docs/compat/flags.md	2026-12-05 02:36:07
+@@ -342,7 +342,6 @@
+ | Cohort filters, holdouts, rules v2 (`filters.version`) | 400 at write time |
+ | A test evaluation at a past `timestamp` | 400 (§3.2) |
+ | The activity log | always empty |
+-| The dashboard's per-user test and usage panel | not built yet: the routes are served (§3.2, §5), the flag page leaves a place for each |
+ 
+ ## 8. Where Oxtrail differs
+ 

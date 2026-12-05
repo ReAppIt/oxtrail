@@ -1,0 +1,2668 @@
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/Cargo.lock tree/Cargo.lock
+--- base/Cargo.lock	2026-12-04 18:26:14
++++ tree/Cargo.lock	2026-12-04 18:26:25
+@@ -2366,6 +2366,7 @@
+  "toasty",
+  "toasty-core",
+  "toasty-driver-turso",
++ "toasty-sql",
+  "tokio",
+  "tower",
+  "tower-http",
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/Cargo.toml tree/Cargo.toml
+--- base/Cargo.toml	2026-12-04 18:26:14
++++ tree/Cargo.toml	2026-12-04 18:26:25
+@@ -37,6 +37,7 @@
+ toasty = { git = "https://github.com/tokio-rs/toasty", rev = "90a9094272f49675e94e5c37b8e60dda1ca93c4c", features = ["migration", "turso"] }
+ toasty-core = { git = "https://github.com/tokio-rs/toasty", rev = "90a9094272f49675e94e5c37b8e60dda1ca93c4c" }
+ toasty-driver-turso = { git = "https://github.com/tokio-rs/toasty", rev = "90a9094272f49675e94e5c37b8e60dda1ca93c4c" }
++toasty-sql = { git = "https://github.com/tokio-rs/toasty", rev = "90a9094272f49675e94e5c37b8e60dda1ca93c4c" }
+ tracing = "0.1.44"
+ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+ uuid = { version = "1.29.3", features = ["serde", "v4", "v5", "v7"] }
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/README.md tree/README.md
+--- base/README.md	2026-12-04 18:26:14
++++ tree/README.md	2026-12-04 18:26:25
+@@ -107,6 +107,10 @@
+   that, intake answers 503, which the SDKs retry. Sign-in runs Argon2 (19 MiB each) for 2 to 4
+   requests at once, lets 32 more wait and answers 503 to the rest. The allocator keeps the memory
+   it frees for reuse, so the process's memory stays near its recent peak.
++- **Query memory.** On 2 cores and 1.5 GiB, 20 heavy insight queries at once peaked at 860 MiB;
++  [query.md](docs/compat/query.md) §13 has 1, 2 and 4 cores. The database keeps each distinct
++  statement it has run compiled, so a pooled connection is replaced once those add up to 128 KiB
++  of SQL (at most about 40 MiB).
+ - **Headers.** The dashboard and its API send a Content-Security-Policy (scripts and frames only
+   from Oxtrail; images, fonts and styles from Oxtrail, `data:` or HTTPS, so a recording's
+   plain-HTTP files and frames don't load in the player), `X-Frame-Options: DENY`,
+@@ -168,7 +172,7 @@
+ | `OXTRAIL_TRUSTED_PROXIES` | `auto` | How many proxies append to `X-Forwarded-For`; `auto`: one when the peer is on this machine or a private network, none otherwise |
+ | `OXTRAIL_SYMBOL_SETS_MAX_GB` | `10` | GiB that uploaded source maps may take on disk, all projects together |
+ | `OXTRAIL_GEOIP_DB` | unset | A MaxMind-format `.mmdb` file (GeoLite, GeoIP or DB-IP Lite, City or Country) events get their location from; none when unset |
+-| `OXTRAIL_CONCURRENT_QUERIES` | half the cores, at most one per GiB of memory | Insight queries (trends, funnels, retention, web analytics, web vitals) that run at once; the rest wait in order up to 30 s, then answer 429. Keep it at most half the cores, or lists wait behind them |
++| `OXTRAIL_CONCURRENT_QUERIES` | one project's share (half the cores, at most one per GiB of memory, at least 1) and one more | Insight queries (trends, funnels, retention, web analytics, web vitals) that run at once; one project holds all but one of them, as it does of the statement slots (a slot per core and one more). A request waits for turns and slots up to 30 s in all, then answers 429. On 1 and 2 cores a project runs one at a time: [query.md](docs/compat/query.md) §13 says what each machine gets |
+ | `RUST_LOG` | `info` | Log filter |
+ 
+ Set the SDK's host to Oxtrail's address and its API key to the project token.
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/components/events-table.tsx tree/apps/app/src/components/events-table.tsx
+--- base/apps/app/src/components/events-table.tsx	2026-12-04 18:26:14
++++ tree/apps/app/src/components/events-table.tsx	2026-12-04 18:36:23
+@@ -1,8 +1,8 @@
+-import { Button } from "@oxtrail/ui/components/button";
+ import { Link } from "@tanstack/react-router";
+ import { ChevronDown, ChevronRight } from "lucide-react";
+ import { Fragment, useState } from "react";
+ 
++import { LoadMore } from "@/components/load-more";
+ import { Properties } from "@/components/properties";
+ import { type EventRow, type Page, api } from "@/lib/api";
+ import { formatTime } from "@/lib/format";
+@@ -20,18 +20,12 @@
+   const [rows, setRows] = useState(first.results);
+   const [next, setNext] = useState(first.next);
+   const [open, setOpen] = useState<string>();
+-  const [loading, setLoading] = useState(false);
+ 
+   async function loadMore() {
+-    if (!next || loading) return;
+-    setLoading(true);
+-    try {
+-      const page = await api.next<EventRow>(next);
+-      setRows((current) => [...current, ...page.results]);
+-      setNext(page.next);
+-    } finally {
+-      setLoading(false);
+-    }
++    if (!next) return;
++    const page = await api.next<EventRow>(next);
++    setRows((current) => [...current, ...page.results]);
++    setNext(page.next);
+   }
+ 
+   if (rows.length === 0) {
+@@ -114,16 +108,7 @@
+           </tbody>
+         </table>
+       </div>
+-      {next ? (
+-        <Button
+-          variant="outline"
+-          className="justify-self-start"
+-          onClick={loadMore}
+-          aria-disabled={loading}
+-        >
+-          {loading ? "Loading…" : "Load more"}
+-        </Button>
+-      ) : null}
++      {next ? <LoadMore load={loadMore} /> : null}
+     </div>
+   );
+ }
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/components/load-more.tsx tree/apps/app/src/components/load-more.tsx
+--- base/apps/app/src/components/load-more.tsx	1970-01-01 01:00:00
++++ tree/apps/app/src/components/load-more.tsx	2026-12-04 18:36:18
+@@ -0,0 +1,34 @@
++import { Button } from "@oxtrail/ui/components/button";
++import { useState } from "react";
++
++/** "Load more" for a list's next page; when `load` fails, the server's message shows beneath it. */
++export function LoadMore({ load }: { load: () => Promise<void> }) {
++  const [loading, setLoading] = useState(false);
++  const [failure, setFailure] = useState<string>();
++
++  async function click() {
++    if (loading) return;
++    setLoading(true);
++    setFailure(undefined);
++    try {
++      await load();
++    } catch (error) {
++      setFailure(error instanceof Error ? error.message : String(error));
++    } finally {
++      setLoading(false);
++    }
++  }
++
++  return (
++    <div className="grid justify-items-start gap-2">
++      <Button variant="outline" onClick={() => void click()} aria-disabled={loading}>
++        {loading ? "Loading…" : "Load more"}
++      </Button>
++      {failure ? (
++        <p role="alert" className="text-sm text-destructive">
++          {failure}
++        </p>
++      ) : null}
++    </div>
++  );
++}
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/components/route-error.tsx tree/apps/app/src/components/route-error.tsx
+--- base/apps/app/src/components/route-error.tsx	1970-01-01 01:00:00
++++ tree/apps/app/src/components/route-error.tsx	2026-12-04 15:32:38
+@@ -0,0 +1,24 @@
++import { Button } from "@oxtrail/ui/components/button";
++import { type ErrorComponentProps, useRouter } from "@tanstack/react-router";
++
++import { isBusy } from "@/lib/api";
++
++/** A page whose data the server was too busy to read shows its message in place; other errors go up to the root's. */
++export default function RouteError({ error }: ErrorComponentProps) {
++  const router = useRouter();
++  if (!isBusy(error)) throw error;
++  return (
++    <div className="mx-auto grid max-w-3xl gap-3 px-4 py-8">
++      <p role="alert" className="rounded-lg border p-3 text-sm">
++        {error.message}
++      </p>
++      <Button
++        variant="outline"
++        className="justify-self-start"
++        onClick={() => void router.invalidate()}
++      >
++        Try again
++      </Button>
++    </div>
++  );
++}
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/lib/api.ts tree/apps/app/src/lib/api.ts
+--- base/apps/app/src/lib/api.ts	2026-12-04 18:26:14
++++ tree/apps/app/src/lib/api.ts	2026-12-04 18:26:25
+@@ -9,11 +9,18 @@
+     readonly code: string,
+     detail: string,
+     readonly attr?: string,
++    /** Seconds the server asks to wait before trying again (`Retry-After`). */
++    readonly retryAfter?: number,
+   ) {
+     super(detail);
+   }
+ }
+ 
++/** Whether `error` is the server's 429: too many queries run at once, so ask again after `retryAfter`. */
++export function isBusy(error: unknown): error is ApiError {
++  return error instanceof ApiError && error.status === 429;
++}
++
+ async function request<T>(
+   method: string,
+   path: string,
+@@ -38,6 +45,7 @@
+       problem.code ?? "unknown",
+       problem.detail ?? "Something went wrong. Try again.",
+       problem.attr ?? undefined,
++      Number(response.headers.get("Retry-After")) || undefined,
+     );
+   }
+   return (response.status === 204 ? undefined : await response.json()) as T;
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/main.tsx tree/apps/app/src/main.tsx
+--- base/apps/app/src/main.tsx	2026-12-04 18:26:14
++++ tree/apps/app/src/main.tsx	2026-12-04 15:31:55
+@@ -2,6 +2,7 @@
+ import ReactDOM from "react-dom/client";
+ 
+ import Loader from "./components/loader";
++import RouteError from "./components/route-error";
+ import { routeTree } from "./routeTree.gen";
+ 
+ const router = createRouter({
+@@ -9,6 +10,7 @@
+   defaultPreload: "intent",
+   scrollRestoration: true,
+   defaultPendingComponent: () => <Loader />,
++  defaultErrorComponent: RouteError,
+   context: {},
+ });
+ 
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/insights/funnels.tsx tree/apps/app/src/routes/_app/project/$projectId/insights/funnels.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/insights/funnels.tsx	2026-12-04 18:26:14
++++ tree/apps/app/src/routes/_app/project/$projectId/insights/funnels.tsx	2026-12-04 15:32:38
+@@ -5,7 +5,7 @@
+ 
+ import { FunnelResult } from "@/components/insight-result";
+ import { SaveInsight } from "@/components/save-insight";
+-import { ApiError, type FunnelStep, api } from "@/lib/api";
++import { ApiError, type FunnelStep, api, isBusy } from "@/lib/api";
+ import { type DateRange, RANGES, oneOf, rangeLabel } from "@/lib/insights";
+ 
+ const ORDERS = [
+@@ -67,7 +67,8 @@
+       );
+       steps = answer.results;
+     } catch (failure) {
+-      if (!(failure instanceof ApiError) || failure.status !== 400) throw failure;
++      if (!(failure instanceof ApiError) || (failure.status !== 400 && !isBusy(failure)))
++        throw failure;
+       error = failure.message;
+     }
+     return {
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/insights/retention.tsx tree/apps/app/src/routes/_app/project/$projectId/insights/retention.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/insights/retention.tsx	2026-12-04 18:26:14
++++ tree/apps/app/src/routes/_app/project/$projectId/insights/retention.tsx	2026-12-04 15:32:38
+@@ -4,7 +4,7 @@
+ 
+ import { RetentionResult } from "@/components/insight-result";
+ import { SaveInsight } from "@/components/save-insight";
+-import { ApiError, type RetentionRow, api } from "@/lib/api";
++import { ApiError, type RetentionRow, api, isBusy } from "@/lib/api";
+ import { oneOf } from "@/lib/insights";
+ 
+ const PERIODS = [
+@@ -50,7 +50,8 @@
+       rows = (await api.query<{ results: RetentionRow[] }>(params.projectId, retentionQuery(deps)))
+         .results;
+     } catch (failure) {
+-      if (!(failure instanceof ApiError) || failure.status !== 400) throw failure;
++      if (!(failure instanceof ApiError) || (failure.status !== 400 && !isBusy(failure)))
++        throw failure;
+       error = failure.message;
+     }
+     return {
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/insights/trends.tsx tree/apps/app/src/routes/_app/project/$projectId/insights/trends.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/insights/trends.tsx	2026-12-04 18:26:14
++++ tree/apps/app/src/routes/_app/project/$projectId/insights/trends.tsx	2026-12-04 18:38:16
+@@ -12,7 +12,7 @@
+ import { TrendsResult } from "@/components/insight-result";
+ import { SaveInsight } from "@/components/save-insight";
+ import { MAX_LINES } from "@/components/trends-chart";
+-import { ApiError, type TrendsResponse, api } from "@/lib/api";
++import { ApiError, type TrendsResponse, api, isBusy } from "@/lib/api";
+ import { plural } from "@/lib/groups";
+ import {
+   type DateRange,
+@@ -52,10 +52,12 @@
+     ]);
+     let result: TrendsResponse | null = null;
+     let error: string | null = null;
++    let busy = false;
+     try {
+       result = await api.query<TrendsResponse>(params.projectId, trendsQuery(deps));
+     } catch (failure) {
+-      if (!(failure instanceof ApiError) || failure.status !== 400) throw failure;
++      busy = isBusy(failure);
++      if (!(failure instanceof ApiError) || (failure.status !== 400 && !busy)) throw failure;
+       error = failure.message;
+     }
+     return {
+@@ -65,6 +67,7 @@
+       groupTypes,
+       result,
+       error,
++      busy,
+     };
+   },
+   component: Trends,
+@@ -75,7 +78,7 @@
+ }
+ 
+ function Trends() {
+-  const { events, properties, dashboards, groupTypes, result, error } = Route.useLoaderData();
++  const { events, properties, dashboards, groupTypes, result, error, busy } = Route.useLoaderData();
+   const search = Route.useSearch();
+   const answeredSearch = Route.useLoaderDeps();
+   const { projectId } = Route.useParams();
+@@ -194,8 +197,10 @@
+     );
+   }
+ 
++  // A 429 is about the server, not a formula.
+   const refused =
+     error &&
++    !busy &&
+     blamed &&
+     drafts[blamed.index] !== undefined &&
+     applied.some((formula) => formula.formula === blamed.formula)
+@@ -460,7 +465,9 @@
+             </p>
+             {result ? null : (
+               <p className="text-sm text-muted-foreground">
+-                The last answer, until the query above is fixed.
++                {busy
++                  ? "The last answer, until the server has room for the query above."
++                  : "The last answer, until the query above is fixed."}
+               </p>
+             )}
+           </div>
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/logs.tsx tree/apps/app/src/routes/_app/project/$projectId/logs.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/logs.tsx	2026-12-04 18:26:14
++++ tree/apps/app/src/routes/_app/project/$projectId/logs.tsx	2026-12-04 18:36:35
+@@ -15,6 +15,7 @@
+   merge,
+   useLiveTail,
+ } from "@/components/live-tail";
++import { LoadMore } from "@/components/load-more";
+ import { type LogsPage, api } from "@/lib/api";
+ import { formatTime } from "@/lib/format";
+ import { oneOf } from "@/lib/insights";
+@@ -274,13 +275,7 @@
+           ))}
+         </ol>
+       )}
+-      {current.cursor ? (
+-        <div>
+-          <Button variant="outline" onClick={() => void loadMore()}>
+-            Load more
+-          </Button>
+-        </div>
+-      ) : null}
++      {current.cursor ? <LoadMore load={loadMore} /> : null}
+     </div>
+   );
+ }
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/persons/index.tsx tree/apps/app/src/routes/_app/project/$projectId/persons/index.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/persons/index.tsx	2026-12-04 18:26:14
++++ tree/apps/app/src/routes/_app/project/$projectId/persons/index.tsx	2026-12-04 18:36:35
+@@ -4,6 +4,7 @@
+ import { Link, createFileRoute, useNavigate } from "@tanstack/react-router";
+ import { type FormEvent, useState } from "react";
+ 
++import { LoadMore } from "@/components/load-more";
+ import { type Person, api } from "@/lib/api";
+ import { formatTime } from "@/lib/format";
+ 
+@@ -48,18 +49,12 @@
+   const { projectId } = Route.useParams();
+   const [rows, setRows] = useState(first.results);
+   const [next, setNext] = useState(first.next);
+-  const [loading, setLoading] = useState(false);
+ 
+   async function loadMore() {
+-    if (!next || loading) return;
+-    setLoading(true);
+-    try {
+-      const page = await api.next<Person>(next);
+-      setRows((current) => [...current, ...page.results]);
+-      setNext(page.next);
+-    } finally {
+-      setLoading(false);
+-    }
++    if (!next) return;
++    const page = await api.next<Person>(next);
++    setRows((current) => [...current, ...page.results]);
++    setNext(page.next);
+   }
+ 
+   if (rows.length === 0) {
+@@ -104,16 +99,7 @@
+           </tbody>
+         </table>
+       </div>
+-      {next ? (
+-        <Button
+-          variant="outline"
+-          className="justify-self-start"
+-          onClick={loadMore}
+-          aria-disabled={loading}
+-        >
+-          {loading ? "Loading…" : "Load more"}
+-        </Button>
+-      ) : null}
++      {next ? <LoadMore load={loadMore} /> : null}
+     </div>
+   );
+ }
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/replays/index.tsx tree/apps/app/src/routes/_app/project/$projectId/replays/index.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/replays/index.tsx	2026-12-04 18:26:14
++++ tree/apps/app/src/routes/_app/project/$projectId/replays/index.tsx	2026-12-04 18:36:35
+@@ -7,6 +7,7 @@
+ import { useState } from "react";
+ 
+ import { clock } from "@/components/replay-player";
++import { LoadMore } from "@/components/load-more";
+ import { type Recording, api } from "@/lib/api";
+ import { formatTime } from "@/lib/format";
+ import { oneOf } from "@/lib/insights";
+@@ -293,13 +294,7 @@
+           </table>
+         </div>
+       )}
+-      {cursor ? (
+-        <div>
+-          <Button variant="outline" onClick={() => void loadMore()}>
+-            Load more
+-          </Button>
+-        </div>
+-      ) : null}
++      {cursor ? <LoadMore load={loadMore} /> : null}
+     </div>
+   );
+ }
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/web.tsx tree/apps/app/src/routes/_app/project/$projectId/web.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/web.tsx	2026-12-04 18:26:14
++++ tree/apps/app/src/routes/_app/project/$projectId/web.tsx	2026-12-04 15:32:28
+@@ -15,7 +15,7 @@
+   vitalsSeries,
+ } from "@/components/web-vitals";
+ import { GeoipAttribution } from "@/components/geoip";
+-import { ApiError, type GeoipDatabase, type TrendsResponse, api } from "@/lib/api";
++import { ApiError, type GeoipDatabase, type TrendsResponse, api, isBusy } from "@/lib/api";
+ import { formatDuration, oneOf } from "@/lib/insights";
+ 
+ const RANGES = [
+@@ -62,6 +62,18 @@
+ /** How long the page waits before asking again while web analytics is being rebuilt. */
+ const REBUILDING_RETRY_MS = 10_000;
+ 
++/** What the page says while it waits to ask again, and how long it waits. */
++type Waiting = { message: string; retryMs: number };
++
++/** Web analytics being rebuilt, or too many queries at once (after `Retry-After`); any other error is thrown. */
++function waitingFor(error: unknown): Waiting {
++  if (error instanceof ApiError && error.code === "web_analytics_rebuilding") {
++    return { message: error.message, retryMs: REBUILDING_RETRY_MS };
++  }
++  if (isBusy(error)) return { message: error.message, retryMs: (error.retryAfter ?? 5) * 1000 };
++  throw error;
++}
++
+ /** A stats row: value, then `[current, previous]` pairs per column, then the fill fraction and an empty cell. */
+ type StatsRow = [string | null, ...unknown[]];
+ 
+@@ -84,7 +96,7 @@
+         series: vitalsSeries(deps.percentile),
+         properties: [],
+       };
+-      const [series, totals, paths] = await Promise.all([
++      const answers = Promise.all([
+         api.query<TrendsResponse>(params.projectId, {
+           kind: "WebVitalsQuery",
+           ...base,
+@@ -102,17 +114,22 @@
+           thresholds: THRESHOLDS[deps.metric],
+         }),
+       ]);
+-      return {
+-        vitals: {
+-          series: series.results,
+-          totals: totals.results,
+-          paths: paths.results[0] ?? { good: [], needs_improvements: [], poor: [] },
+-        },
+-        overview: [],
+-        tables: [],
+-        geoip: null,
+-        rebuilding: null,
+-      };
++      try {
++        const [series, totals, paths] = await answers;
++        return {
++          vitals: {
++            series: series.results,
++            totals: totals.results,
++            paths: paths.results[0] ?? { good: [], needs_improvements: [], poor: [] },
++          },
++          overview: [],
++          tables: [],
++          geoip: null,
++          waiting: null,
++        };
++      } catch (error) {
++        return { vitals: null, overview: [], tables: [], geoip: null, waiting: waitingFor(error) };
++      }
+     }
+     const answers = Promise.all([
+       api.geoip().then((answer) => answer.database),
+@@ -133,10 +150,9 @@
+     ]);
+     try {
+       const [geoip, overview, ...tables] = await answers;
+-      return { vitals: null, overview: overview.results, tables, geoip, rebuilding: null };
++      return { vitals: null, overview: overview.results, tables, geoip, waiting: null };
+     } catch (error) {
+-      if (!(error instanceof ApiError && error.code === "web_analytics_rebuilding")) throw error;
+-      return { vitals: null, overview: [], tables: [], geoip: null, rebuilding: error.message };
++      return { vitals: null, overview: [], tables: [], geoip: null, waiting: waitingFor(error) };
+     }
+   },
+   component: Web,
+@@ -164,17 +180,17 @@
+ }
+ 
+ function Web() {
+-  const { vitals, overview, tables, geoip, rebuilding } = Route.useLoaderData();
++  const { vitals, overview, tables, geoip, waiting } = Route.useLoaderData();
+   const search = Route.useSearch();
+   const navigate = useNavigate({ from: Route.fullPath });
+   const router = useRouter();
+ 
+-  const waiting = rebuilding !== null;
++  const retryMs = waiting?.retryMs;
+   useEffect(() => {
+-    if (!waiting) return;
+-    const retry = window.setInterval(() => void router.invalidate(), REBUILDING_RETRY_MS);
++    if (retryMs === undefined) return;
++    const retry = window.setInterval(() => void router.invalidate(), retryMs);
+     return () => window.clearInterval(retry);
+-  }, [waiting, router]);
++  }, [retryMs, router]);
+ 
+   return (
+     <div className="grid gap-6">
+@@ -229,11 +245,11 @@
+           }
+           onMetric={(metric) => void navigate({ search: (previous) => ({ ...previous, metric }) })}
+         />
+-      ) : rebuilding === null ? (
++      ) : waiting === null ? (
+         <Overview overview={overview} tables={tables} geoip={geoip} />
+       ) : (
+         <p role="status" className="border p-4 text-sm text-muted-foreground">
+-          {rebuilding}
++          {waiting.message}
+         </p>
+       )}
+     </div>
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/docs/compat/insights.md tree/docs/compat/insights.md
+--- base/docs/compat/insights.md	2026-12-04 18:26:14
++++ tree/docs/compat/insights.md	2026-12-04 18:35:05
+@@ -17,7 +17,7 @@
+ - Results: nothing is cached, so an insight's `result` is null unless the request has `?refresh=` (any value but
+   `false`, `0`, `no` or a cache-only mode), which runs its query then. `run_insights` always runs them. A list runs only
+   the insights of its page. All the insights one request runs share one budget of numbers, rows and counts and one
+-  wait for a turn ([query.md](query.md) §12, §13).
++  wait for turns and slots ([query.md](query.md) §12, §13).
+ 
+ ## Insights `insights/`
+ 
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/docs/compat/query.md tree/docs/compat/query.md
+--- base/docs/compat/query.md	2026-12-04 18:26:14
++++ tree/docs/compat/query.md	2026-12-04 18:34:42
+@@ -389,7 +389,8 @@
+ 
+ No read runs on the server's async workers: each one first hands its worker to a new thread. Writes take turns, one
+ at a time, and run in place, so they hold one worker at most, and none when the server has only one. `/_health`,
+-intake and every other request keep a worker however many statements run. Two bounds keep the rest in order.
++intake and every other request keep a worker however many statements run. Two bounds keep the rest in order, and no
++project holds all of either.
+ 
+ **Turns.** Every kind but `RecordingsQuery` takes one of `OXTRAIL_CONCURRENT_QUERIES` turns before its statements run,
+ through `/query/` and through saved insights and dashboards (`refresh`, `run_insights`). Each turn is held by the
+@@ -397,36 +398,95 @@
+ (Turso can't stop a statement yet). Nothing else takes a turn: the events list, persons, logs and their live tail,
+ error tracking, recordings, definitions and all of intake never wait for one.
+ 
+-**Statement slots.** Every statement a request runs for a query its user shapes takes one of a slot per core: every
+-kind above, the events list, persons, logs, error tracking, recordings, groups and taxonomy. That is half of the
+-connection pool (two connections per core); the other half stays free for what is light by construction:
+-`/_health`, signing in, intake, lookups by id, and the writer and its fills. A statement waits in order for its slot,
+-without a time limit and without a connection; a request whose client goes away while it waits leaves the line, and
+-a statement that has started keeps its slot until it ends. Turns are taken first, so heavy queries hold at most
+-`OXTRAIL_CONCURRENT_QUERIES` slots and the rest stay open for the lists.
++**Statement slots.** Every statement a request runs for a query its user shapes takes a slot: every kind above, the
++events list, persons, logs, error tracking, recordings, groups and taxonomy. There is a slot per core and one more.
++The connection pool holds the slots and as many connections again as there are cores (at least 2), which stay free
++for what is light by construction: `/_health`, signing in, intake, `/flags` and `/decide` (a project's compiled flags,
++a person and its groups read by key), lookups by id, and the writer and its fills. A statement waits for its slot in
++order and without a connection; a request whose client goes away while it waits leaves the line, and a statement that
++has started keeps its slot until it ends. Turns are taken first.
+ 
+-- **How many turns.** Unset, half the cores and at most one per GiB of memory (the container's limit when it has
+-  one), at least 1: 5 on 10 cores and 7.65 GiB. Set it to a whole number from 1 to 1024, and keep it at most half
+-  the cores: above that, insight queries can hold every statement slot and the lists wait behind them (at 10 on 10
+-  cores, an events list waited 31 s beside ten slow trends).
+-- **The rest wait in order** for a turn, each at most 30 s. A query whose client goes away while it waits leaves
+-  the line. The insights one request computes (a dashboard with `refresh`, `run_insights`, an insights list with
+-  `refresh`) share that one wait, 30 s from when the first of them asked for a turn: past it, the rest wait no
+-  longer, each taking a turn only if one is free at once and otherwise answering `rate_limited`; once one of them
+-  found no turn, the rest answer `rate_limited` without asking. Those that got turns keep their results. They run
+-  one after another, so the request holds one turn at a time.
+-- **Checked first.** A trends, funnels, retention or web analytics query is parsed and its bounds checked before it
+-  waits for a turn, so a malformed one answers 400 at once, even when every turn is taken.
+-- **Past the wait**, PostHog's answer to a team over its query concurrency limit (`posthog/api/query.py`): 429,
+-  `Retry-After: 5`, and
++**One project's share.** A project holds at most all but one of the turns and all but one of the slots, abandoned
++statements included; its other requests wait in its own line before they join the shared one. So while one project
++keeps open as many slow queries and lists as it likes, another project's requests find a turn and a slot without
++waiting for its statements to end; they are slower only because the cores are shared. When two projects or more keep
++the reads full, the others wait for what is left. A request counts against the project its path names from the
++moment the project is looked up.
+ 
+-  ```json
+-  {"type": "throttled_error", "code": "throttled", "detail": "Too many queries are running right now — please try again in a moment. Expected available in 5 seconds.", "attr": null}
+-  ```
++**The wait.** A request waits for all its turns and slots 30 s in all; only time spent waiting counts, and waits that
++overlap count once. A query that waited 20 s for its turn waits at most 10 s for its slots, and the insights one
++request computes (a dashboard with `refresh`, `run_insights`, an insights list with `refresh`) share the 30 s. A turn
++or slot that is free at once is taken even after that. Once one of the request's waits has run out, for a turn or a
++slot, its insights that haven't started answer `rate_limited` without asking; those that got turns keep their
++results. A request's insights run one after another, so it holds one turn at a time. A trends, funnels, retention or
++web analytics query is parsed and its bounds checked before it waits, so a malformed one answers 400 at once, even
++when every turn is taken. Past the wait, every endpoint above gives PostHog's answer to a team over its query
++concurrency limit (`posthog/api/query.py`): 429, `Retry-After: 5`, and
+ 
+-  PostHog's MCP server retries a 429 after `Retry-After`, three times within 30 s of waiting, then gives the agent
+-  the error. A saved insight or dashboard tile answers 200 with `result: null`, `last_refresh` now and
+-  `query_status: {error: true, error_message: <the detail above>, error_code: "rate_limited"}`, as PostHog degrades a
+-  tile in place (its `error_message` there is the marker `concurrency_limit_exceeded`). posthog-js never sends
+-  `/query/`, and the CLI sends only `HogQLQuery` and `HogQLMetadata`, which answer 400 first.
++```json
++{"type": "throttled_error", "code": "throttled", "detail": "Too many queries are running right now — please try again in a moment. Expected available in 5 seconds.", "attr": null}
++```
+ 
++A saved insight or dashboard tile answers 200 with `result: null`, `last_refresh` now and `query_status: {error:
++true, error_message: <the detail above>, error_code: "rate_limited"}`, as PostHog degrades a tile in place (its
++`error_message` there is the marker `concurrency_limit_exceeded`). PostHog's MCP server retries a 429 after
++`Retry-After`, three times within 30 s of sleeping; each try first waits up to 30 s here, so the agent gets the error
++after about 2 minutes 15 s. posthog-js never sends `/query/`, and the CLI sends only `HogQLQuery` and `HogQLMetadata`,
++which answer 400 first. The portal shows the message in place of the page, and web analytics asks again after
++`Retry-After`.
++
++What PostHog answers on the other endpoints (`posthog/clickhouse/client/limit.py` and its callers):
++
++- **Events list:** 2 at once per team, waiting up to 30 s; past that its `ConcurrencyLimitExceeded` reaches no
++  handler and the list answers 500 `server_error`. Oxtrail answers the 429 above, which a client can tell from a
++  failure.
++- **Logs:** 3 at once per team, for personal and project secret API keys only, waiting 2 s; then 429 `throttled`
++  with `Retry-After: 1` and "… Expected available in 1 second.". Oxtrail waits up to 30 s for every caller and answers
++  the 429 above, with `Retry-After: 5`.
++- **Error tracking and taxonomy:** they run on PostHog's query runners, under `/query/`'s per-team and per-organization
++  limits; Oxtrail answers as `/query/` does.
++- **Persons, recordings, groups:** no concurrency limit in PostHog (its persons list bypasses `QueryRunner.run()`).
++  Oxtrail answers the `/query/` 429 there.
++
++**How many.** Unset, `OXTRAIL_CONCURRENT_QUERIES` is one project's share, half the cores and at most one per GiB of
++memory, at least 1, and one more turn for the other projects. The memory is the container's limit when it has one,
++read from its own cgroup and its parents through `/proc/self/cgroup`, so `--cgroupns=host` is read too. Set it to a
++whole number from 1 to 1024: one project then holds all but one of them, and the only turn when it is 1, which leaves
++no turn for the others. Above half the cores, insight queries can hold every slot of a project's share, and its
++lists wait behind them.
++
++| Machine | Turns | One project's turns | Slots | One project's slots | Pool |
++|---|---|---|---|---|---|
++| 1 core | 2 | 1 | 2 | 1 | 4 |
++| 2 cores | 2 | 1 | 3 | 2 | 5 |
++| 4 cores, 1.5 GiB | 2 | 1 | 5 | 4 | 9 |
++| 4 cores, 4 GiB | 3 | 2 | 5 | 4 | 9 |
++| 10 cores, 8 GiB | 6 | 5 | 11 | 10 | 21 |
++
++On 1 and 2 cores, and below 4 GiB on 4, one project runs one insight query at a time, so its queries take turns on one
++core while the other turn waits for another project.
++
++**Memory.** 20 heavy queries sent at once, 10 on each of two projects of 200,000 `$pageview`s with a `$pathname` of
++their own (4 funnels, 3 retentions and 3 daily trends by `$pathname` on each), with each machine's defaults; the peak
++is sampled every 0.5 s and varies by about 150 MiB between runs:
++
++| Machine | Turns, slots, pool | Idle | Peak |
++|---|---|---|---|
++| 1 core, 1.5 GiB | 2, 2, 4 | 21 MiB | 869 MiB |
++| 1 core, 4 GiB | 2, 2, 4 | 22 MiB | 1,030 MiB |
++| 2 cores, 1.5 GiB | 2, 3, 5 | 32 MiB | 860 MiB |
++| 2 cores, 4 GiB | 2, 3, 5 | 25 MiB | 928 MiB |
++| 4 cores, 1.5 GiB | 2, 5, 9 | 36 MiB | 1,116 MiB |
++| 4 cores, 4 GiB | 3, 5, 9 | 22 MiB | 1,373 MiB |
++
++With `OXTRAIL_CONCURRENT_QUERIES=3` on 2 cores and 1.5 GiB the peak was 1,287 MiB, 84% of the limit; all 20 finished
++within 19 s, where with the default 18 finished within 33 s and 2 waited their 30 s and answered 429. Set it there only
++with memory to spare. Each connection of the pool holds up to 2,000 pages of the database (8 MiB) and the statements
++it has cached (below).
++
++**Cached statements.** Turso keeps every distinct statement text a connection has run, compiled, until the connection
++closes: 30 to 300 bytes of memory per byte of text, about 1.3 MiB for a 13 KB retention. So a pooled connection is
++replaced once the distinct texts it has prepared add up to 128 KiB, at most about 40 MiB of them: after the operation
++that passed the bound has answered, and never inside a transaction. The pool opens a new connection when it next needs
++one (about 0.05 ms), and each text the new connection runs is prepared again once (about 1.4 ms for that retention).
++Texts that differ only in their bound values are one text.
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/src/api/mod.rs tree/src/api/mod.rs
+--- base/src/api/mod.rs	2026-12-04 18:26:14
++++ tree/src/api/mod.rs	2026-12-04 18:26:25
+@@ -556,7 +556,9 @@
+             .await
+             .map_err(unavailable)?
+     };
+-    found.ok_or_else(not_found)
++    let project = found.ok_or_else(not_found)?;
++    crate::db::in_project(project.id);
++    Ok(project)
+ }
+ 
+ #[derive(Deserialize)]
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/src/db.rs tree/src/db.rs
+--- base/src/db.rs	2026-12-04 18:26:14
++++ tree/src/db.rs	2026-12-04 18:50:04
+@@ -1,6 +1,9 @@
+ use std::borrow::Cow;
++use std::collections::{HashMap, HashSet};
+ use std::future::Future;
+-use std::sync::Arc;
++use std::hash::{BuildHasher, RandomState};
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++use std::sync::{Arc, Mutex};
+ use std::time::Duration;
+ 
+ use async_trait::async_trait;
+@@ -26,9 +29,11 @@
+     let driver = OneWriter {
+         inner: toasty_driver_turso::Turso::new(url)?,
+         turn: Arc::new(Semaphore::new(1)),
++        cache: CACHED_SQL,
+     };
+     Ok(toasty::Db::builder()
+         .models(toasty::models!(crate::*))
++        .max_pool_size(pool_size(cores()))
+         .build(driver)
+         .await?)
+ }
+@@ -114,16 +119,17 @@
+     }
+ }
+ 
+-/// Runs one statement of a request [`detached`], holding one of the request's slots ([`Reads::bound`]) when it
+-/// has them; it waits in order for the slot, and a caller dropped while it waits leaves the line.
+-pub async fn statement<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) -> T {
+-    let slot = match SLOTS.try_with(Arc::clone) {
+-        Ok(slots) => Some(
+-            slots
+-                .acquire_owned()
+-                .await
+-                .expect("the semaphore is never closed"),
+-        ),
++/// Runs one statement of a request [`detached`]. Under [`Reads::bound`] it first takes a slot of its project and one
++/// of all projects, in order and within the request's wait; past the wait it fails with [`Busy`].
++pub async fn statement<T, E>(
++    work: impl Future<Output = Result<T, E>> + Send + 'static,
++) -> Result<T, E>
++where
++    T: Send + 'static,
++    E: From<Busy> + Send + 'static,
++{
++    let slot = match REQUEST.try_with(Arc::clone) {
++        Ok(request) => Some(request.slot().await?),
+         Err(_) => None,
+     };
+     detached(async move {
+@@ -133,24 +139,58 @@
+     .await
+ }
+ 
+-/// How long a heavy read waits in line for a turn before it is refused.
++/// How long one request waits in all for turns and slots before it is refused.
+ pub const READ_WAIT: Duration = Duration::from_secs(30);
+ 
+ /// Memory the default bound gives each heavy read.
+ const READ_MEMORY: u64 = 1 << 30;
+ 
+-/// The default of `OXTRAIL_CONCURRENT_QUERIES`: half the cores, at most one per GiB of `memory`, at least 1.
++/// The default of `OXTRAIL_CONCURRENT_QUERIES`: one project's share (half the cores, at most one per GiB of
++/// `memory`, at least 1) and one more turn kept for the other projects.
+ pub fn default_concurrent_queries(cores: usize, memory: Option<u64>) -> usize {
+     let by_memory = memory.map_or(usize::MAX, |bytes| (bytes / READ_MEMORY) as usize);
+-    (cores / 2).min(by_memory).max(1)
++    (cores / 2).min(by_memory).max(1) + 1
+ }
+ 
++/// Statement slots: one per core for one project's share, and one more kept for the other projects.
++pub fn statement_slots(cores: usize) -> usize {
++    cores.max(1) + 1
++}
++
++/// Toasty's pool: the statement slots, and a connection per core (at least 2) for requests light by construction.
++pub fn pool_size(cores: usize) -> usize {
++    statement_slots(cores) + cores.max(2)
++}
++
++/// The cores this process may use, its CPU quota included.
++pub fn cores() -> usize {
++    std::thread::available_parallelism().map_or(1, usize::from)
++}
++
+ /// The bytes this process may use: its cgroup's limit or the machine's memory, whichever is less.
+ fn memory() -> Option<u64> {
+-    let read = |path: &str| std::fs::read_to_string(path).ok();
+-    let limit = read("/sys/fs/cgroup/memory.max")
+-        .or_else(|| read("/sys/fs/cgroup/memory/memory.limit_in_bytes"))
+-        .and_then(|text| text.trim().parse::<u64>().ok());
++    memory_from(|path| std::fs::read_to_string(path).ok())
++}
++
++/// [`memory`] from the files `read` gives: the least limit of the process's cgroup (from `/proc/self/cgroup`, so
++/// a container that sees the host's cgroups is read too) and its parents, v2 or v1, and `MemTotal`.
++fn memory_from(read: impl Fn(&str) -> Option<String>) -> Option<u64> {
++    let own = read("/proc/self/cgroup").unwrap_or_default();
++    let v2 = own.lines().find_map(|line| line.strip_prefix("0::"));
++    let v1 = own.lines().find_map(|line| {
++        let (controllers, path) = line.split_once(':')?.1.split_once(':')?;
++        controllers
++            .split(',')
++            .any(|name| name == "memory")
++            .then_some(path)
++    });
++    let number = |path: String| read(&path).and_then(|text| text.trim().parse::<u64>().ok());
++    let limit = up_from(v2.unwrap_or(""))
++        .filter_map(|path| number(format!("/sys/fs/cgroup{path}/memory.max")))
++        .chain(up_from(v1.unwrap_or("")).filter_map(|path| {
++            number(format!("/sys/fs/cgroup/memory{path}/memory.limit_in_bytes"))
++        }))
++        .min();
+     let total = read("/proc/meminfo").and_then(|text| {
+         let line = text.lines().find(|line| line.starts_with("MemTotal:"))?;
+         let kib = line.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+@@ -162,8 +202,16 @@
+     }
+ }
+ 
+-/// The bounds on reads: `size` heavy reads in turns at once, the rest waiting in order for at most `wait`;
+-/// and `statements` statements of requests at once, the rest waiting in order.
++/// `path` (`/a/b`) and each of its parents up to the root (`/a`, then ``).
++fn up_from(path: &str) -> impl Iterator<Item = &str> {
++    let path = path.trim_end_matches('/');
++    std::iter::successors(Some(path), |path| {
++        path.rsplit_once('/').map(|(parent, _)| parent)
++    })
++}
++
++/// The bounds on reads: `size` heavy reads in turns at once and `statements` statements of requests at once, the
++/// rest waiting in order within their request's `wait`; one project holds at most all but one of each.
+ #[derive(Clone, Debug)]
+ pub struct Reads {
+     turns: Arc<Semaphore>,
+@@ -171,23 +219,198 @@
+     wait: Duration,
+     slots: Arc<Semaphore>,
+     statements: usize,
++    projects: Projects,
++    waiting: Arc<AtomicUsize>,
+ }
+ 
+-/// No turn came free within the wait.
++/// No turn or slot came free within the request's wait.
+ #[derive(Debug)]
+ pub struct Busy;
+ 
++impl std::fmt::Display for Busy {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("no turn or statement slot came free within the request's wait")
++    }
++}
++
++impl std::error::Error for Busy {}
++
++impl From<Busy> for toasty::Error {
++    fn from(busy: Busy) -> Self {
++        toasty::Error::connection_pool(busy)
++    }
++}
++
++/// Whether `error` is a [`statement`] that found no slot within its request's wait.
++pub fn is_busy(error: &toasty::Error) -> bool {
++    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
++    while let Some(error) = source {
++        if error.is::<Busy>() {
++            return true;
++        }
++        source = error.source();
++    }
++    false
++}
++
+ /// A heavy read's turn; each statement it starts holds a clone, so the turn ends with the last of them.
+ #[derive(Clone)]
+ struct ReadTurn {
+-    _permit: Arc<OwnedSemaphorePermit>,
++    _held: Arc<Held>,
+ }
+ 
+ tokio::task_local! {
+     static TURN: ReadTurn;
+-    static SLOTS: Arc<Semaphore>;
++    static REQUEST: Arc<Request>;
+ }
+ 
++/// The lines of the projects that hold or wait for a turn or a slot.
++type Projects = Arc<Mutex<HashMap<uuid::Uuid, Arc<Lines>>>>;
++
++/// What one project may hold: all but one of the turns and of the slots.
++#[derive(Debug)]
++struct Lines {
++    turns: Arc<Semaphore>,
++    slots: Arc<Semaphore>,
++}
++
++/// A use of a project's [`Lines`]; the last use removes them from [`Projects`].
++struct Share {
++    projects: Projects,
++    project: uuid::Uuid,
++    lines: Arc<Lines>,
++}
++
++impl Drop for Share {
++    fn drop(&mut self) {
++        let mut projects = lock(&self.projects);
++        if Arc::strong_count(&self.lines) == 2 {
++            projects.remove(&self.project);
++        }
++    }
++}
++
++/// A turn or a slot: the permit of all projects' line, then that of the request's project when it is known.
++struct Held {
++    _all: OwnedSemaphorePermit,
++    _own: Option<(OwnedSemaphorePermit, Share)>,
++}
++
++/// One request under [`Reads::bound`]: its project once [`in_project`] names it, and what it has waited.
++struct Request {
++    reads: Reads,
++    project: Mutex<Option<uuid::Uuid>>,
++    clock: Clock,
++}
++
++impl Request {
++    async fn slot(&self) -> std::result::Result<Held, Busy> {
++        let project = *lock(&self.project);
++        self.reads
++            .take(
++                &self.reads.slots,
++                |lines| &lines.slots,
++                project,
++                &self.clock,
++            )
++            .await
++    }
++}
++
++/// What one request has waited for turns and slots, waits that overlap counted once, against its `budget`.
++struct Clock {
++    budget: Duration,
++    waiting: Arc<AtomicUsize>,
++    waits: Mutex<Waits>,
++    busy: AtomicBool,
++}
++
++struct Waits {
++    spent: Duration,
++    waiting: usize,
++    since: tokio::time::Instant,
++}
++
++/// One wait in progress; it ends when dropped, the caller's leaving included.
++struct Waiting<'a>(&'a Clock);
++
++impl Drop for Waiting<'_> {
++    fn drop(&mut self) {
++        self.0.waiting.fetch_sub(1, Ordering::Relaxed);
++        let mut waits = lock(&self.0.waits);
++        waits.waiting -= 1;
++        if waits.waiting == 0 {
++            let waited = waits.since.elapsed();
++            waits.spent += waited;
++        }
++    }
++}
++
++impl Clock {
++    fn new(budget: Duration, waiting: Arc<AtomicUsize>) -> Self {
++        Self {
++            budget,
++            waiting,
++            waits: Mutex::new(Waits {
++                spent: Duration::ZERO,
++                waiting: 0,
++                since: tokio::time::Instant::now(),
++            }),
++            busy: AtomicBool::new(false),
++        }
++    }
++
++    /// A permit of `line`: at once when one is free, else in order within what is left of the budget.
++    async fn take(&self, line: &Arc<Semaphore>) -> std::result::Result<OwnedSemaphorePermit, Busy> {
++        if let Ok(permit) = line.clone().try_acquire_owned() {
++            return Ok(permit);
++        }
++        let (left, _waiting) = self.start();
++        match tokio::time::timeout(left, line.clone().acquire_owned()).await {
++            Ok(permit) => Ok(permit.expect("the semaphore is never closed")),
++            Err(_) => {
++                self.busy.store(true, Ordering::Relaxed);
++                Err(Busy)
++            }
++        }
++    }
++
++    fn start(&self) -> (Duration, Waiting<'_>) {
++        let mut waits = lock(&self.waits);
++        let now = tokio::time::Instant::now();
++        if waits.waiting == 0 {
++            waits.since = now;
++        }
++        waits.waiting += 1;
++        self.waiting.fetch_add(1, Ordering::Relaxed);
++        let spent = waits.spent + (now - waits.since);
++        (self.budget.saturating_sub(spent), Waiting(self))
++    }
++}
++
++fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
++    mutex
++        .lock()
++        .unwrap_or_else(std::sync::PoisonError::into_inner)
++}
++
++/// Counts the turns and slots that the request under [`Reads::bound`] takes from now on against `project`.
++pub fn in_project(project: uuid::Uuid) {
++    let _ = REQUEST.try_with(|request| *lock(&request.project) = Some(project));
++}
++
++/// Whether a wait of the request under [`Reads::bound`] for a turn or a slot has run out.
++pub fn ran_out() -> bool {
++    REQUEST
++        .try_with(|request| request.clock.busy.load(Ordering::Relaxed))
++        .unwrap_or(false)
++}
++
++/// What one project may hold of `all`: all but one, at least one.
++fn share_of(all: usize) -> usize {
++    all.saturating_sub(1).max(1)
++}
++
+ impl Reads {
+     pub fn new(size: usize, statements: usize, wait: Duration) -> Self {
+         let (size, statements) = (size.max(1), statements.max(1));
+@@ -197,15 +420,16 @@
+             wait,
+             slots: Arc::new(Semaphore::new(statements)),
+             statements,
++            projects: Projects::default(),
++            waiting: Arc::default(),
+         }
+     }
+ 
+-    /// `size` turns, unset [`default_concurrent_queries`]; a statement slot per core, half of Toasty's pool of
+-    /// two connections per core, so the other half stays free for requests that are light by construction.
++    /// `size` turns, unset [`default_concurrent_queries`], and [`statement_slots`] for this machine's cores.
+     pub fn for_this_machine(size: Option<usize>) -> Self {
+-        let cores = std::thread::available_parallelism().map_or(1, usize::from);
++        let cores = cores();
+         let size = size.unwrap_or_else(|| default_concurrent_queries(cores, memory()));
+-        Self::new(size, cores, READ_WAIT)
++        Self::new(size, statement_slots(cores), READ_WAIT)
+     }
+ 
+     pub fn size(&self) -> usize {
+@@ -226,25 +450,101 @@
+         self.statements - self.slots.available_permits()
+     }
+ 
+-    /// Runs `read` in a turn, after the reads that came first; a read already in a turn goes on in it.
+-    pub async fn run<F: Future>(&self, read: F) -> Result<F::Output, Busy> {
++    /// Waits for a turn or a slot in progress.
++    pub fn waiting(&self) -> usize {
++        self.waiting.load(Ordering::Relaxed)
++    }
++
++    /// Turns and slots `project` holds.
++    #[cfg(test)]
++    fn held_by(&self, project: uuid::Uuid) -> (usize, usize) {
++        let held = |all, line: &Semaphore| share_of(all) - line.available_permits();
++        lock(&self.projects).get(&project).map_or((0, 0), |lines| {
++            (
++                held(self.size, &lines.turns),
++                held(self.statements, &lines.slots),
++            )
++        })
++    }
++
++    /// Projects that hold or wait for a turn or a slot.
++    pub fn projects(&self) -> usize {
++        lock(&self.projects).len()
++    }
++
++    /// Runs `read` in a turn, after the reads that came first and within its request's wait (else [`READ_WAIT`]);
++    /// a read already in a turn goes on in it.
++    pub async fn run<F: Future>(&self, read: F) -> std::result::Result<F::Output, Busy> {
+         if TURN.try_with(|_| ()).is_ok() {
+             return Ok(read.await);
+         }
+-        let permit = tokio::time::timeout(self.wait, self.turns.clone().acquire_owned())
+-            .await
+-            .map_err(|_| Busy)?
+-            .expect("the semaphore is never closed");
++        let request = REQUEST.try_with(Arc::clone).ok();
++        let alone;
++        let (project, clock) = match &request {
++            Some(request) => (*lock(&request.project), &request.clock),
++            None => {
++                alone = Clock::new(self.wait, self.waiting.clone());
++                (None, &alone)
++            }
++        };
++        let held = self
++            .take(&self.turns, |lines| &lines.turns, project, clock)
++            .await?;
+         let turn = ReadTurn {
+-            _permit: Arc::new(permit),
++            _held: Arc::new(held),
+         };
+         Ok(TURN.scope(turn, read).await)
+     }
+ 
+-    /// Runs a request's `handler` so that each [`statement`] it runs takes one of the slots.
+-    pub async fn bound<F: Future>(&self, handler: F) -> F::Output {
+-        SLOTS.scope(self.slots.clone(), handler).await
++    /// Runs a request's `handler` so that its [`statement`]s take slots and all its waits for turns and slots share
++    /// one `wait`; also answers whether one of them ran out.
++    pub async fn bound<F: Future>(&self, handler: F) -> (F::Output, bool) {
++        let request = Arc::new(Request {
++            reads: self.clone(),
++            project: Mutex::default(),
++            clock: Clock::new(self.wait, self.waiting.clone()),
++        });
++        let output = REQUEST.scope(request.clone(), handler).await;
++        (output, request.clock.busy.load(Ordering::Relaxed))
+     }
++
++    /// A permit of `project`'s line (`own` of its [`Lines`]) when it is known, then one of `all`, within `clock`.
++    async fn take(
++        &self,
++        all: &Arc<Semaphore>,
++        own: fn(&Lines) -> &Arc<Semaphore>,
++        project: Option<uuid::Uuid>,
++        clock: &Clock,
++    ) -> std::result::Result<Held, Busy> {
++        let own = match project {
++            Some(project) => {
++                let share = self.share(project);
++                let permit = clock.take(own(&share.lines)).await?;
++                Some((permit, share))
++            }
++            None => None,
++        };
++        let all = clock.take(all).await?;
++        Ok(Held {
++            _all: all,
++            _own: own,
++        })
++    }
++
++    fn share(&self, project: uuid::Uuid) -> Share {
++        let mut projects = lock(&self.projects);
++        let lines = projects.entry(project).or_insert_with(|| {
++            Arc::new(Lines {
++                turns: Arc::new(Semaphore::new(share_of(self.size))),
++                slots: Arc::new(Semaphore::new(share_of(self.statements))),
++            })
++        });
++        Share {
++            projects: self.projects.clone(),
++            project,
++            lines: lines.clone(),
++        }
++    }
+ }
+ 
+ /// Runs `statement` on this thread once the runtime worker has handed its other tasks to a new thread, so no
+@@ -277,8 +577,15 @@
+ struct OneWriter<D> {
+     inner: D,
+     turn: Arc<Semaphore>,
++    /// The SQL each connection may leave cached before it is replaced: [`CACHED_SQL`], less in tests.
++    cache: usize,
+ }
+ 
++/// Bytes of distinct statement text a pooled connection prepares before it is replaced. Toasty's Turso driver
++/// prepares every statement with `prepare_cached`, and Turso 0.8.4 keeps each program, 30 to 300 bytes per byte of
++/// text, until the connection closes.
++pub const CACHED_SQL: usize = 128 * 1024;
++
+ #[async_trait]
+ impl<D: Driver> Driver for OneWriter<D> {
+     fn url(&self) -> Cow<'_, str> {
+@@ -294,6 +601,8 @@
+             inner: self.inner.connect(cx).await?,
+             turn: self.turn.clone(),
+             held: None,
++            open: false,
++            cached: Cached::new(self.cache),
+         }))
+     }
+ 
+@@ -313,8 +622,53 @@
+     inner: Box<dyn Connection>,
+     turn: Arc<Semaphore>,
+     held: Option<OwnedSemaphorePermit>,
++    /// A transaction is open, read-only or not; the connection is never replaced inside one.
++    open: bool,
++    cached: Cached,
+ }
+ 
++/// The distinct statement texts Turso has cached on one connection, as hashes and their total length.
++#[derive(Debug)]
++struct Cached {
++    texts: HashSet<u64>,
++    bytes: usize,
++    limit: usize,
++    hasher: RandomState,
++}
++
++impl Cached {
++    fn new(limit: usize) -> Self {
++        Self {
++            texts: HashSet::new(),
++            bytes: 0,
++            limit,
++            hasher: RandomState::new(),
++        }
++    }
++
++    /// Counts the text Toasty's Turso driver prepares for `op`; it runs transaction control uncached.
++    fn note(&mut self, schema: &Schema, op: &Operation) {
++        let text = match op {
++            Operation::RawSql(raw) => Cow::Borrowed(raw.sql.as_str()),
++            Operation::Insert(insert) => Cow::Owned(sql_of(schema, &insert.stmt)),
++            Operation::QuerySql(query) => Cow::Owned(sql_of(schema, &query.stmt)),
++            _ => return,
++        };
++        if self.texts.insert(self.hasher.hash_one(&*text)) {
++            self.bytes += text.len();
++        }
++    }
++
++    fn full(&self) -> bool {
++        self.bytes > self.limit
++    }
++}
++
++/// The text Toasty's Turso driver prepares for `stmt` (`Serializer::sqlite`, as its `exec` does).
++fn sql_of(schema: &Schema, stmt: &Statement) -> String {
++    toasty_sql::Serializer::sqlite(&schema.db).serialize(&toasty_sql::Statement::from(stmt.clone()))
++}
++
+ /// The turn, unless the connection's open transaction (`held`) already has it.
+ async fn ensure_turn(turn: &Arc<Semaphore>, held: bool) -> Option<OwnedSemaphorePermit> {
+     match held {
+@@ -350,32 +704,30 @@
+ #[async_trait]
+ impl Connection for Gated {
+     async fn exec(&mut self, schema: &Arc<Schema>, op: Operation) -> Result<ExecResponse> {
+-        match &op {
+-            Operation::Transaction(Transaction::Start { read_only, .. })
+-                if !read_only && self.held.is_none() =>
+-            {
+-                let turn = wait(&self.turn).await;
+-                let result = run_statement(true, self.inner.exec(schema, op)).await;
+-                if result.is_ok() {
+-                    self.held = Some(turn);
+-                }
+-                result
+-            }
+-            Operation::Transaction(Transaction::Commit | Transaction::Rollback) => {
+-                let result = run_statement(self.held.is_some(), self.inner.exec(schema, op)).await;
+-                self.held = None;
+-                result
+-            }
+-            _ if self.held.is_none() && writes(&op) => {
+-                let _turn = wait(&self.turn).await;
+-                run_statement(true, self.inner.exec(schema, op)).await
+-            }
+-            _ => run_statement(self.held.is_some(), self.inner.exec(schema, op)).await,
++        let begins = matches!(op, Operation::Transaction(Transaction::Start { .. }));
++        let commits = matches!(op, Operation::Transaction(Transaction::Commit));
++        let rolls_back = matches!(op, Operation::Transaction(Transaction::Rollback));
++        self.cached.note(schema, &op);
++        let result = self.run(schema, op).await;
++        // A failed COMMIT leaves the transaction open; Toasty rolls it back next.
++        if ((begins || commits) && result.is_ok()) || rolls_back {
++            self.open = begins;
+         }
++        result
+     }
+ 
++    /// Invalid past its cached SQL outside a transaction, so Toasty drops it once this operation has answered.
+     fn is_valid(&self) -> bool {
+-        self.inner.is_valid()
++        let replace = !self.open && self.cached.full();
++        if replace {
++            let (texts, bytes) = (self.cached.texts.len(), self.cached.bytes);
++            tracing::debug!(
++                texts,
++                bytes,
++                "connection replaced: its cached statements reached the bound"
++            );
++        }
++        self.inner.is_valid() && !replace
+     }
+ 
+     async fn ping(&mut self) -> Result<()> {
+@@ -397,6 +749,33 @@
+     }
+ }
+ 
++impl Gated {
++    async fn run(&mut self, schema: &Arc<Schema>, op: Operation) -> Result<ExecResponse> {
++        match &op {
++            Operation::Transaction(Transaction::Start { read_only, .. })
++                if !read_only && self.held.is_none() =>
++            {
++                let turn = wait(&self.turn).await;
++                let result = run_statement(true, self.inner.exec(schema, op)).await;
++                if result.is_ok() {
++                    self.held = Some(turn);
++                }
++                result
++            }
++            Operation::Transaction(Transaction::Commit | Transaction::Rollback) => {
++                let result = run_statement(self.held.is_some(), self.inner.exec(schema, op)).await;
++                self.held = None;
++                result
++            }
++            _ if self.held.is_none() && writes(&op) => {
++                let _turn = wait(&self.turn).await;
++                run_statement(true, self.inner.exec(schema, op)).await
++            }
++            _ => run_statement(self.held.is_some(), self.inner.exec(schema, op)).await,
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use std::time::Duration;
+@@ -503,11 +882,23 @@
+                 number,
+             })
+         };
+-        let mut other = db.clone();
++        let (mut other, pool) = (db.clone(), db.clone());
+         let mut tx = db.transaction().await.unwrap();
+         project("first", 1).exec(&mut tx).await.unwrap();
+         let second = tokio::spawn(async move { project("second", 2).exec(&mut other).await });
+-        tokio::time::sleep(Duration::from_millis(300)).await;
++        let in_use = || {
++            let status = pool.pool().status();
++            status.size - status.available
++        };
++        let started = tokio::time::Instant::now();
++        while in_use() < 2 {
++            assert!(!second.is_finished(), "the second write didn't wait");
++            assert!(
++                started.elapsed() < HANG,
++                "the second write never took a connection"
++            );
++            tokio::time::sleep(Duration::from_millis(5)).await;
++        }
+         assert!(!second.is_finished(), "the second write didn't wait");
+         tx.commit().await.unwrap();
+         second.await.unwrap().unwrap();
+@@ -515,6 +906,120 @@
+         let _ = std::fs::remove_dir_all(dir);
+     }
+ 
++    /// A migrated database on one pooled connection that may cache `cache` bytes of SQL.
++    async fn one_connection(name: &str, cache: usize) -> (std::path::PathBuf, toasty::Db) {
++        let (dir, url) = temporary_url(name);
++        drop(open(&url).await.unwrap());
++        let driver = OneWriter {
++            inner: toasty_driver_turso::Turso::new(&url).unwrap(),
++            turn: Arc::new(Semaphore::new(1)),
++            cache,
++        };
++        let db = toasty::Db::builder()
++            .models(toasty::models!(crate::*))
++            .max_pool_size(1)
++            .build(driver)
++            .await
++            .unwrap();
++        (dir, db)
++    }
++
++    /// Marks the connection that runs it: a new connection's `cache_size` is Turso's default.
++    const MARK: &str = "PRAGMA cache_size = 1234";
++
++    async fn marked(executor: &mut dyn toasty::Executor) -> bool {
++        let rows = toasty::sql::query("PRAGMA cache_size")
++            .column_types([Type::I64])
++            .exec(executor)
++            .await
++            .unwrap();
++        rows == [Value::record_from_vec(vec![Value::I64(1234)])]
++    }
++
++    async fn run(executor: &mut dyn toasty::Executor, sql: &str) {
++        toasty::sql::query(sql).exec(executor).await.unwrap();
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn a_connection_is_replaced_once_its_cached_sql_passes_the_bound() {
++        let (dir, mut db) = one_connection("cached-sql", 100).await;
++        run(&mut db, MARK).await;
++        assert!(marked(&mut db).await);
++        // 24 + 17 bytes so far; one text run 50 times is cached once (8 bytes).
++        for _ in 0..50 {
++            run(&mut db, "SELECT 1").await;
++        }
++        assert!(marked(&mut db).await);
++        // Each new text adds 11 bytes: the fifth passes 100 (49 + 55).
++        let mut ran = 0;
++        while marked(&mut db).await {
++            run(&mut db, &format!("SELECT {}", 1000 + ran)).await;
++            ran += 1;
++            assert!(ran <= 100, "the connection was never replaced");
++        }
++        assert_eq!(ran, 5);
++        run(&mut db, MARK).await;
++        assert!(marked(&mut db).await, "the new connection is used");
++        let _ = std::fs::remove_dir_all(dir);
++    }
++
++    /// Toasty's own statements count too: an `IN` list of each length is a text of its own.
++    #[tokio::test(flavor = "multi_thread")]
++    async fn statements_toasty_builds_count_toward_the_bound() {
++        let (dir, mut db) = one_connection("cached-orm", 2_000).await;
++        run(&mut db, MARK).await;
++        let mut names = Vec::new();
++        while marked(&mut db).await {
++            names.push(format!("p{}", names.len()));
++            let found = Project::filter(Project::fields().name().in_list(names.clone()))
++                .exec(&mut db)
++                .await
++                .unwrap();
++            assert!(found.is_empty());
++            assert!(names.len() <= 1_000, "the connection was never replaced");
++        }
++        let _ = std::fs::remove_dir_all(dir);
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn a_connection_is_never_replaced_inside_a_transaction() {
++        let (dir, mut db) = one_connection("cached-tx", 100).await;
++        for read_only in [false, true] {
++            let mut tx = db
++                .transaction_builder()
++                .read_only(read_only)
++                .begin()
++                .await
++                .unwrap();
++            run(&mut tx, MARK).await;
++            for at in 0..20 {
++                run(
++                    &mut tx,
++                    &format!("SELECT {}", 1000 * (read_only as i64 + 1) + at),
++                )
++                .await;
++            }
++            assert!(marked(&mut tx).await, "replaced inside a transaction");
++            tx.commit().await.unwrap();
++            assert!(
++                !marked(&mut db).await,
++                "kept past the bound after the commit"
++            );
++        }
++        let mut tx = db.transaction().await.unwrap();
++        run(&mut tx, MARK).await;
++        for at in 0..20 {
++            run(&mut tx, &format!("SELECT {}", 3000 + at)).await;
++        }
++        assert!(marked(&mut tx).await, "replaced inside a transaction");
++        tx.rollback().await.unwrap();
++        assert!(
++            !marked(&mut db).await,
++            "kept past the bound after the rollback"
++        );
++        let _ = std::fs::remove_dir_all(dir);
++    }
++
+     /// Only guards against a hang; no outcome depends on it.
+     const HANG: Duration = Duration::from_secs(60);
+ 
+@@ -544,6 +1049,7 @@
+             let driver = OneWriter {
+                 inner: toasty_driver_turso::Turso::new(&url).unwrap(),
+                 turn: turn.clone(),
++                cache: CACHED_SQL,
+             };
+             let db = toasty::Db::builder()
+                 .models(toasty::models!(crate::*))
+@@ -722,6 +1228,34 @@
+         assert_eq!(*order.lock().unwrap(), [1, 2]);
+     }
+ 
++    /// Runs `work` as one request of `project` under `reads`.
++    async fn of<F: Future>(reads: &Reads, project: uuid::Uuid, work: F) -> (F::Output, bool) {
++        reads
++            .bound(async move {
++                in_project(project);
++                work.await
++            })
++            .await
++    }
++
++    /// Turns taken, slots taken, waits in progress and projects in line.
++    fn counts(reads: &Reads) -> (usize, usize, usize, usize) {
++        (
++            reads.taken(),
++            reads.slots_taken(),
++            reads.waiting(),
++            reads.projects(),
++        )
++    }
++
++    /// Polls `future` once, as a request's first step; it must still be pending.
++    async fn step(future: &mut (impl Future + Unpin)) {
++        assert!(
++            tokio::time::timeout(Duration::ZERO, future).await.is_err(),
++            "it ended at once"
++        );
++    }
++
+     /// A request's statements past its slots wait in order without a connection, so the rest of the pool
+     /// stays free for statements outside the bound.
+     #[tokio::test(flavor = "multi_thread")]
+@@ -731,7 +1265,6 @@
+         let held = pinned.turn.clone().acquire_owned().await.unwrap();
+         let mut first = std::pin::pin!(reads.bound(pinned.slow()));
+         let mut second = std::pin::pin!(reads.bound(pinned.slow()));
+-        let mut third = std::pin::pin!(reads.bound(pinned.light()));
+         let started = tokio::time::Instant::now();
+         while pinned.in_use() < 2 {
+             assert!(
+@@ -741,11 +1274,11 @@
+             let wait = Duration::from_millis(10);
+             let _ = tokio::time::timeout(wait, &mut first).await;
+             let _ = tokio::time::timeout(wait, &mut second).await;
+-            let _ = tokio::time::timeout(wait, &mut third).await;
+         }
++        let mut third = std::pin::pin!(reads.bound(pinned.light()));
++        step(&mut third).await;
++        assert_eq!(reads.waiting(), 1, "a third statement ran past two slots");
+         assert_eq!(reads.slots_taken(), 2);
+-        let ran = tokio::time::timeout(Duration::from_millis(50), &mut third).await;
+-        assert!(ran.is_err(), "a third statement ran past two slots");
+         assert_eq!(
+             pinned.in_use(),
+             2,
+@@ -757,12 +1290,224 @@
+             "a statement outside the bound waited"
+         );
+         drop(held);
+-        first.await.unwrap();
+-        second.await.unwrap();
+-        assert_eq!(third.await.unwrap()[0].text(0), "Renamed");
+-        assert_eq!(reads.slots_taken(), 0);
++        first.await.0.unwrap();
++        second.await.0.unwrap();
++        assert_eq!(third.await.0.unwrap()[0].text(0), "Renamed");
++        assert_eq!(counts(&reads), (0, 0, 0, 0));
+     }
+ 
++    /// One project holds all but one turn, so another project's read takes the last at once.
++    #[tokio::test(flavor = "multi_thread")]
++    async fn a_project_holds_all_but_one_turn() {
++        let reads = Reads::new(3, 8, HANG);
++        let (busy, other) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
++        let (mut releases, mut holders) = (Vec::new(), Vec::new());
++        for _ in 0..2 {
++            let (release, released) = tokio::sync::oneshot::channel::<()>();
++            let reads = reads.clone();
++            holders.push(tokio::spawn(async move {
++                of(&reads, busy, reads.run(released)).await.0.is_ok()
++            }));
++            releases.push(release);
++        }
++        let started = tokio::time::Instant::now();
++        while reads.taken() < 2 {
++            assert!(started.elapsed() < HANG, "the turns were never taken");
++            tokio::time::sleep(Duration::from_millis(5)).await;
++        }
++        let mut third = std::pin::pin!(of(&reads, busy, reads.run(async {})));
++        step(&mut third).await;
++        assert_eq!(reads.waiting(), 1, "the project took a third turn");
++        let (read, _) = tokio::time::timeout(HANG, of(&reads, other, reads.run(async {})))
++            .await
++            .expect("another project's read waited for the busy one's turns");
++        assert!(read.is_ok());
++        assert_eq!(counts(&reads), (2, 0, 1, 1));
++        drop(releases);
++        assert!(third.await.0.is_ok());
++        for holder in holders {
++            assert!(holder.await.unwrap());
++        }
++        assert_eq!(counts(&reads), (0, 0, 0, 0));
++    }
++
++    /// One project's statements hold all but one slot, so another project's statement runs at once.
++    #[tokio::test(flavor = "multi_thread")]
++    async fn a_project_holds_all_but_one_slot() {
++        let pinned = Pinned::new("projects", 6).await;
++        let reads = Reads::new(1, 3, HANG);
++        let busy = uuid::Uuid::now_v7();
++        let held = pinned.turn.clone().acquire_owned().await.unwrap();
++        let mut first = std::pin::pin!(of(&reads, busy, pinned.slow()));
++        let mut second = std::pin::pin!(of(&reads, busy, pinned.slow()));
++        let started = tokio::time::Instant::now();
++        while pinned.in_use() < 2 {
++            assert!(
++                started.elapsed() < HANG,
++                "the statements never took connections"
++            );
++            let wait = Duration::from_millis(10);
++            let _ = tokio::time::timeout(wait, &mut first).await;
++            let _ = tokio::time::timeout(wait, &mut second).await;
++        }
++        let mut third = std::pin::pin!(of(&reads, busy, pinned.light()));
++        step(&mut third).await;
++        assert_eq!(reads.waiting(), 1, "the project took a third slot");
++        let (light, _) = tokio::time::timeout(HANG, of(&reads, pinned.project, pinned.light()))
++            .await
++            .expect("another project's statement waited for the busy one's");
++        assert_eq!(light.unwrap()[0].text(0), "Shop");
++        drop(held);
++        first.await.0.unwrap();
++        second.await.0.unwrap();
++        assert_eq!(third.await.0.unwrap()[0].text(0), "Renamed");
++        assert_eq!(counts(&reads), (0, 0, 0, 0));
++    }
++
++    /// The waits of one request for its turn and then its slot add up to one wait, after which it is busy.
++    #[tokio::test(start_paused = true)]
++    async fn a_request_waits_for_its_turn_and_its_slot_within_one_wait() {
++        let reads = Reads::new(1, 1, READ_WAIT);
++        let turn = tokio::spawn({
++            let reads = reads.clone();
++            async move {
++                let hold = reads.run(tokio::time::sleep(Duration::from_secs(20)));
++                reads.bound(hold).await.0.is_ok()
++            }
++        });
++        let (release, released) = tokio::sync::oneshot::channel::<()>();
++        let slot = tokio::spawn({
++            let reads = reads.clone();
++            async move {
++                let hold = statement(async move { Ok::<_, Busy>(released.await) });
++                reads.bound(hold).await.0.is_ok()
++            }
++        });
++        for tries in 0.. {
++            if (reads.taken(), reads.slots_taken()) == (1, 1) {
++                break;
++            }
++            assert!(tries < 10_000, "the turn and the slot were never taken");
++            tokio::task::yield_now().await;
++        }
++        let started = tokio::time::Instant::now();
++        let read = reads.run(statement(async { Ok::<_, Busy>(()) }));
++        let (answer, busy) = reads.bound(read).await;
++        assert!(matches!(answer, Ok(Err(Busy))), "{answer:?}");
++        assert!(busy);
++        assert_eq!(
++            started.elapsed(),
++            READ_WAIT,
++            "20 s for the turn, 10 s for the slot"
++        );
++        assert!(turn.await.unwrap());
++        assert_eq!(counts(&reads), (0, 1, 0, 0));
++        drop(release);
++        assert!(slot.await.unwrap());
++        assert_eq!(counts(&reads), (0, 0, 0, 0));
++    }
++
++    fn explode() -> std::result::Result<(), Busy> {
++        panic!("the statement panicked")
++    }
++
++    /// Each way a request ends gives its turns and slots back once; a project's lines leave with their last use.
++    #[tokio::test(start_paused = true)]
++    async fn turns_and_slots_come_back_once_however_a_request_ends() {
++        let reads = Reads::new(3, 3, READ_WAIT);
++        let project = uuid::Uuid::now_v7();
++        let held = |turns, slots| {
++            let reads = &reads;
++            async move {
++                let started = tokio::time::Instant::now();
++                while reads.waiting() > 0 || reads.held_by(project) != (turns, slots) {
++                    assert!(
++                        started.elapsed() < HANG,
++                        "never held {turns} turns and {slots} slots"
++                    );
++                    tokio::time::sleep(Duration::from_millis(1)).await;
++                }
++            }
++        };
++        let holding = |turn: bool| {
++            let (release, released) = tokio::sync::oneshot::channel::<()>();
++            let hold = statement(async move { Ok::<_, Busy>(released.await) });
++            let reads = reads.clone();
++            let request = async move {
++                match turn {
++                    true => of(&reads, project, reads.run(hold)).await.0.is_ok(),
++                    false => of(&reads, project, hold).await.0.is_ok(),
++                }
++            };
++            (release, tokio::spawn(request))
++        };
++        let (anchor, anchored) = holding(true);
++        held(1, 1).await;
++
++        let (list, listed) = holding(false);
++        held(1, 2).await;
++        let mut slot = Box::pin(of(&reads, project, statement(async { Ok::<_, Busy>(()) })));
++        step(&mut slot).await;
++        assert_eq!(reads.waiting(), 1, "no wait for the project's slot");
++        drop(slot);
++        held(1, 2).await;
++        let turn_then_slot = reads.run(statement(async { Ok::<_, Busy>(()) }));
++        let mut turn_then_slot = Box::pin(of(&reads, project, turn_then_slot));
++        step(&mut turn_then_slot).await;
++        assert_eq!((reads.held_by(project), reads.waiting()), ((2, 2), 1));
++        drop(turn_then_slot);
++        held(1, 2).await;
++
++        let (turn, turned) = tokio::sync::oneshot::channel::<()>();
++        let mut holds_turn = Box::pin(of(&reads, project, reads.run(turned)));
++        step(&mut holds_turn).await;
++        assert_eq!(reads.held_by(project), (2, 2));
++        let mut waits = Box::pin(of(&reads, project, reads.run(async {})));
++        step(&mut waits).await;
++        assert_eq!(reads.waiting(), 1, "no wait for the project's turn");
++        drop(waits);
++        held(2, 2).await;
++        let (answer, busy) = of(&reads, project, reads.run(async {})).await;
++        assert!(answer.is_err() && busy, "the project took a third turn");
++        let busy_slot = of(&reads, project, statement(async { Ok::<_, Busy>(()) }));
++        let (answer, busy) = busy_slot.await;
++        assert!(
++            matches!(answer, Err(Busy)) && busy,
++            "the project took a third slot"
++        );
++        held(2, 2).await;
++        drop(turn);
++        assert!(holds_turn.await.0.is_ok());
++        drop(list);
++        assert!(listed.await.unwrap());
++        held(1, 1).await;
++
++        let (release, released) = tokio::sync::oneshot::channel::<()>();
++        let hold = reads.run(statement(async move { Ok::<_, Busy>(released.await) }));
++        let mut abandoned = Box::pin(of(&reads, project, hold));
++        step(&mut abandoned).await;
++        drop(abandoned);
++        assert_eq!(
++            reads.held_by(project),
++            (2, 2),
++            "an abandoned statement gave its turn or slot back before it ended"
++        );
++        drop(release);
++        held(1, 1).await;
++
++        let panicked = tokio::spawn({
++            let reads = reads.clone();
++            async move { of(&reads, project, reads.run(statement(async { explode() }))).await }
++        });
++        assert!(panicked.await.unwrap_err().is_panic());
++        held(1, 1).await;
++
++        assert_eq!(counts(&reads), (1, 1, 0, 1));
++        drop(anchor);
++        assert!(anchored.await.unwrap());
++        assert_eq!(counts(&reads), (0, 0, 0, 0));
++    }
++
+     /// Holds its thread in every statement until `open`, as a statement bound by CPU holds its own.
+     #[derive(Debug)]
+     struct Holding {
+@@ -816,6 +1561,8 @@
+                 }),
+                 turn: turn.clone(),
+                 held: None,
++                open: false,
++                cached: Cached::new(CACHED_SQL),
+             };
+             let schema = schema.clone();
+             runtime.spawn(async move { connection.exec(&schema, op).await });
+@@ -864,13 +1611,97 @@
+         );
+     }
+ 
++    #[tokio::test(flavor = "multi_thread")]
++    async fn the_pool_holds_the_slots_and_a_connection_per_core() {
++        let (dir, url) = temporary_url("pool");
++        let db = open(&url).await.unwrap();
++        assert_eq!(db.pool().status().max_size, pool_size(cores()));
++        drop(db);
++        let _ = std::fs::remove_dir_all(dir);
++    }
++
+     #[test]
+-    fn the_default_bound_is_half_the_cores_and_a_gib_each() {
++    fn memory_is_the_least_cgroup_limit_or_the_machines() {
++        const MIB: u64 = 1 << 20;
++        let total = 16_303_428 * 1024;
++        let meminfo = (
++            "/proc/meminfo",
++            "MemTotal:       16303428 kB\nMemFree:  1 kB\n",
++        );
++        let from = |files: &[(&str, &str)]| {
++            let files: HashMap<&str, &str> = files.iter().copied().collect();
++            memory_from(|path| files.get(path).map(|text| text.to_string()))
++        };
++        let v2 = ("/proc/self/cgroup", "0::/\n");
++        let limit = ("/sys/fs/cgroup/memory.max", "1610612736\n");
++        assert_eq!(from(&[v2, limit, meminfo]), Some(1536 * MIB));
++        let none = ("/sys/fs/cgroup/memory.max", "max\n");
++        assert_eq!(from(&[v2, none, meminfo]), Some(total));
++        let host = ("/proc/self/cgroup", "0::/system.slice/docker-1f2e.scope\n");
++        let own = (
++            "/sys/fs/cgroup/system.slice/docker-1f2e.scope/memory.max",
++            "536870912\n",
++        );
++        assert_eq!(
++            from(&[host, own, meminfo]),
++            Some(512 * MIB),
++            "--cgroupns=host"
++        );
++        let pod = ("/proc/self/cgroup", "0::/kubepods/pod7/c1/\n");
++        let unlimited = ("/sys/fs/cgroup/kubepods/pod7/c1/memory.max", "max\n");
++        let parent = ("/sys/fs/cgroup/kubepods/pod7/memory.max", "1073741824\n");
++        assert_eq!(from(&[pod, unlimited, parent, meminfo]), Some(1024 * MIB));
++        let v1 = (
++            "/proc/self/cgroup",
++            "12:pids:/\n4:memory:/\n1:name=systemd:/\n",
++        );
++        let limit = (
++            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
++            "1610612736\n",
++        );
++        assert_eq!(from(&[v1, limit, meminfo]), Some(1536 * MIB));
++        let none = (
++            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
++            "9223372036854771712\n",
++        );
++        assert_eq!(from(&[v1, none, meminfo]), Some(total));
++        assert_eq!(
++            from(&[limit, meminfo]),
++            Some(1536 * MIB),
++            "no /proc/self/cgroup"
++        );
++        assert_eq!(
++            from(&[("/sys/fs/cgroup/memory.max", "?"), meminfo]),
++            Some(total)
++        );
++        assert_eq!(from(&[meminfo]), Some(total));
++        assert_eq!(from(&[]), None);
++    }
++
++    #[test]
++    fn every_machine_keeps_a_turn_and_a_slot_for_a_second_project() {
+         const GIB: u64 = 1 << 30;
+-        assert_eq!(default_concurrent_queries(10, Some(8 * GIB)), 5);
+-        assert_eq!(default_concurrent_queries(10, Some(3 * GIB + GIB / 2)), 3);
+-        assert_eq!(default_concurrent_queries(2, Some(4 * GIB)), 1);
+-        assert_eq!(default_concurrent_queries(1, Some(GIB / 2)), 1);
+-        assert_eq!(default_concurrent_queries(64, None), 32);
++        let machine = |cores, memory| {
++            let turns = default_concurrent_queries(cores, Some(memory));
++            let slots = statement_slots(cores);
++            (
++                turns,
++                share_of(turns),
++                slots,
++                share_of(slots),
++                pool_size(cores),
++            )
++        };
++        assert_eq!(machine(1, GIB * 3 / 2), (2, 1, 2, 1, 4));
++        assert_eq!(machine(1, 4 * GIB), (2, 1, 2, 1, 4));
++        assert_eq!(machine(2, GIB * 3 / 2), (2, 1, 3, 2, 5));
++        assert_eq!(machine(2, 4 * GIB), (2, 1, 3, 2, 5));
++        assert_eq!(machine(4, GIB * 3 / 2), (2, 1, 5, 4, 9));
++        assert_eq!(machine(4, 4 * GIB), (3, 2, 5, 4, 9));
++        assert_eq!(machine(4, GIB / 2), (2, 1, 5, 4, 9));
++        assert_eq!(machine(10, 8 * GIB), (6, 5, 11, 10, 21));
++        assert_eq!(machine(10, 3 * GIB + GIB / 2), (4, 3, 11, 10, 21));
++        assert_eq!(default_concurrent_queries(64, None), 33);
++        assert_eq!((share_of(1), share_of(1024)), (1, 1023));
+     }
+ }
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/src/http.rs tree/src/http.rs
+--- base/src/http.rs	2026-12-04 18:26:14
++++ tree/src/http.rs	2026-12-04 19:41:53
+@@ -72,7 +72,7 @@
+ }
+ 
+ pub fn router(state: AppState) -> Router {
+-    // What the SDKs call, from any origin: no dashboard headers, and bodies held in one budget.
++    // What the SDKs call, from any origin: no dashboard headers, no statement slots, and bodies held in one budget.
+     let intake = Router::new()
+         .merge(intake::routes())
+         .merge(errors::sentry::routes())
+@@ -95,12 +95,12 @@
+         .layer(middleware::from_fn_with_state(
+             state.clone(),
+             security_headers,
+-        ));
++        ))
++        .layer(middleware::from_fn_with_state(state.clone(), bounded));
+     let app = Router::new()
+         .route("/_health", get(health))
+         .merge(intake)
+         .merge(dashboard)
+-        .layer(middleware::from_fn_with_state(state.clone(), bounded))
+         .layer(catch_panics())
+         .with_state(state.clone());
+     Router::new()
+@@ -108,11 +108,16 @@
+         .layer(middleware::from_fn_with_state(state, api::current_by_token))
+ }
+ 
+-/// Runs the request with its statements in the slots of [`crate::db::Reads`], and one budget for the answers of all
+-/// the queries it runs ([`crate::query::budgeted`]).
++/// Runs the request with one budget for the answers of its queries ([`crate::query::budgeted`]) and its statements in
++/// the slots of [`crate::db::Reads`]; a failure after a wait ran out is the 429 of a query that found no turn.
+ async fn bounded(State(state): State<AppState>, request: Request, next: Next) -> Response {
+-    let handler = crate::query::budgeted(next.run(request));
+-    state.reads.bound(handler).await
++    let handler = query::budgeted(next.run(request));
++    match state.reads.bound(handler).await {
++        (response, true) if response.status().is_server_error() => {
++            query::Failure::Busy.into_response()
++        }
++        (response, _) => response,
++    }
+ }
+ 
+ /// `/api/` paths as the routes are written: with a trailing slash, which PostHog's CLI leaves out,
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/src/main.rs tree/src/main.rs
+--- base/src/main.rs	2026-12-04 18:26:14
++++ tree/src/main.rs	2026-12-04 15:17:48
+@@ -110,6 +110,7 @@
+         trusted_proxies = ?config.proxies,
+         concurrent_queries = reads.size(),
+         statements = reads.statements(),
++        pool = db::pool_size(db::cores()),
+         "oxtrail started"
+     );
+     let symbols = Symbols::open(
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/src/query/mod.rs tree/src/query/mod.rs
+--- base/src/query/mod.rs	2026-12-04 18:26:14
++++ tree/src/query/mod.rs	2026-12-04 18:48:32
+@@ -106,24 +106,19 @@
+     }
+ }
+ 
+-/// One HTTP request's share: its answers so far (`done` by the queries that answered, `this` by the one running),
+-/// and its one wait for turns.
++/// One HTTP request's answers so far: `done` by the queries that answered, `this` by the one running.
+ #[derive(Default)]
+ struct Share {
+     done: [usize; 3],
+     this: [usize; 3],
+-    /// When the request's wait for turns ends; set by its first query that waits.
+-    deadline: Option<tokio::time::Instant>,
+-    /// One of the request's queries found no turn, so the rest don't wait.
+-    busy: bool,
+ }
+ 
+ tokio::task_local! {
+     static SHARE: std::sync::Mutex<Share>;
+ }
+ 
+-/// Runs a request's `handler` with one budget and one wait for all the queries it runs: their answers together hold
+-/// at most what one answer may, and they wait for turns at most [`crate::db::READ_WAIT`] in all.
++/// Runs a request's `handler` with one budget for all the queries it runs: their answers together hold at most what
++/// one answer may.
+ pub async fn budgeted<F: std::future::Future>(handler: F) -> F::Output {
+     SHARE.scope(Default::default(), handler).await
+ }
+@@ -173,38 +168,16 @@
+     });
+ }
+ 
+-/// Runs `read` in a turn of `reads`. A request's queries wait until one deadline, [`crate::db::READ_WAIT`] after the
+-/// first waits; past it they take only a turn that is free at once, and after one finds none the rest don't try.
++/// Runs `read` in a turn of `reads`, within its request's one wait; once a wait of the request for a turn or a slot
++/// has run out, its later queries answer [`crate::db::Busy`] without asking.
+ async fn in_turn<F: std::future::Future>(
+     reads: &crate::db::Reads,
+     read: F,
+ ) -> Result<F::Output, crate::db::Busy> {
+-    let now = tokio::time::Instant::now();
+-    let wait = share(|share| {
+-        let deadline = *share.deadline.get_or_insert(now + crate::db::READ_WAIT);
+-        (!share.busy).then(|| deadline.saturating_duration_since(now))
+-    });
+-    let wait = match wait {
+-        None => return reads.run(read).await,
+-        Some(None) => return Err(crate::db::Busy),
+-        Some(Some(wait)) => wait,
+-    };
+-    let started = std::sync::atomic::AtomicBool::new(false);
+-    let run = reads.run(async {
+-        started.store(true, std::sync::atomic::Ordering::Relaxed);
+-        read.await
+-    });
+-    tokio::pin!(run);
+-    let answer = match tokio::time::timeout(wait, &mut run).await {
+-        Ok(answer) => answer,
+-        // Past the deadline a read that has its turn runs on; one still waiting gives up.
+-        Err(_) if started.load(std::sync::atomic::Ordering::Relaxed) => run.await,
+-        Err(_) => Err(crate::db::Busy),
+-    };
+-    if answer.is_err() {
+-        share(|share| share.busy = true);
++    if crate::db::ran_out() {
++        return Err(crate::db::Busy);
+     }
+-    answer
++    reads.run(read).await
+ }
+ 
+ /// `breakdown_limit`, or `default` without one; refused past [`MAX_BREAKDOWN_LIMIT`].
+@@ -223,7 +196,7 @@
+     Database(toasty::Error),
+     /// Web analytics is being rebuilt from stored events; the percent of them read so far.
+     Rebuilding(u8),
+-    /// No turn among the heavy reads came free within [`crate::db::READ_WAIT`].
++    /// No turn or statement slot came free within the request's [`crate::db::READ_WAIT`].
+     Busy,
+ }
+ 
+@@ -254,7 +227,10 @@
+ 
+ impl From<toasty::Error> for Failure {
+     fn from(error: toasty::Error) -> Self {
+-        Self::Database(error)
++        match crate::db::is_busy(&error) {
++            true => Self::Busy,
++            false => Self::Database(error),
++        }
+     }
+ }
+ 
+@@ -523,4 +499,59 @@
+ 
+ fn hex(bytes: &[u8]) -> String {
+     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
++}
++
++#[cfg(test)]
++mod tests {
++    use std::time::Duration;
++
++    use crate::db::{Busy, Reads, statement};
++
++    /// Once a request's wait for a slot ran out, its later queries answer `Busy` without a turn, though turns and
++    /// slots are free by then.
++    #[tokio::test(start_paused = true)]
++    async fn once_a_wait_for_a_slot_ran_out_the_later_queries_answer_busy() {
++        let wait = Duration::from_secs(2);
++        let reads = Reads::new(4, 1, wait);
++        let (release, released) = tokio::sync::oneshot::channel::<()>();
++        let holder = tokio::spawn({
++            let reads = reads.clone();
++            async move {
++                let hold = statement(async move { Ok::<_, Busy>(released.await) });
++                reads.bound(hold).await.0.is_ok()
++            }
++        });
++        for tries in 0.. {
++            if reads.slots_taken() == 1 {
++                break;
++            }
++            assert!(tries < 10_000, "the slot was never taken");
++            tokio::task::yield_now().await;
++        }
++        let started = tokio::time::Instant::now();
++        let request = async {
++            let first = super::in_turn(&reads, statement(async { Ok::<_, Busy>(()) })).await;
++            let waited = started.elapsed();
++            drop(release);
++            for tries in 0.. {
++                if reads.slots_taken() == 0 {
++                    break;
++                }
++                assert!(tries < 10_000, "the slot never came back");
++                tokio::task::yield_now().await;
++            }
++            let second = super::in_turn(&reads, async {}).await;
++            (first, waited, second)
++        };
++        let ((first, waited, second), busy) = reads.bound(request).await;
++        assert!(matches!(first, Ok(Err(Busy))), "{first:?}");
++        assert_eq!(waited, wait);
++        assert!(matches!(second, Err(Busy)), "{second:?}");
++        assert!(busy);
++        assert!(holder.await.unwrap());
++        assert_eq!(
++            (reads.taken(), reads.slots_taken(), reads.waiting()),
++            (0, 0, 0)
++        );
++    }
+ }
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/tests/concurrent_queries.rs tree/tests/concurrent_queries.rs
+--- base/tests/concurrent_queries.rs	2026-12-04 18:26:14
++++ tree/tests/concurrent_queries.rs	2026-12-04 18:26:25
+@@ -7,7 +7,7 @@
+ use axum::body::Body;
+ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+ use http_body_util::BodyExt;
+-use oxtrail::db::Reads;
++use oxtrail::db::{Busy, Reads};
+ use oxtrail::http::{AppState, router};
+ use oxtrail::intake::writer::EventWriter;
+ use serde_json::{Value, json};
+@@ -21,17 +21,22 @@
+     app: Router,
+     cookie: String,
+     project: String,
++    uuid: uuid::Uuid,
+     token: String,
+     reads: Reads,
+ }
+ 
+ impl Setup {
+-    /// Ann signed in, with one project; insight queries take one of `turns`, each waiting 2 s at most, and
+-    /// statements one of `statements` slots.
++    /// Ann signed in, with one project; insight queries take one of `turns`, each request waiting 2 s at most,
++    /// and statements one of `statements` slots.
+     async fn new(turns: usize, statements: usize) -> Self {
++        Self::waiting(turns, statements, Duration::from_secs(2)).await
++    }
++
++    async fn waiting(turns: usize, statements: usize, wait: Duration) -> Self {
+         let db = oxtrail::db::open("turso::memory:").await.unwrap();
+         let (events, _writer) = EventWriter::start(db.clone(), 10);
+-        let reads = Reads::new(turns, statements, Duration::from_secs(2));
++        let reads = Reads::new(turns, statements, wait);
+         let mut state = AppState::new(db, events);
+         state.reads = reads.clone();
+         let app = router(state);
+@@ -48,6 +53,7 @@
+             app,
+             cookie: cookie.split(';').next().unwrap().to_owned(),
+             project: String::new(),
++            uuid: uuid::Uuid::nil(),
+             token: String::new(),
+             reads,
+         };
+@@ -59,6 +65,7 @@
+             )
+             .await;
+         setup.project = project["id"].to_string();
++        setup.uuid = project["uuid"].as_str().unwrap().parse().unwrap();
+         setup.token = project["api_token"].as_str().unwrap().to_owned();
+         setup
+     }
+@@ -258,24 +265,17 @@
+ 
+ #[tokio::test(flavor = "multi_thread")]
+ async fn past_its_slots_a_statement_waits_and_health_and_intake_do_not() {
+-    let setup = Setup::new(1, 1).await;
++    let setup = Setup::waiting(1, 1, HANG).await;
+     let (release, released) = oneshot::channel::<()>();
+-    let reads = setup.reads.clone();
+-    tokio::spawn(async move {
+-        let slot = oxtrail::db::statement(async move {
+-            let _ = released.await;
+-        });
+-        reads.bound(slot).await
+-    });
++    let holder = setup.hold(None, false, released);
+     let started = tokio::time::Instant::now();
+     while setup.reads.slots_taken() < 1 {
+         assert!(started.elapsed() < HANG, "the slot was never taken");
+         tokio::time::sleep(Duration::from_millis(5)).await;
+     }
+     let path = format!("/api/projects/{}/events/", setup.project);
+-    let mut events = std::pin::pin!(setup.call(Method::GET, &path, None));
+-    let ran = tokio::time::timeout(Duration::from_millis(200), &mut events).await;
+-    assert!(ran.is_err(), "the events list ran past the slots");
++    let mut events = Box::pin(setup.call(Method::GET, &path, None));
++    until_waiting(&setup.reads, &mut events).await;
+ 
+     let health = Request::get("/_health").body(Body::empty()).unwrap();
+     let health = tokio::time::timeout(HANG, setup.app.clone().oneshot(health))
+@@ -293,12 +293,246 @@
+         .expect("intake waited for a slot")
+         .unwrap();
+     assert_eq!(captured.status(), StatusCode::OK);
++    assert_eq!(
++        (setup.reads.waiting(), setup.reads.slots_taken()),
++        (1, 1),
++        "the events list ran past the slots"
++    );
+ 
+     drop(release);
+     let (status, _, body) = tokio::time::timeout(HANG, events)
+         .await
+         .expect("the events list never got a slot");
+     assert_eq!(status, StatusCode::OK, "{body}");
++    holder.await.unwrap();
++    setup.drained().await;
++}
++
++/// Polls `request` until it waits for a turn or a slot; it must not end first.
++async fn until_waiting(reads: &Reads, request: &mut (impl Future + Unpin)) {
++    let started = tokio::time::Instant::now();
++    while reads.waiting() == 0 {
++        assert!(started.elapsed() < HANG, "the request never waited");
++        let polled = tokio::time::timeout(Duration::from_millis(10), &mut *request).await;
++        assert!(polled.is_err(), "the request ended without waiting");
++    }
++}
++
++impl Setup {
++    /// A request that holds a turn (`turn`) or a slot until `released`, as one of `project`'s slow requests would.
++    fn hold(
++        &self,
++        project: Option<uuid::Uuid>,
++        turn: bool,
++        released: oneshot::Receiver<()>,
++    ) -> tokio::task::JoinHandle<()> {
++        let reads = self.reads.clone();
++        tokio::spawn(async move {
++            let request = async {
++                if let Some(project) = project {
++                    oxtrail::db::in_project(project);
++                }
++                match turn {
++                    true => drop(reads.run(released).await),
++                    false => {
++                        let slot =
++                            oxtrail::db::statement(async move { Ok::<_, Busy>(released.await) });
++                        drop(slot.await)
++                    }
++                }
++            };
++            reads.bound(request).await;
++        })
++    }
++
++    /// Holds all the turns and all the slots one project may hold: all but one of each.
++    async fn hold_the_share_of(&self, project: uuid::Uuid) -> Vec<oneshot::Sender<()>> {
++        let (turns, slots) = (self.reads.size() - 1, self.reads.statements() - 1);
++        let mut releases = Vec::new();
++        for turn in std::iter::repeat_n(true, turns).chain(std::iter::repeat_n(false, slots)) {
++            let (release, released) = oneshot::channel::<()>();
++            self.hold(Some(project), turn, released);
++            releases.push(release);
++        }
++        let started = tokio::time::Instant::now();
++        while (self.reads.taken(), self.reads.slots_taken()) != (turns, slots) {
++            assert!(started.elapsed() < HANG, "the share was never taken");
++            tokio::time::sleep(Duration::from_millis(5)).await;
++        }
++        releases
++    }
++
++    /// Waits until no turn or slot is held or waited for, and no project is in line.
++    async fn drained(&self) {
++        let started = tokio::time::Instant::now();
++        let reads = &self.reads;
++        while (
++            reads.taken(),
++            reads.slots_taken(),
++            reads.waiting(),
++            reads.projects(),
++        ) != (0, 0, 0, 0)
++        {
++            assert!(started.elapsed() < HANG, "a turn or a slot never came back");
++            tokio::time::sleep(Duration::from_millis(5)).await;
++        }
++    }
++
++    async fn web(&self, project: &str) -> [StatusCode; 2] {
++        let mut statuses = [StatusCode::OK; 2];
++        let overview = json!({ "kind": "WebOverviewQuery", "dateRange": { "date_from": "-7d" } });
++        let table = json!({ "kind": "WebStatsTableQuery", "breakdownBy": "Page", "dateRange": { "date_from": "-7d" } });
++        for (status, query) in statuses.iter_mut().zip([overview, table]) {
++            let path = format!("/api/projects/{project}/query/");
++            let (answer, _, body) = self
++                .call(Method::POST, &path, Some(json!({ "query": query })))
++                .await;
++            assert!(answer != StatusCode::SERVICE_UNAVAILABLE, "{body}");
++            *status = answer;
++        }
++        statuses
++    }
++}
++
++/// While one project holds all it may of the turns and slots (all but one of each, as its slow insight queries and
++/// lists would), another project's light trends, events list and web analytics are answered at once.
++#[tokio::test(flavor = "multi_thread")]
++async fn one_project_cannot_take_the_reads_of_another() {
++    const GIB: u64 = 1 << 30;
++    for cores in [1, 2, 4, 10] {
++        let turns = oxtrail::db::default_concurrent_queries(cores, Some(4 * GIB));
++        let setup = Setup::new(turns, oxtrail::db::statement_slots(cores)).await;
++        let (_, _, busy) = setup
++            .call(
++                Method::POST,
++                "/api/projects/",
++                Some(json!({ "name": "Busy" })),
++            )
++            .await;
++        let releases = setup
++            .hold_the_share_of(busy["uuid"].as_str().unwrap().parse().unwrap())
++            .await;
++        let light = async {
++            let trends = setup.trends().await.0;
++            let path = format!("/api/projects/{}/events/?limit=1", setup.project);
++            let events = setup.call(Method::GET, &path, None).await.0;
++            let [overview, table] = setup.web(&setup.project).await;
++            [trends, events, overview, table]
++        };
++        let statuses = tokio::time::timeout(HANG, light)
++            .await
++            .expect("another project's light requests waited for the busy one's");
++        assert_eq!(statuses, [StatusCode::OK; 4], "{cores} cores");
++
++        let query = json!({ "kind": "TrendsQuery", "series": [{ "kind": "EventsNode", "event": "$pageview" }] });
++        let path = format!("/api/projects/{}/query/", busy["id"]);
++        let (status, _, body) = setup
++            .call(Method::POST, &path, Some(json!({ "query": query })))
++            .await;
++        assert_eq!(
++            status,
++            StatusCode::TOO_MANY_REQUESTS,
++            "{cores} cores: {body}"
++        );
++        drop(releases);
++        setup.drained().await;
++    }
++}
++
++/// Past its wait, a request that finds no slot answers PostHog's 429 on every endpoint whose statements take
++/// slots, a query that took its turn included, however many turns there are.
++#[tokio::test(flavor = "multi_thread")]
++async fn a_request_that_finds_no_slot_answers_429_on_every_endpoint() {
++    let setup = Setup::new(1024, 1).await;
++    let (status, _, insight) = setup
++        .call(
++            Method::POST,
++            &format!("/api/projects/{}/insights/", setup.project),
++            Some(json!({ "name": "Views", "query": { "kind": "InsightVizNode", "source": {
++                "kind": "TrendsQuery", "series": [{ "kind": "EventsNode", "event": "$pageview" }] } } })),
++        )
++        .await;
++    assert_eq!(status, StatusCode::CREATED, "{insight}");
++    let (release, released) = oneshot::channel::<()>();
++    let holder = setup.hold(None, false, released);
++    let started = tokio::time::Instant::now();
++    while setup.reads.slots_taken() < 1 {
++        assert!(started.elapsed() < HANG, "the slot was never taken");
++        tokio::time::sleep(Duration::from_millis(5)).await;
++    }
++    let live_tail = json!({ "query": { "dateRange": { "date_from": "-1h" }, "liveLogsCheckpoint": "2026-12-01T00:00:00" } });
++    let taxonomy = json!({ "args": { "query": { "kind": "event_property_values", "event_name": "$pageview",
++        "property_name": "$browser" } } });
++    let query = |query: Value| Some(json!({ "query": query }));
++    let requests = [
++        (Method::GET, "events/", None),
++        (Method::GET, "persons/", None),
++        (
++            Method::POST,
++            "logs/query/",
++            query(json!({ "dateRange": { "date_from": "-1h" } })),
++        ),
++        (Method::POST, "logs/query/", Some(live_tail)),
++        (
++            Method::POST,
++            "error_tracking/query/issues/",
++            Some(json!({})),
++        ),
++        (Method::GET, "session_recordings/", None),
++        (
++            Method::POST,
++            "query/",
++            query(json!({ "kind": "RecordingsQuery" })),
++        ),
++        (Method::GET, "groups/?group_type_index=0", None),
++        (Method::POST, "mcp_tools/read_taxonomy/", Some(taxonomy)),
++        (
++            Method::POST,
++            "query/",
++            query(json!({ "kind": "TrendsQuery",
++            "series": [{ "kind": "EventsNode", "event": "$pageview" }] })),
++        ),
++        (
++            Method::POST,
++            "query/",
++            query(json!({ "kind": "WebOverviewQuery", "dateRange": { "date_from": "-7d" } })),
++        ),
++    ];
++    let setup = std::sync::Arc::new(setup);
++    let calls: Vec<_> = requests
++        .into_iter()
++        .map(|(method, path, body)| {
++            let setup = setup.clone();
++            let path = format!("/api/projects/{}/{path}", setup.project);
++            tokio::spawn(async move { (path.clone(), setup.call(method, &path, body).await) })
++        })
++        .collect();
++    for call in calls {
++        let (path, (status, headers, body)) =
++            tokio::time::timeout(HANG, call).await.unwrap().unwrap();
++        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{path}: {body}");
++        assert_eq!(headers[header::RETRY_AFTER], "5", "{path}");
++        assert_eq!(body["code"], "throttled", "{path}");
++        assert_eq!(
++            body["detail"],
++            "Too many queries are running right now — please try again in a moment. Expected available in 5 seconds."
++        );
++    }
++    let path = format!(
++        "/api/projects/{}/insights/{}/?refresh=blocking",
++        setup.project, insight["id"]
++    );
++    let (status, _, refreshed) = setup.call(Method::GET, &path, None).await;
++    assert_eq!(status, StatusCode::OK, "{refreshed}");
++    assert_eq!(
++        refreshed["query_status"]["error_code"], "rate_limited",
++        "{refreshed}"
++    );
++    drop(release);
++    holder.await.unwrap();
++    setup.drained().await;
++    let path = format!("/api/projects/{}/events/", setup.project);
++    assert_eq!(setup.call(Method::GET, &path, None).await.0, StatusCode::OK);
+ }
+ 
+ /// A dashboard's tiles share one wait for turns: with every turn taken, the first tile waits out the 2 s and the rest
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/tests/e2e/32-too-many-queries.spec.ts tree/tests/e2e/32-too-many-queries.spec.ts
+--- base/tests/e2e/32-too-many-queries.spec.ts	1970-01-01 01:00:00
++++ tree/tests/e2e/32-too-many-queries.spec.ts	2026-12-04 18:37:56
+@@ -0,0 +1,209 @@
++import { type Page, expect } from "@playwright/test";
++
++import { createProject, signIn, test } from "./admin.ts";
++
++const DETAIL =
++  "Too many queries are running right now — please try again in a moment. Expected available in 5 seconds.";
++
++/** The server's answer when a request finds no turn or slot within its wait: `Failure::Busy` in src/query/mod.rs. */
++const BUSY = {
++  status: 429,
++  headers: { "Retry-After": "5" },
++  json: { type: "throttled_error", code: "throttled", detail: DETAIL, attr: null },
++};
++
++function tab(page: Page, name: string) {
++  return page.getByRole("navigation", { name: "Project", exact: true }).getByRole("link", { name });
++}
++
++/** The page shows the server's message inside the project's layout, never the root's "can't be reached". */
++async function saysBusy(page: Page, role: "alert" | "status" = "alert") {
++  await expect(page.getByRole(role).filter({ hasText: DETAIL })).toBeVisible();
++  await expect(page.getByRole("heading", { name: "Oxtrail can't be reached" })).toHaveCount(0);
++  await expect(tab(page, "Events")).toBeVisible();
++}
++
++test("too many queries at once (the 429 is made by page.route, as the suite can't hold a busy server): each page, and its Load more, shows the server's message, a formula takes no blame, web analytics asks again after Retry-After, and a rate-limited tile says so", async ({
++  page,
++}) => {
++  await signIn(page);
++  const token = await createProject(page, "Busy server");
++  const project = /\/project\/(\d+)\//.exec(page.url())?.[1];
++  const sent = await page.request.post("/i/v0/e/", {
++    data: {
++      api_key: token,
++      event: "$pageview",
++      distinct_id: "visitor",
++      properties: { $set: { email: "visitor@example.com" } },
++    },
++  });
++  expect(sent.ok()).toBe(true);
++  // A project with no events shows its empty state, not the query's answer.
++  await expect
++    .poll(
++      async () => {
++        const answer = await page.request.get(`/api/projects/${project}/event_definitions/`);
++        return ((await answer.json()) as { count: number }).count;
++      },
++      { timeout: 20_000 },
++    )
++    .toBeGreaterThan(0);
++
++  let busy = true;
++  const kinds: string[] = [];
++  await page.route(`**/api/projects/${project}/query/`, async (route) => {
++    const body = route.request().postDataJSON() as { query?: { kind?: string } } | null;
++    kinds.push(body?.query?.kind ?? "");
++    if (!busy) return route.fallback();
++    await route.fulfill(BUSY);
++  });
++
++  await page.goto(`/project/${project}/insights/trends`);
++  await saysBusy(page);
++  await page.goto(`/project/${project}/insights/funnels`);
++  await page.getByRole("button", { name: "Add step" }).click();
++  await saysBusy(page);
++  await page.goto(`/project/${project}/insights/retention`);
++  await saysBusy(page);
++  expect(kinds).toEqual(expect.arrayContaining(["TrendsQuery", "FunnelsQuery", "RetentionQuery"]));
++
++  for (const [api, path] of [
++    ["events/", "events"],
++    ["persons/", "persons"],
++    ["logs/query/", "logs"],
++    ["error_tracking/query/issues/", "errors"],
++    ["session_recordings/", "replays"],
++  ]) {
++    const listed = (url: URL) => url.pathname === `/api/projects/${project}/${api}`;
++    await page.route(listed, (route) => route.fulfill(BUSY));
++    await page.goto(`/project/${project}/${path}`);
++    await saysBusy(page);
++    await page.unroute(listed);
++  }
++  await page.getByRole("button", { name: "Try again" }).click();
++  await expect(page.getByRole("alert").filter({ hasText: DETAIL })).toHaveCount(0);
++  await expect(page.getByRole("heading", { name: "Oxtrail can't be reached" })).toHaveCount(0);
++
++  // "Load more" shows the server's message when the next page is refused, and keeps what it shows.
++  await expect
++    .poll(
++      async () => {
++        const answer = await page.request.get(`/api/projects/${project}/persons/`);
++        return ((await answer.json()) as { results: unknown[] }).results.length;
++      },
++      { timeout: 20_000 },
++    )
++    .toBeGreaterThan(0);
++  for (const [api, path, more] of [
++    ["events/", "events", { next: `/api/projects/${project}/events/?more=busy` }],
++    ["persons/", "persons", { next: `/api/projects/${project}/persons/?more=busy` }],
++    ["logs/query/", "logs", { hasMore: true, nextCursor: "busy" }],
++    ["session_recordings/", "replays", { has_next: true, next_cursor: "busy" }],
++  ] as const) {
++    const listed = (url: URL) => url.pathname === `/api/projects/${project}/${api}`;
++    await page.route(listed, async (route) => {
++      const request = route.request();
++      if (request.url().includes("=busy") || (request.postData() ?? "").includes('"busy"')) {
++        return route.fulfill(BUSY);
++      }
++      const response = await route.fetch();
++      await route.fulfill({ response, json: { ...(await response.json()), ...more } });
++    });
++    await page.goto(`/project/${project}/${path}`);
++    await page.getByRole("button", { name: "Load more" }).click();
++    await saysBusy(page);
++    await expect(page.getByRole("button", { name: "Load more" })).toBeVisible();
++    await page.unroute(listed);
++  }
++
++  // With a formula on the page, a 429 shows in the page's alert, not by the formula, and the last chart stays.
++  busy = false;
++  await page.goto(`/project/${project}/insights/trends`);
++  await page.getByRole("button", { name: "Add formula" }).click();
++  const formula = page.getByLabel("Formula 1", { exact: true });
++  await formula.fill("A * 2");
++  await formula.press("Enter");
++  const table = page.getByRole("region", { name: "Trends as a table" });
++  const doubled = table.getByRole("row", { name: /^Formula \(A \* 2\)/ });
++  await expect(doubled).toBeVisible();
++  busy = true;
++  await formula.fill("A * 3");
++  await formula.press("Enter");
++  await saysBusy(page);
++  await expect(formula).not.toHaveAttribute("aria-invalid");
++  await expect(formula).toHaveValue("A * 3");
++  await expect(
++    page.getByText("The last answer, until the server has room for the query above."),
++  ).toBeVisible();
++  await expect(doubled).toBeVisible();
++
++  const web = () => kinds.filter((kind) => kind.startsWith("Web")).length;
++  await page.clock.install();
++  await page.goto(`/project/${project}/web`);
++  const status = page.getByRole("status").filter({ hasText: DETAIL });
++  await saysBusy(page, "status");
++  await expect.poll(web).toBe(7);
++  await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 1_000);
++  await page.clock.runFor(5_000);
++  await expect.poll(web).toBe(14);
++  await expect(status).toBeVisible();
++  busy = false;
++  await page.clock.runFor(5_000);
++  await expect.poll(web).toBe(21);
++  await expect(page.getByRole("region", { name: "Overview" })).toBeVisible();
++  await expect(status).toHaveCount(0);
++
++  busy = true;
++  await page
++    .getByRole("navigation", { name: "Web analytics" })
++    .getByRole("link", { name: "Web vitals" })
++    .click();
++  await saysBusy(page, "status");
++  const vitals = () => kinds.filter((kind) => kind === "WebVitalsPathBreakdownQuery").length;
++  await expect.poll(vitals).toBe(1);
++  busy = false;
++  await page.clock.runFor(5_000);
++  await expect.poll(vitals).toBe(2);
++  await expect(page.getByRole("region", { name: "Web vitals" })).toBeVisible();
++  await expect(status).toHaveCount(0);
++
++  const dashboard = await page.request.post(`/api/projects/${project}/dashboards/`, {
++    data: { name: "Busy board" },
++  });
++  const board = (await dashboard.json()) as { id: number };
++  const insight = await page.request.post(`/api/projects/${project}/insights/`, {
++    data: {
++      name: "Views",
++      dashboards: [board.id],
++      query: {
++        kind: "InsightVizNode",
++        source: { kind: "TrendsQuery", series: [{ kind: "EventsNode", event: "$pageview" }] },
++      },
++    },
++  });
++  expect(insight.ok()).toBe(true);
++  // A dashboard answers 200 and marks each tile that found no turn `rate_limited` (src/api/insights.rs).
++  await page.route(
++    (url) => url.pathname === `/api/projects/${project}/dashboards/${board.id}/`,
++    async (route) => {
++      const response = await route.fetch();
++      const body = (await response.json()) as {
++        tiles: { insight?: Record<string, unknown> | null }[];
++      };
++      for (const tile of body.tiles) {
++        if (!tile.insight) continue;
++        tile.insight.result = null;
++        tile.insight.query_status = {
++          insight_id: tile.insight.id,
++          error: true,
++          error_message: DETAIL,
++          error_code: "rate_limited",
++        };
++      }
++      await route.fulfill({ response, json: body });
++    },
++  );
++  await page.goto(`/project/${project}/dashboards/${board.id}`);
++  await expect(page.getByRole("heading", { name: "Views" })).toBeVisible();
++  await saysBusy(page);
++});

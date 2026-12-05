@@ -1,0 +1,2610 @@
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/components/events-table.tsx tree/apps/app/src/components/events-table.tsx
+--- base/apps/app/src/components/events-table.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/components/events-table.tsx	2026-12-05 02:37:41
+@@ -3,8 +3,10 @@
+ import { ChevronDown, ChevronRight } from "lucide-react";
+ import { Fragment, useState } from "react";
+ 
++import { FailureAlert } from "@/components/failure-alert";
+ import { Properties } from "@/components/properties";
+ import { type EventRow, type Page, api } from "@/lib/api";
++import { useFailure } from "@/lib/failure";
+ import { formatTime } from "@/lib/format";
+ 
+ /** Events newest first; a row opens its properties, "Load more" fetches the next page. */
+@@ -21,6 +23,7 @@
+   const [next, setNext] = useState(first.next);
+   const [open, setOpen] = useState<string>();
+   const [loading, setLoading] = useState(false);
++  const { failure, attempt } = useFailure();
+ 
+   async function loadMore() {
+     if (!next || loading) return;
+@@ -118,12 +121,13 @@
+         <Button
+           variant="outline"
+           className="justify-self-start"
+-          onClick={loadMore}
++          onClick={() => void attempt(loadMore)}
+           aria-disabled={loading}
+         >
+           {loading ? "Loading…" : "Load more"}
+         </Button>
+       ) : null}
++      <FailureAlert failure={failure} onRetry={() => void attempt(loadMore)} />
+     </div>
+   );
+ }
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/components/failure-alert.tsx tree/apps/app/src/components/failure-alert.tsx
+--- base/apps/app/src/components/failure-alert.tsx	1970-01-01 01:00:00
++++ tree/apps/app/src/components/failure-alert.tsx	2026-12-05 02:32:43
+@@ -0,0 +1,37 @@
++import { Button } from "@oxtrail/ui/components/button";
++import { type ErrorComponentProps, useRouter } from "@tanstack/react-router";
++import { CircleAlert } from "lucide-react";
++
++import { type Failure, failureOf, isBusy } from "@/lib/failure";
++
++/** A failure beside the part it stopped; a busy one offers Try again, which reloads the page's data unless `onRetry` is given. */
++export function FailureAlert({
++  failure,
++  onRetry,
++}: {
++  failure: Failure | null;
++  onRetry?: () => void;
++}) {
++  const router = useRouter();
++  if (!failure) return null;
++  return (
++    <div
++      role="alert"
++      className="flex flex-wrap items-center gap-3 rounded-lg border border-destructive p-3 text-sm text-destructive"
++    >
++      <CircleAlert aria-hidden className="size-4 shrink-0" />
++      <span className="min-w-0 flex-1">{failure.message}</span>
++      {failure.busy ? (
++        <Button variant="outline" size="sm" onClick={onRetry ?? (() => void router.invalidate())}>
++          Try again
++        </Button>
++      ) : null}
++    </div>
++  );
++}
++
++/** The router's error component: a busy server shows in place of the route, layout kept; any other error goes up to the root's page. */
++export function RouteFailure({ error }: ErrorComponentProps) {
++  if (!isBusy(error)) throw error;
++  return <FailureAlert failure={failureOf(error)} />;
++}
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/components/survey-results.tsx tree/apps/app/src/components/survey-results.tsx
+--- base/apps/app/src/components/survey-results.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/components/survey-results.tsx	2026-12-05 02:33:44
+@@ -12,11 +12,11 @@
+   type SurveyStats,
+   api,
+ } from "@/lib/api";
++import { failureOf } from "@/lib/failure";
+ import { formatTime } from "@/lib/format";
+ import {
+   LINK_CLICKED,
+   answerText,
+-  failureOf,
+   isNps,
+   npsSplit,
+   listed,
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/lib/api.ts tree/apps/app/src/lib/api.ts
+--- base/apps/app/src/lib/api.ts	2026-12-05 02:20:57
++++ tree/apps/app/src/lib/api.ts	2026-12-05 02:36:00
+@@ -5,18 +5,27 @@
+ 
+ export type AuthState = { user: User | null; has_users: boolean; sign_up_open: boolean };
+ 
+-/** An error answer from Oxtrail: `code` for the program, `detail` to show people, `attr` the field. */
++/** What an error answer without a sentence of its own says. */
++export const NO_DETAIL = "Something went wrong. Try again.";
++
++/** An error answer from Oxtrail: `code` for the program, `detail` to show people, `attr` the field, `retryAfter` its `Retry-After` in seconds. */
+ export class ApiError extends Error {
+   constructor(
+     readonly status: number,
+     readonly code: string,
+     detail: string,
+     readonly attr?: string,
++    readonly retryAfter?: number,
+   ) {
+     super(detail);
+   }
+ }
+ 
++/** A `Retry-After` in seconds; an HTTP date or anything else is none. */
++function retryAfterOf(value: string | null) {
++  return value !== null && /^\d+$/.test(value.trim()) ? Number(value) : undefined;
++}
++
+ async function request<T>(
+   method: string,
+   path: string,
+@@ -41,8 +50,9 @@
+     throw new ApiError(
+       response.status,
+       problem.code ?? "unknown",
+-      problem.detail ?? problem.error ?? "Something went wrong. Try again.",
++      problem.detail ?? problem.error ?? NO_DETAIL,
+       problem.attr ?? undefined,
++      retryAfterOf(response.headers.get("Retry-After")),
+     );
+   }
+   return (response.status === 204 ? undefined : await response.json()) as T;
+@@ -239,7 +249,8 @@
+   dashboards: number[];
+   created_by: UserBasic;
+   last_modified_at: string;
+-  query_status: { error: boolean; error_message: string } | null;
++  /** `error_code` is `rate_limited` when the server was too busy to compute it. */
++  query_status: { error: boolean; error_message: string; error_code?: string } | null;
+ };
+ 
+ export type DashboardTile = {
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/lib/failure.test.ts tree/apps/app/src/lib/failure.test.ts
+--- base/apps/app/src/lib/failure.test.ts	1970-01-01 01:00:00
++++ tree/apps/app/src/lib/failure.test.ts	2026-12-05 02:44:09
+@@ -0,0 +1,172 @@
++import { afterEach, describe, expect, test, vi } from "vite-plus/test";
++
++import { ApiError, NO_DETAIL, api } from "@/lib/api";
++import { answerOf, failureOf, insightFailure, isBusy, kept, lastAnswerNote } from "@/lib/failure";
++
++const BUSY = "Oxtrail is busy answering other requests, so this can't be read now.";
++const THROTTLED = "Too many queries are running right now — please try again in a moment.";
++
++describe("failureOf", () => {
++  test("a 429 is busy, with the wait its Retry-After names when that is over a second", () => {
++    expect(failureOf(new ApiError(429, "throttled", THROTTLED))).toEqual({
++      busy: true,
++      message: `${BUSY} Try again.`,
++    });
++    expect(failureOf(new ApiError(429, "throttled", THROTTLED, undefined, 5))).toEqual({
++      busy: true,
++      message: `${BUSY} Try again in 5 seconds.`,
++    });
++    expect(failureOf(new ApiError(429, "throttled", THROTTLED, undefined, 1)).message).toBe(
++      `${BUSY} Try again.`,
++    );
++  });
++
++  test("a 503 is busy in its own sentence, or in Oxtrail's when it sends none", () => {
++    const database = "Oxtrail could not reach its database. Try again.";
++    expect(failureOf(new ApiError(503, "unavailable", database))).toEqual({
++      busy: true,
++      message: database,
++    });
++    expect(failureOf(new ApiError(503, "unknown", NO_DETAIL, undefined, 1))).toEqual({
++      busy: true,
++      message: `${BUSY} Try again.`,
++    });
++  });
++
++  test("a refusal is the server's sentence, and no answer can't reach Oxtrail", () => {
++    const advice = "This range holds more than 100000 survey responses; ask for a shorter one.";
++    expect(failureOf(new ApiError(400, "invalid_input", advice))).toEqual({
++      busy: false,
++      message: advice,
++    });
++    expect(failureOf(new ApiError(500, "unknown", NO_DETAIL))).toEqual({
++      busy: false,
++      message: NO_DETAIL,
++    });
++    expect(failureOf(new TypeError("Failed to fetch"))).toEqual({
++      busy: false,
++      message: "Oxtrail can't be reached. Check your connection and try again.",
++    });
++  });
++
++  test("only a 429 or a 503 is busy", () => {
++    expect([429, 503, 400, 500, 502].map((status) => isBusy(new ApiError(status, "", "")))).toEqual(
++      [true, true, false, false, false],
++    );
++    expect(isBusy(new TypeError("Failed to fetch"))).toBe(false);
++  });
++});
++
++describe("the API client", () => {
++  afterEach(() => vi.unstubAllGlobals());
++
++  test("reads a Retry-After in seconds and ignores a date", async () => {
++    const answers = [
++      new Response(JSON.stringify({ code: "throttled", detail: THROTTLED }), {
++        status: 429,
++        headers: { "Content-Type": "application/json", "Retry-After": "5" },
++      }),
++      new Response("transient error, please retry", {
++        status: 503,
++        headers: { "Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT" },
++      }),
++    ];
++    vi.stubGlobal("fetch", async () => answers.shift());
++    const throttled = await api.insights("1").catch((error: unknown) => error);
++    expect(throttled).toMatchObject({ status: 429, code: "throttled", retryAfter: 5 });
++    const plain = await api.insights("1").catch((error: unknown) => error);
++    expect(plain).toMatchObject({ status: 503, code: "unknown", message: NO_DETAIL });
++    expect((plain as ApiError).retryAfter).toBeUndefined();
++    expect(failureOf(plain).message).toBe(`${BUSY} Try again.`);
++  });
++});
++
++describe("a saved insight's failure", () => {
++  test("rate_limited is a busy server; any other error is its sentence; none is no failure", () => {
++    expect(
++      insightFailure({ error: true, error_message: THROTTLED, error_code: "rate_limited" }),
++    ).toEqual({ busy: true, message: `${BUSY} Try again.` });
++    expect(insightFailure({ error: true, error_message: "Unknown event." })).toEqual({
++      busy: false,
++      message: "Unknown event.",
++    });
++    expect(insightFailure({ error: false, error_message: "" })).toBeNull();
++    expect(insightFailure(null)).toBeNull();
++  });
++
++  test("a chart's last answer says why it shows", () => {
++    expect(lastAnswerNote({ busy: true, message: "" })).toBe(
++      "The last answer, while Oxtrail is busy.",
++    );
++    expect(lastAnswerNote({ busy: false, message: "No." })).toBe(
++      "The last answer, until the query above is fixed.",
++    );
++  });
++});
++
++describe("answerOf", () => {
++  test("an answer, a refusal or a busy server comes back; anything else throws", async () => {
++    expect(await answerOf(Promise.resolve(7))).toEqual({ answer: 7, failure: null });
++    expect(await answerOf(Promise.reject(new ApiError(400, "invalid_input", "No.")))).toEqual({
++      answer: null,
++      failure: { busy: false, message: "No." },
++    });
++    expect(await answerOf(Promise.reject(new ApiError(429, "throttled", THROTTLED)))).toEqual({
++      answer: null,
++      failure: { busy: true, message: `${BUSY} Try again.` },
++    });
++    await expect(answerOf(Promise.reject(new ApiError(500, "unknown", NO_DETAIL)))).rejects.toThrow(
++      NO_DETAIL,
++    );
++    await expect(answerOf(Promise.reject(new TypeError("Failed to fetch")))).rejects.toThrow(
++      "Failed to fetch",
++    );
++  });
++});
++
++describe("kept", () => {
++  type Context = { route: { id: string }; params: { projectId: string }; deps: { search: string } };
++  const busy = new ApiError(429, "throttled", THROTTLED);
++
++  test("a busy answer gives what the route last loaded for the same params, with the failure", async () => {
++    let next: () => Promise<string> = async () => "first";
++    const loader = (context: Context) =>
++      kept(context, async ({ deps }) => `${await next()} for ${deps.search}`);
++    const one = { route: { id: "/persons" }, params: { projectId: "1" }, deps: { search: "a" } };
++    expect(await loader(one)).toEqual({ data: "first for a", failure: null });
++    next = () => Promise.reject(busy);
++    expect(await loader({ ...one, deps: { search: "b" } })).toEqual({
++      data: "first for a",
++      failure: { busy: true, message: `${BUSY} Try again.` },
++    });
++    // Another project's page, or another route, has nothing to keep; an error that isn't busy is never kept.
++    await expect(loader({ ...one, params: { projectId: "2" } })).rejects.toBe(busy);
++    await expect(loader({ ...one, route: { id: "/events" } })).rejects.toBe(busy);
++    next = () => Promise.reject(new ApiError(404, "not_found", "Not found."));
++    await expect(loader(one)).rejects.toThrow("Not found.");
++    next = async () => "second";
++    expect(await loader(one)).toEqual({ data: "second for a", failure: null });
++  });
++
++  test("a key of its own decides what counts as the same page", async () => {
++    let fail = false;
++    const loader = (context: Context) =>
++      kept(
++        context,
++        async ({ deps }) => {
++          if (fail) throw busy;
++          return deps.search;
++        },
++        ({ params, deps }) => [params, deps.search.length],
++      );
++    const at = (search: string) => ({
++      route: { id: "/web" },
++      params: { projectId: "1" },
++      deps: { search },
++    });
++    expect((await loader(at("ab"))).data).toBe("ab");
++    fail = true;
++    expect((await loader(at("cd"))).data).toBe("ab");
++    await expect(loader(at("abc"))).rejects.toBe(busy);
++  });
++});
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/lib/failure.ts tree/apps/app/src/lib/failure.ts
+--- base/apps/app/src/lib/failure.ts	1970-01-01 01:00:00
++++ tree/apps/app/src/lib/failure.ts	2026-12-05 02:36:33
+@@ -0,0 +1,95 @@
++import { useCallback, useState } from "react";
++
++import { ApiError, type Insight, NO_DETAIL } from "@/lib/api";
++
++/** A request's failure in words; a busy one is worth trying again. */
++export type Failure = { busy: boolean; message: string };
++
++const BUSY = "Oxtrail is busy answering other requests, so this can't be read now.";
++const UNREACHABLE = "Oxtrail can't be reached. Check your connection and try again.";
++
++/** Whether `error` is a busy server's answer: a 429, or a 503 such as a database Oxtrail can't reach now. */
++export function isBusy(error: unknown): error is ApiError {
++  return error instanceof ApiError && (error.status === 429 || error.status === 503);
++}
++
++/**
++ * A 429 is busy, with the wait its `Retry-After` names; a 503 is busy in its own sentence (this one without);
++ * any other answer is the server's sentence, and no answer is Oxtrail out of reach.
++ */
++export function failureOf(error: unknown): Failure {
++  if (isBusy(error)) {
++    if (error.status === 503 && error.message !== NO_DETAIL) {
++      return { busy: true, message: error.message };
++    }
++    const wait = (error.retryAfter ?? 0) > 1 ? ` in ${error.retryAfter} seconds` : "";
++    return { busy: true, message: `${BUSY} Try again${wait}.` };
++  }
++  return { busy: false, message: error instanceof ApiError ? error.message : UNREACHABLE };
++}
++
++/** A saved insight's failure from its `query_status`: `rate_limited` is a busy server, any other error its sentence. */
++export function insightFailure(status: Insight["query_status"]): Failure | null {
++  if (!status?.error) return null;
++  if (status.error_code === "rate_limited") return { busy: true, message: `${BUSY} Try again.` };
++  return { busy: false, message: status.error_message };
++}
++
++/** A query's answer for a loader: a refusal (400) or a busy server comes back as `failure`; anything else throws. */
++export async function answerOf<T>(
++  query: Promise<T>,
++): Promise<{ answer: T | null; failure: Failure | null }> {
++  try {
++    return { answer: await query, failure: null };
++  } catch (error) {
++    if (!(error instanceof ApiError) || (error.status !== 400 && !isBusy(error))) throw error;
++    return { answer: null, failure: failureOf(error) };
++  }
++}
++
++/** Why a chart shows the last answer while a later query failed. */
++export function lastAnswerNote(failure: Failure | null) {
++  return failure?.busy
++    ? "The last answer, while Oxtrail is busy."
++    : "The last answer, until the query above is fixed.";
++}
++
++/** A kept loader's answer: fresh `data`, or the data last given while `failure` says the server is busy. */
++export type Kept<T> = { data: T; failure: Failure | null };
++
++const lastLoaded = new Map<string, { key: string; data: unknown }>();
++
++/**
++ * Runs a route loader's `load`: a busy answer gives what that route last loaded for the same key (the path params
++ * by default) with `failure` set; with nothing to keep, it throws to the route's error component.
++ */
++export async function kept<C extends { route: { id: string }; params: object }, T>(
++  context: C,
++  load: (context: C) => Promise<T>,
++  keyOf: (context: C) => unknown = (context) => context.params,
++): Promise<Kept<T>> {
++  const key = JSON.stringify(keyOf(context));
++  try {
++    const data = await load(context);
++    lastLoaded.set(context.route.id, { key, data });
++    return { data, failure: null };
++  } catch (error) {
++    const last = lastLoaded.get(context.route.id);
++    if (!isBusy(error) || last?.key !== key) throw error;
++    return { data: last.data as T, failure: failureOf(error) };
++  }
++}
++
++/** For reads after loading, such as Load more: `attempt(read)` runs one and keeps its failure until one succeeds. */
++export function useFailure() {
++  const [failure, setFailure] = useState<Failure | null>(null);
++  const attempt = useCallback(async (read: () => Promise<unknown>) => {
++    try {
++      await read();
++      setFailure(null);
++    } catch (error) {
++      setFailure(failureOf(error));
++    }
++  }, []);
++  return { failure, attempt };
++}
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/lib/surveys.test.ts tree/apps/app/src/lib/surveys.test.ts
+--- base/apps/app/src/lib/surveys.test.ts	2026-12-05 02:20:57
++++ tree/apps/app/src/lib/surveys.test.ts	2026-12-05 02:32:57
+@@ -1,13 +1,12 @@
+ import { describe, expect, test } from "vite-plus/test";
+ 
+-import { ApiError, type Survey, type SurveyQuestion, type SurveyResponse } from "@/lib/api";
++import { type Survey, type SurveyQuestion, type SurveyResponse } from "@/lib/api";
+ import {
+   answerText,
+   bodyOf,
+   changesOf,
+   conditionsOf,
+   draftOf,
+-  failureOf,
+   formOf,
+   moveQuestion,
+   newQuestion,
+@@ -391,22 +390,6 @@
+       "16",
+       "17",
+     ]);
+-  });
+-
+-  test("a 429 is busy, a refusal is the server's sentence, anything else can't reach Oxtrail", () => {
+-    expect(failureOf(new ApiError(429, "throttled", "Too many queries are running"))).toEqual({
+-      busy: true,
+-      message: "Oxtrail is busy answering other requests, so this can't be read now. Try again.",
+-    });
+-    const advice = "This range holds more than 100000 survey responses; ask for a shorter one.";
+-    expect(failureOf(new ApiError(400, "invalid_input", advice))).toEqual({
+-      busy: false,
+-      message: advice,
+-    });
+-    expect(failureOf(new TypeError("Failed to fetch"))).toEqual({
+-      busy: false,
+-      message: "Oxtrail can't be reached. Check your connection and try again.",
+-    });
+   });
+ 
+   test("an answer reads as words: a list joined, a link's click said", () => {
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/lib/surveys.ts tree/apps/app/src/lib/surveys.ts
+--- base/apps/app/src/lib/surveys.ts	2026-12-05 02:20:57
++++ tree/apps/app/src/lib/surveys.ts	2026-12-05 02:32:57
+@@ -1,5 +1,4 @@
+ import {
+-  ApiError,
+   type QuestionType,
+   type Survey,
+   type SurveyConditions,
+@@ -437,21 +436,4 @@
+     archived,
+     hideArchived,
+   ).length;
+-}
+-
+-/** A results request's failure in words: busy for a 429, the server's sentence for a refusal. */
+-export function failureOf(error: unknown): { busy: boolean; message: string } {
+-  if (error instanceof ApiError && error.status === 429) {
+-    return {
+-      busy: true,
+-      message: "Oxtrail is busy answering other requests, so this can't be read now. Try again.",
+-    };
+-  }
+-  return {
+-    busy: false,
+-    message:
+-      error instanceof ApiError
+-        ? error.message
+-        : "Oxtrail can't be reached. Check your connection and try again.",
+-  };
+ }
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/main.tsx tree/apps/app/src/main.tsx
+--- base/apps/app/src/main.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/main.tsx	2026-12-05 02:33:58
+@@ -1,6 +1,7 @@
+ import { RouterProvider, createRouter } from "@tanstack/react-router";
+ import ReactDOM from "react-dom/client";
+ 
++import { RouteFailure } from "./components/failure-alert";
+ import Loader from "./components/loader";
+ import { routeTree } from "./routeTree.gen";
+ 
+@@ -9,6 +10,7 @@
+   defaultPreload: "intent",
+   scrollRestoration: true,
+   defaultPendingComponent: () => <Loader />,
++  defaultErrorComponent: RouteFailure,
+   context: {},
+ });
+ 
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/annotations.tsx tree/apps/app/src/routes/_app/project/$projectId/annotations.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/annotations.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/routes/_app/project/$projectId/annotations.tsx	2026-12-05 02:39:25
+@@ -25,6 +25,8 @@
+ } from "@/lib/annotations";
+ import { ApiError, type CountedPage, api } from "@/lib/api";
+ import { oneOf } from "@/lib/insights";
++import { FailureAlert } from "@/components/failure-alert";
++import { failureOf, kept } from "@/lib/failure";
+ 
+ const SCOPES = [
+   ["all", "Every scope"],
+@@ -64,15 +66,17 @@
+     };
+   },
+   loaderDeps: ({ search }) => search,
+-  loader: async ({ params, deps }) => ({
+-    first: await page(params.projectId, deps, 0),
+-    loadedAt: Date.now(),
+-  }),
++  loader: (context) =>
++    kept(context, async ({ params, deps }) => ({
++      first: await page(params.projectId, deps, 0),
++      loadedAt: Date.now(),
++    })),
+   component: Annotations,
+ });
+ 
+ function Annotations() {
+-  const { first, loadedAt } = Route.useLoaderData();
++  const { data, failure } = Route.useLoaderData();
++  const { first, loadedAt } = data;
+   const search = Route.useSearch();
+   const navigate = useNavigate({ from: Route.fullPath });
+ 
+@@ -89,6 +93,7 @@
+ 
+   return (
+     <div className="grid gap-6">
++      <FailureAlert failure={failure} />
+       <div>
+         <h2 className="text-lg font-semibold">Annotations</h2>
+         <p className="text-sm text-muted-foreground">
+@@ -166,7 +171,7 @@
+       setCount(more.count);
+       setStatus(`${more.results.length} more annotations shown.`);
+     } catch (error) {
+-      setStatus(error instanceof Error ? error.message : "Not loaded. Try again.");
++      setStatus(failureOf(error).message);
+     }
+   }
+ 
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/dashboards/$dashboardId.tsx tree/apps/app/src/routes/_app/project/$projectId/dashboards/$dashboardId.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/dashboards/$dashboardId.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/routes/_app/project/$projectId/dashboards/$dashboardId.tsx	2026-12-05 02:36:44
+@@ -2,20 +2,24 @@
+ import { Label } from "@oxtrail/ui/components/label";
+ import { NativeSelect, NativeSelectOption } from "@oxtrail/ui/components/native-select";
+ import { Link, createFileRoute, useNavigate, useRouter } from "@tanstack/react-router";
++import { useState } from "react";
+ 
+ import { AnnotationsPlace } from "@/components/annotations";
++import { FailureAlert } from "@/components/failure-alert";
+ import { InsightResult } from "@/components/insight-result";
+-import { api } from "@/lib/api";
++import { type Insight, api } from "@/lib/api";
++import { insightFailure, kept } from "@/lib/failure";
+ import { RANGES, describeQuery } from "@/lib/insights";
+ 
+ export const Route = createFileRoute("/_app/project/$projectId/dashboards/$dashboardId")({
+   head: () => ({ meta: [{ title: "Dashboard · Oxtrail" }] }),
+-  loader: ({ params }) => api.dashboard(params.projectId, params.dashboardId),
++  loader: (context) =>
++    kept(context, ({ params }) => api.dashboard(params.projectId, params.dashboardId)),
+   component: DashboardPage,
+ });
+ 
+ function DashboardPage() {
+-  const dashboard = Route.useLoaderData();
++  const { data: dashboard, failure } = Route.useLoaderData();
+   const { projectId } = Route.useParams();
+   const router = useRouter();
+   const navigate = useNavigate();
+@@ -40,6 +44,15 @@
+   }
+ 
+   const tiles = dashboard.tiles ?? [];
++  // Each tile's last answer, kept on screen while a later read of it fails.
++  const [answers, setAnswers] = useState<Record<number, Insight>>({});
++  const fresh = tiles.filter(
++    (tile) =>
++      tile.insight && !tile.insight.query_status?.error && answers[tile.id] !== tile.insight,
++  );
++  if (fresh.length > 0) {
++    setAnswers({ ...answers, ...Object.fromEntries(fresh.map((tile) => [tile.id, tile.insight])) });
++  }
+ 
+   return (
+     <div className="grid gap-6">
+@@ -73,6 +86,8 @@
+         </div>
+       </div>
+ 
++      <FailureAlert failure={failure} />
++
+       {tiles.length === 0 ? (
+         <p className="text-sm text-muted-foreground">
+           Nothing here yet. Save an insight onto this dashboard from{" "}
+@@ -101,6 +116,8 @@
+             const insight = tile.insight;
+             if (!insight) return null;
+             const title = insight.name ?? insight.derived_name ?? describeQuery(insight.query);
++            const refused = insightFailure(insight.query_status);
++            const shown = refused ? answers[tile.id] : insight;
+             return (
+               <section
+                 key={tile.id}
+@@ -121,15 +138,12 @@
+                     Remove<span className="sr-only"> {title}</span>
+                   </Button>
+                 </div>
+-                {insight.query_status?.error ? (
+-                  <p role="alert" className="text-sm text-destructive">
+-                    {insight.query_status.error_message}
+-                  </p>
+-                ) : (
++                <FailureAlert failure={refused} />
++                {shown ? (
+                   <AnnotationsPlace place={{ insightId: insight.id, dashboardId: dashboard.id }}>
+-                    <InsightResult query={insight.query} result={insight.result} label={title} />
++                    <InsightResult query={shown.query} result={shown.result} label={title} />
+                   </AnnotationsPlace>
+-                )}
++                ) : null}
+               </section>
+             );
+           })}
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/dashboards/index.tsx tree/apps/app/src/routes/_app/project/$projectId/dashboards/index.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/dashboards/index.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/routes/_app/project/$projectId/dashboards/index.tsx	2026-12-05 02:38:56
+@@ -4,15 +4,18 @@
+ import { Field, text, useAuthSubmit } from "@/components/auth-form";
+ import { api } from "@/lib/api";
+ import { formatTime } from "@/lib/format";
++import { FailureAlert } from "@/components/failure-alert";
++import { kept } from "@/lib/failure";
+ 
+ export const Route = createFileRoute("/_app/project/$projectId/dashboards/")({
+   head: () => ({ meta: [{ title: "Dashboards · Oxtrail" }] }),
+-  loader: async ({ params }) => (await api.dashboards(params.projectId)).results,
++  loader: (context) =>
++    kept(context, async ({ params }) => (await api.dashboards(params.projectId)).results),
+   component: Dashboards,
+ });
+ 
+ function Dashboards() {
+-  const dashboards = Route.useLoaderData();
++  const { data: dashboards, failure } = Route.useLoaderData();
+   const { projectId } = Route.useParams();
+   const navigate = useNavigate();
+   let created = 0;
+@@ -30,6 +33,7 @@
+ 
+   return (
+     <div className="grid gap-8">
++      <FailureAlert failure={failure} />
+       {dashboards.length === 0 ? (
+         <p className="text-sm text-muted-foreground">
+           No dashboards yet. A dashboard gathers saved insights and notes on one page.
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/errors/$issueId.tsx tree/apps/app/src/routes/_app/project/$projectId/errors/$issueId.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/errors/$issueId.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/routes/_app/project/$projectId/errors/$issueId.tsx	2026-12-05 02:38:56
+@@ -8,6 +8,8 @@
+ import { oneOf } from "@/lib/insights";
+ 
+ import { ERROR_RANGES } from "./index";
++import { FailureAlert } from "@/components/failure-alert";
++import { kept } from "@/lib/failure";
+ 
+ /** A frame as the SDK sent it. */
+ type RawFrame = {
+@@ -60,33 +62,34 @@
+     range: oneOf(ERROR_RANGES, search.range, "-7d"),
+   }),
+   loaderDeps: ({ search }) => search,
+-  loader: async ({ params, deps }) => {
+-    const [issue, events, users, fingerprints] = await Promise.all([
+-      api.issue(params.projectId, params.issueId, deps.range),
+-      api.issueEvents(params.projectId, params.issueId, deps.range),
+-      api.users(),
+-      api.issueFingerprints(params.projectId, params.issueId),
+-    ]);
+-    const latest = events.results[0] ?? null;
+-    const rawIds = resolvedFrames(latest?.properties.$exception_list)
+-      .filter((frame) => frame.resolved && frame.raw_id)
+-      .map((frame) => frame.raw_id as string);
+-    const records =
+-      rawIds.length > 0
+-        ? (await api.stackFrames(params.projectId, [...new Set(rawIds)])).results
+-        : [];
+-    const contexts: Record<string, FrameContext> = {};
+-    for (const record of records) {
+-      if (record.context) contexts[record.raw_id] = record.context;
+-    }
+-    return {
+-      issue,
+-      latest,
+-      contexts,
+-      users: users.results,
+-      fingerprints: fingerprints.results,
+-    };
+-  },
++  loader: (context) =>
++    kept(context, async ({ params, deps }) => {
++      const [issue, events, users, fingerprints] = await Promise.all([
++        api.issue(params.projectId, params.issueId, deps.range),
++        api.issueEvents(params.projectId, params.issueId, deps.range),
++        api.users(),
++        api.issueFingerprints(params.projectId, params.issueId),
++      ]);
++      const latest = events.results[0] ?? null;
++      const rawIds = resolvedFrames(latest?.properties.$exception_list)
++        .filter((frame) => frame.resolved && frame.raw_id)
++        .map((frame) => frame.raw_id as string);
++      const records =
++        rawIds.length > 0
++          ? (await api.stackFrames(params.projectId, [...new Set(rawIds)])).results
++          : [];
++      const contexts: Record<string, FrameContext> = {};
++      for (const record of records) {
++        if (record.context) contexts[record.raw_id] = record.context;
++      }
++      return {
++        issue,
++        latest,
++        contexts,
++        users: users.results,
++        fingerprints: fingerprints.results,
++      };
++    }),
+   component: IssuePage,
+ });
+ 
+@@ -132,7 +135,8 @@
+ }
+ 
+ function IssuePage() {
+-  const { issue, latest, contexts, users, fingerprints } = Route.useLoaderData();
++  const { data, failure } = Route.useLoaderData();
++  const { issue, latest, contexts, users, fingerprints } = data;
+   const { projectId } = Route.useParams();
+   const router = useRouter();
+ 
+@@ -156,6 +160,7 @@
+ 
+   return (
+     <article className="grid grid-cols-[minmax(0,1fr)] gap-6">
++      <FailureAlert failure={failure} />
+       <div className="flex flex-wrap items-start justify-between gap-4">
+         <div className="min-w-0">
+           <h2 className="text-lg font-semibold">{issue.name ?? "Error"}</h2>
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/errors/index.tsx tree/apps/app/src/routes/_app/project/$projectId/errors/index.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/errors/index.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/routes/_app/project/$projectId/errors/index.tsx	2026-12-05 02:38:56
+@@ -9,6 +9,8 @@
+ import { type User, api } from "@/lib/api";
+ import { formatTime } from "@/lib/format";
+ import { oneOf } from "@/lib/insights";
++import { FailureAlert } from "@/components/failure-alert";
++import { kept } from "@/lib/failure";
+ 
+ export const STATUSES = [
+   ["active", "Active"],
+@@ -37,19 +39,20 @@
+     assignee: typeof search.assignee === "string" && search.assignee ? search.assignee : undefined,
+   }),
+   loaderDeps: ({ search }) => search,
+-  loader: async ({ params, deps }) => {
+-    const [issues, users] = await Promise.all([
+-      api.issues(params.projectId, {
+-        status: deps.status,
+-        dateRange: { date_from: deps.range },
+-        orderBy: "last_seen",
+-        limit: 100,
+-        assignee: deps.assignee ? { type: "user", id: deps.assignee } : undefined,
+-      }),
+-      api.users(),
+-    ]);
+-    return { results: issues.results, users: users.results };
+-  },
++  loader: (context) =>
++    kept(context, async ({ params, deps }) => {
++      const [issues, users] = await Promise.all([
++        api.issues(params.projectId, {
++          status: deps.status,
++          dateRange: { date_from: deps.range },
++          orderBy: "last_seen",
++          limit: 100,
++          assignee: deps.assignee ? { type: "user", id: deps.assignee } : undefined,
++        }),
++        api.users(),
++      ]);
++      return { results: issues.results, users: users.results };
++    }),
+   component: Errors,
+ });
+ 
+@@ -62,7 +65,8 @@
+ const numberFormat = new Intl.NumberFormat();
+ 
+ function Errors() {
+-  const { results, users } = Route.useLoaderData();
++  const { data, failure } = Route.useLoaderData();
++  const { results, users } = data;
+   const search = Route.useSearch();
+   const { projectId } = Route.useParams();
+   const navigate = useNavigate({ from: Route.fullPath });
+@@ -83,6 +87,7 @@
+ 
+   return (
+     <div className="grid gap-6">
++      <FailureAlert failure={failure} />
+       <div className="flex flex-wrap items-end gap-3">
+         <div className="grid gap-1">
+           <Label htmlFor="status">Status</Label>
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/events.tsx tree/apps/app/src/routes/_app/project/$projectId/events.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/events.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/routes/_app/project/$projectId/events.tsx	2026-12-05 02:43:49
+@@ -5,7 +5,9 @@
+ import type { FormEvent } from "react";
+ 
+ import { EventsTable } from "@/components/events-table";
++import { FailureAlert } from "@/components/failure-alert";
+ import { api } from "@/lib/api";
++import { kept } from "@/lib/failure";
+ 
+ export const Route = createFileRoute("/_app/project/$projectId/events")({
+   head: () => ({ meta: [{ title: "Events · Oxtrail" }] }),
+@@ -13,12 +15,13 @@
+     event: typeof search.event === "string" && search.event ? search.event : undefined,
+   }),
+   loaderDeps: ({ search }) => ({ event: search.event }),
+-  loader: ({ params, deps }) => api.events(params.projectId, { event: deps.event }),
++  loader: (context) =>
++    kept(context, ({ params, deps }) => api.events(params.projectId, { event: deps.event })),
+   component: Events,
+ });
+ 
+ function Events() {
+-  const first = Route.useLoaderData();
++  const { data: first, failure } = Route.useLoaderData();
+   const { event } = Route.useSearch();
+   const { projectId } = Route.useParams();
+   const navigate = useNavigate({ from: Route.fullPath });
+@@ -46,7 +49,9 @@
+           Filter
+         </Button>
+       </form>
+-      <EventsTable key={event ?? ""} projectId={projectId} first={first} />
++      <FailureAlert failure={failure} />
++      {/* The rows kept while busy answer an earlier filter: a fresh answer starts the table again. */}
++      <EventsTable key={failure ? "kept" : (event ?? "")} projectId={projectId} first={first} />
+     </div>
+   );
+ }
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/flags/$flagId/index.tsx tree/apps/app/src/routes/_app/project/$projectId/flags/$flagId/index.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/flags/$flagId/index.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/routes/_app/project/$projectId/flags/$flagId/index.tsx	2026-12-05 02:38:56
+@@ -10,27 +10,30 @@
+ import { ApiError, type FeatureFlag, type GroupType, api } from "@/lib/api";
+ import { formatTime } from "@/lib/format";
+ import { filterInWords, kindOf, rolloutInWords, snippets, who } from "@/lib/flags";
++import { FailureAlert } from "@/components/failure-alert";
++import { kept } from "@/lib/failure";
+ 
+ const project = getRouteApi("/_app/project/$projectId");
+ 
+ export const Route = createFileRoute("/_app/project/$projectId/flags/$flagId/")({
+   head: () => ({ meta: [{ title: "Feature flag · Oxtrail" }] }),
+-  loader: async ({ params }) => {
+-    const [flag, groupTypes] = await Promise.all([
+-      api.featureFlag(params.projectId, params.flagId),
+-      api.groupTypes(params.projectId),
+-    ]);
+-    const readsFlags = (flag.filters.groups ?? []).some((group) =>
+-      (group.properties ?? []).some((filter) => filter.type === "flag"),
+-    );
+-    const [dependents, others] = await Promise.all([
+-      flag.deleted ? [] : api.dependentFlags(params.projectId, flag.id),
+-      readsFlags
+-        ? api.featureFlags(params.projectId, { limit: "1000" }).then((page) => page.results)
+-        : [],
+-    ]);
+-    return { flag, groupTypes, dependents, others };
+-  },
++  loader: (context) =>
++    kept(context, async ({ params }) => {
++      const [flag, groupTypes] = await Promise.all([
++        api.featureFlag(params.projectId, params.flagId),
++        api.groupTypes(params.projectId),
++      ]);
++      const readsFlags = (flag.filters.groups ?? []).some((group) =>
++        (group.properties ?? []).some((filter) => filter.type === "flag"),
++      );
++      const [dependents, others] = await Promise.all([
++        flag.deleted ? [] : api.dependentFlags(params.projectId, flag.id),
++        readsFlags
++          ? api.featureFlags(params.projectId, { limit: "1000" }).then((page) => page.results)
++          : [],
++      ]);
++      return { flag, groupTypes, dependents, others };
++    }),
+   component: FlagPage,
+ });
+ 
+@@ -46,13 +49,15 @@
+ }
+ 
+ function FlagPage() {
+-  const { flag, groupTypes, dependents, others } = Route.useLoaderData();
++  const { data, failure } = Route.useLoaderData();
++  const { flag, groupTypes, dependents, others } = data;
+   const { projectId } = Route.useParams();
+   const kind = kindOf(flag);
+   const keyOf = (id: string) => others.find((other) => String(other.id) === id)?.key;
+ 
+   return (
+     <article className="grid grid-cols-[minmax(0,1fr)] gap-8">
++      <FailureAlert failure={failure} />
+       <div className="flex flex-wrap items-start justify-between gap-4">
+         <div className="min-w-0">
+           <p className="text-sm">
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/flags/index.tsx tree/apps/app/src/routes/_app/project/$projectId/flags/index.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/flags/index.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/routes/_app/project/$projectId/flags/index.tsx	2026-12-05 02:38:56
+@@ -25,6 +25,8 @@
+ import { formatTime } from "@/lib/format";
+ import { rolloutInWords } from "@/lib/flags";
+ import { oneOf } from "@/lib/insights";
++import { FailureAlert } from "@/components/failure-alert";
++import { kept } from "@/lib/failure";
+ 
+ const STATUSES = [
+   ["all", "All but archived"],
+@@ -84,20 +86,22 @@
+     search: typeof search.search === "string" && search.search ? search.search : undefined,
+   }),
+   loaderDeps: ({ search }) => search,
+-  loader: async ({ params, deps }) => {
+-    const [first, groupTypes] = await Promise.all([
+-      page(params.projectId, deps, 0),
+-      api.groupTypes(params.projectId),
+-    ]);
+-    return { first, groupTypes, loadedAt: Date.now() };
+-  },
++  loader: (context) =>
++    kept(context, async ({ params, deps }) => {
++      const [first, groupTypes] = await Promise.all([
++        page(params.projectId, deps, 0),
++        api.groupTypes(params.projectId),
++      ]);
++      return { first, groupTypes, loadedAt: Date.now() };
++    }),
+   component: Flags,
+ });
+ 
+ const numberFormat = new Intl.NumberFormat();
+ 
+ function Flags() {
+-  const { first, groupTypes, loadedAt } = Route.useLoaderData();
++  const { data, failure } = Route.useLoaderData();
++  const { first, groupTypes, loadedAt } = data;
+   const search = Route.useSearch();
+   const { projectId } = Route.useParams();
+   const navigate = useNavigate({ from: Route.fullPath });
+@@ -116,6 +120,7 @@
+   const filtered = Object.values(search).some((value) => value !== undefined);
+   return (
+     <div className="grid gap-6">
++      <FailureAlert failure={failure} />
+       <div className="flex flex-wrap items-end justify-between gap-3">
+         <div className="flex flex-wrap items-end gap-3">
+           <div className="grid gap-1">
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/groups/$groupTypeIndex/$groupKey.tsx tree/apps/app/src/routes/_app/project/$projectId/groups/$groupTypeIndex/$groupKey.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/groups/$groupTypeIndex/$groupKey.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/routes/_app/project/$projectId/groups/$groupTypeIndex/$groupKey.tsx	2026-12-05 02:38:56
+@@ -8,6 +8,8 @@
+ import { formatTime } from "@/lib/format";
+ import { plural } from "@/lib/groups";
+ import { oneOf } from "@/lib/insights";
++import { FailureAlert } from "@/components/failure-alert";
++import { kept } from "@/lib/failure";
+ 
+ /** The windows the group's events are listed in; the first is PostHog's default. */
+ const RANGES = [
+@@ -35,30 +37,33 @@
+     return range === "-24h" ? {} : { range };
+   },
+   loaderDeps: ({ search }) => search,
+-  loader: async ({ params, deps }) => {
+-    const index = Number(params.groupTypeIndex);
+-    if (!Number.isInteger(index)) throw notFound();
+-    const filter = [
+-      { key: `$group_${index}`, value: params.groupKey, operator: "exact", type: "event" },
+-    ];
+-    const after = new Date(Date.now() - SPAN_MS[deps.range ?? "-24h"]).toISOString();
+-    const [types, group, events] = await Promise.all([
+-      api.groupTypes(params.projectId),
+-      api.group(params.projectId, index, params.groupKey),
+-      api.events(params.projectId, { properties: JSON.stringify(filter), after }),
+-    ]);
+-    return { type: types.find((item) => item.group_type_index === index), group, events };
+-  },
++  loader: (context) =>
++    kept(context, async ({ params, deps }) => {
++      const index = Number(params.groupTypeIndex);
++      if (!Number.isInteger(index)) throw notFound();
++      const filter = [
++        { key: `$group_${index}`, value: params.groupKey, operator: "exact", type: "event" },
++      ];
++      const after = new Date(Date.now() - SPAN_MS[deps.range ?? "-24h"]).toISOString();
++      const [types, group, events] = await Promise.all([
++        api.groupTypes(params.projectId),
++        api.group(params.projectId, index, params.groupKey),
++        api.events(params.projectId, { properties: JSON.stringify(filter), after }),
++      ]);
++      return { type: types.find((item) => item.group_type_index === index), group, events };
++    }),
+   component: GroupPage,
+ });
+ 
+ function GroupPage() {
+-  const { type, group, events } = Route.useLoaderData();
++  const { data, failure } = Route.useLoaderData();
++  const { type, group, events } = data;
+   const range = Route.useSearch().range ?? "-24h";
+   const { projectId } = Route.useParams();
+   const navigate = useNavigate({ from: Route.fullPath });
+   return (
+     <div className="grid gap-8">
++      <FailureAlert failure={failure} />
+       <section aria-labelledby="group-key">
+         {type ? (
+           <Link
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/groups/index.tsx tree/apps/app/src/routes/_app/project/$projectId/groups/index.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/groups/index.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/routes/_app/project/$projectId/groups/index.tsx	2026-12-05 02:43:49
+@@ -8,6 +8,8 @@
+ import { type Group, type GroupType, type Page, api } from "@/lib/api";
+ import { formatTime, formatValue } from "@/lib/format";
+ import { plural } from "@/lib/groups";
++import { FailureAlert } from "@/components/failure-alert";
++import { kept, useFailure } from "@/lib/failure";
+ 
+ type GroupsSearch = { type?: number; search?: string };
+ 
+@@ -19,22 +21,24 @@
+     search: typeof search.search === "string" && search.search ? search.search : undefined,
+   }),
+   loaderDeps: ({ search }) => search,
+-  loader: async ({ params, deps }) => {
+-    const types = await api.groupTypes(params.projectId);
+-    const type = types.find((item) => item.group_type_index === deps.type) ?? types[0];
+-    const groups = type
+-      ? await api.groups(params.projectId, {
+-          group_type_index: type.group_type_index,
+-          search: deps.search,
+-        })
+-      : null;
+-    return { types, type, groups };
+-  },
++  loader: (context) =>
++    kept(context, async ({ params, deps }) => {
++      const types = await api.groupTypes(params.projectId);
++      const type = types.find((item) => item.group_type_index === deps.type) ?? types[0];
++      const groups = type
++        ? await api.groups(params.projectId, {
++            group_type_index: type.group_type_index,
++            search: deps.search,
++          })
++        : null;
++      return { types, type, groups };
++    }),
+   component: Groups,
+ });
+ 
+ function Groups() {
+-  const { types, type, groups } = Route.useLoaderData();
++  const { data, failure } = Route.useLoaderData();
++  const { types, type, groups } = data;
+   const { search } = Route.useSearch();
+   const { projectId } = Route.useParams();
+   const navigate = useNavigate({ from: Route.fullPath });
+@@ -65,6 +69,7 @@
+ 
+   return (
+     <div className="grid gap-6">
++      <FailureAlert failure={failure} />
+       <nav aria-label="Group types" className="flex flex-wrap gap-2">
+         {types.map((item) => {
+           const current = item.group_type_index === type.group_type_index;
+@@ -91,7 +96,12 @@
+           Search
+         </Button>
+       </form>
+-      <GroupList key={`${type.group_type_index}:${search ?? ""}`} type={type} first={groups} />
++      {/* The rows kept while busy answer an earlier search: a fresh answer starts the list again. */}
++      <GroupList
++        key={failure ? "kept" : `${type.group_type_index}:${search ?? ""}`}
++        type={type}
++        first={groups}
++      />
+     </div>
+   );
+ }
+@@ -101,6 +111,7 @@
+   const [rows, setRows] = useState(first.results);
+   const [next, setNext] = useState(first.next);
+   const [loading, setLoading] = useState(false);
++  const { failure, attempt } = useFailure();
+ 
+   async function loadMore() {
+     if (!next || loading) return;
+@@ -169,12 +180,13 @@
+         <Button
+           variant="outline"
+           className="justify-self-start"
+-          onClick={loadMore}
++          onClick={() => void attempt(loadMore)}
+           aria-disabled={loading}
+         >
+           {loading ? "Loading…" : "Load more"}
+         </Button>
+       ) : null}
++      <FailureAlert failure={failure} onRetry={() => void attempt(loadMore)} />
+     </div>
+   );
+ }
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/insights/$shortId.tsx tree/apps/app/src/routes/_app/project/$projectId/insights/$shortId.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/insights/$shortId.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/routes/_app/project/$projectId/insights/$shortId.tsx	2026-12-05 02:36:59
+@@ -5,24 +5,32 @@
+ import { useState } from "react";
+ 
+ import { AnnotationsPlace } from "@/components/annotations";
++import { FailureAlert } from "@/components/failure-alert";
+ import { InsightResult } from "@/components/insight-result";
+ import { api } from "@/lib/api";
++import { insightFailure, kept } from "@/lib/failure";
+ import { KIND_NAMES, describeQuery, kindOf } from "@/lib/insights";
+ 
+ export const Route = createFileRoute("/_app/project/$projectId/insights/$shortId")({
+   head: () => ({ meta: [{ title: "Insight · Oxtrail" }] }),
+-  loader: async ({ params }) => {
+-    const [insight, dashboards] = await Promise.all([
+-      api.insight(params.projectId, params.shortId),
+-      api.dashboards(params.projectId),
+-    ]);
+-    return { insight, dashboards: dashboards.results };
+-  },
++  loader: (context) =>
++    kept(context, async ({ params }) => {
++      const [insight, dashboards] = await Promise.all([
++        api.insight(params.projectId, params.shortId),
++        api.dashboards(params.projectId),
++      ]);
++      return { insight, dashboards: dashboards.results };
++    }),
+   component: InsightPage,
+ });
+ 
+ function InsightPage() {
+-  const { insight, dashboards } = Route.useLoaderData();
++  const { data, failure: unread } = Route.useLoaderData();
++  const { insight, dashboards } = data;
++  const failure = unread ?? insightFailure(insight.query_status);
++  // The last answer, kept on screen while a later read of it fails.
++  const [shown, setShown] = useState(failure ? null : insight);
++  if (!failure && insight !== shown) setShown(insight);
+   const { projectId } = Route.useParams();
+   const router = useRouter();
+   const navigate = useNavigate();
+@@ -65,22 +73,16 @@
+           Delete insight
+         </Button>
+       </div>
+-      {insight.query_status?.error ? (
+-        <p
+-          role="alert"
+-          className="rounded-lg border border-destructive p-3 text-sm text-destructive"
+-        >
+-          {insight.query_status.error_message}
+-        </p>
+-      ) : (
++      <FailureAlert failure={failure} />
++      {shown ? (
+         <section className="rounded-lg border p-4" aria-label={name}>
+           <AnnotationsPlace
+             place={{ insightId: insight.id, insightDashboards: insight.dashboards }}
+           >
+-            <InsightResult query={insight.query} result={insight.result} label={name} />
++            <InsightResult query={shown.query} result={shown.result} label={name} />
+           </AnnotationsPlace>
+         </section>
+-      )}
++      ) : null}
+       {others.length > 0 ? (
+         <div className="flex flex-wrap items-end gap-3">
+           <div className="grid gap-1">
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/insights/funnels.tsx tree/apps/app/src/routes/_app/project/$projectId/insights/funnels.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/insights/funnels.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/routes/_app/project/$projectId/insights/funnels.tsx	2026-12-05 02:34:37
+@@ -2,10 +2,13 @@
+ import { Label } from "@oxtrail/ui/components/label";
+ import { NativeSelect, NativeSelectOption } from "@oxtrail/ui/components/native-select";
+ import { createFileRoute, useNavigate } from "@tanstack/react-router";
++import { useState } from "react";
+ 
++import { FailureAlert } from "@/components/failure-alert";
+ import { FunnelResult } from "@/components/insight-result";
+ import { SaveInsight } from "@/components/save-insight";
+-import { ApiError, type FunnelStep, api } from "@/lib/api";
++import { type FunnelStep, api } from "@/lib/api";
++import { answerOf, lastAnswerNote } from "@/lib/failure";
+ import { type DateRange, RANGES, oneOf, rangeLabel } from "@/lib/insights";
+ import { propertyName } from "@/lib/property-names";
+ 
+@@ -59,24 +62,17 @@
+       api.propertyDefinitions(params.projectId, "event"),
+       api.dashboards(params.projectId),
+     ]);
+-    let steps: FunnelStep[] | FunnelStep[][] | null = null;
+-    let error: string | null = null;
+-    try {
+-      const answer = await api.query<{ results: FunnelStep[] | FunnelStep[][] }>(
+-        params.projectId,
+-        funnelQuery(deps),
+-      );
+-      steps = answer.results;
+-    } catch (failure) {
+-      if (!(failure instanceof ApiError) || failure.status !== 400) throw failure;
+-      error = failure.message;
+-    }
++    const { answer: steps, failure } = await answerOf(
++      api
++        .query<{ results: FunnelStep[] | FunnelStep[][] }>(params.projectId, funnelQuery(deps))
++        .then((answer) => answer.results),
++    );
+     return {
+       events: events.results.map((item) => item.name),
+       properties: properties.results.map((item) => item.name),
+       dashboards: dashboards.results,
+       steps,
+-      error,
++      failure,
+     };
+   },
+   component: Funnels,
+@@ -106,8 +102,12 @@
+ }
+ 
+ function Funnels() {
+-  const { events, properties, dashboards, steps, error } = Route.useLoaderData();
++  const { events, properties, dashboards, steps, failure } = Route.useLoaderData();
+   const search = Route.useSearch();
++  const answeredSearch = Route.useLoaderDeps();
++  // The last answer and what it answered, kept on screen while a later query fails.
++  const [shown, setShown] = useState(steps ? { steps, search: answeredSearch } : null);
++  if (steps && steps !== shown?.steps) setShown({ steps, search: answeredSearch });
+   const { projectId } = Route.useParams();
+   const navigate = useNavigate({ from: Route.fullPath });
+ 
+@@ -129,7 +129,7 @@
+     }));
+   }
+ 
+-  const label = search.steps.map((step) => step || "Any event").join(" → ");
++  const label = (shown?.search ?? search).steps.map((step) => step || "Any event").join(" → ");
+ 
+   return (
+     <div className="grid gap-6">
+@@ -243,28 +243,24 @@
+         </div>
+       </div>
+ 
+-      {error ? (
+-        <p
+-          role="alert"
+-          className="rounded-lg border border-destructive p-3 text-sm text-destructive"
+-        >
+-          {error}
+-        </p>
+-      ) : null}
++      <FailureAlert failure={failure} />
+ 
+-      {steps ? (
++      {shown ? (
+         <section aria-labelledby="funnel-heading" className="grid gap-3 rounded-lg border p-4">
+           <div>
+             <h2 id="funnel-heading" className="font-medium">
+               {label}
+             </h2>
+             <p className="text-sm text-muted-foreground">
+-              {rangeLabel(search.range)}, within{" "}
+-              {WINDOWS.find(([value]) => value === search.window)?.[1]}
+-              {search.breakdown ? `, by ${propertyName(search.breakdown)}` : ""}
++              {rangeLabel(shown.search.range)}, within{" "}
++              {WINDOWS.find(([value]) => value === shown.search.window)?.[1]}
++              {shown.search.breakdown ? `, by ${propertyName(shown.search.breakdown)}` : ""}
+             </p>
++            {steps ? null : (
++              <p className="text-sm text-muted-foreground">{lastAnswerNote(failure)}</p>
++            )}
+           </div>
+-          <FunnelResult steps={steps} label="Funnel" />
++          <FunnelResult steps={shown.steps} label="Funnel" />
+         </section>
+       ) : null}
+ 
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/insights/lifecycle.tsx tree/apps/app/src/routes/_app/project/$projectId/insights/lifecycle.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/insights/lifecycle.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/routes/_app/project/$projectId/insights/lifecycle.tsx	2026-12-05 02:35:18
+@@ -5,10 +5,12 @@
+ import { Link, createFileRoute, useNavigate } from "@tanstack/react-router";
+ import { useState } from "react";
+ 
++import { FailureAlert } from "@/components/failure-alert";
+ import { LifecycleResult } from "@/components/insight-result";
+ import { Refusal } from "@/components/refusal";
+ import { SaveInsight } from "@/components/save-insight";
+-import { ApiError, type LifecycleRow, api } from "@/lib/api";
++import { type LifecycleRow, api } from "@/lib/api";
++import { answerOf, lastAnswerNote } from "@/lib/failure";
+ import { type DateRange, RANGES, describeQuery, oneOf, rangeLabel } from "@/lib/insights";
+ import {
+   type LifecycleSearch,
+@@ -29,21 +31,16 @@
+       api.eventDefinitions(params.projectId),
+       api.dashboards(params.projectId),
+     ]);
+-    let rows: LifecycleRow[] | null = null;
+-    let error: string | null = null;
+-    try {
+-      rows = (
+-        await api.query<{ results: LifecycleRow[] }>(params.projectId, buildLifecycleQuery(deps))
+-      ).results;
+-    } catch (failure) {
+-      if (!(failure instanceof ApiError) || failure.status !== 400) throw failure;
+-      error = failure.message;
+-    }
++    const { answer: rows, failure } = await answerOf(
++      api
++        .query<{ results: LifecycleRow[] }>(params.projectId, buildLifecycleQuery(deps))
++        .then((answer) => answer.results),
++    );
+     return {
+       events: events.results.map((item) => item.name),
+       dashboards: dashboards.results,
+       rows,
+-      error,
++      failure,
+     };
+   },
+   component: Lifecycle,
+@@ -52,7 +49,8 @@
+ type Field = "event" | "range" | "interval";
+ 
+ function Lifecycle() {
+-  const { events, dashboards, rows, error } = Route.useLoaderData();
++  const { events, dashboards, rows, failure } = Route.useLoaderData();
++  const error = failure && !failure.busy ? failure.message : null;
+   const search = Route.useSearch();
+   const answeredSearch = Route.useLoaderDeps();
+   const { projectId } = Route.useParams();
+@@ -180,6 +178,8 @@
+         </fieldset>
+       </div>
+ 
++      <FailureAlert failure={failure?.busy ? failure : null} />
++
+       {shown && shownQuery ? (
+         <section aria-labelledby="chart-heading" className="grid gap-3 rounded-lg border p-4">
+           <div>
+@@ -193,9 +193,7 @@
+               {shown.search.interval} away.
+             </p>
+             {rows ? null : (
+-              <p className="text-sm text-muted-foreground">
+-                The last answer, until the query above is fixed.
+-              </p>
++              <p className="text-sm text-muted-foreground">{lastAnswerNote(failure)}</p>
+             )}
+           </div>
+           <LifecycleResult
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/insights/retention.tsx tree/apps/app/src/routes/_app/project/$projectId/insights/retention.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/insights/retention.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/routes/_app/project/$projectId/insights/retention.tsx	2026-12-05 02:35:02
+@@ -1,10 +1,13 @@
+ import { Label } from "@oxtrail/ui/components/label";
+ import { NativeSelect, NativeSelectOption } from "@oxtrail/ui/components/native-select";
+ import { createFileRoute, useNavigate } from "@tanstack/react-router";
++import { useState } from "react";
+ 
++import { FailureAlert } from "@/components/failure-alert";
+ import { RetentionResult } from "@/components/insight-result";
+ import { SaveInsight } from "@/components/save-insight";
+-import { ApiError, type RetentionRow, api } from "@/lib/api";
++import { type RetentionRow, api } from "@/lib/api";
++import { answerOf, lastAnswerNote } from "@/lib/failure";
+ import { oneOf } from "@/lib/insights";
+ 
+ const PERIODS = [
+@@ -44,20 +47,16 @@
+       api.eventDefinitions(params.projectId),
+       api.dashboards(params.projectId),
+     ]);
+-    let rows: RetentionRow[] | null = null;
+-    let error: string | null = null;
+-    try {
+-      rows = (await api.query<{ results: RetentionRow[] }>(params.projectId, retentionQuery(deps)))
+-        .results;
+-    } catch (failure) {
+-      if (!(failure instanceof ApiError) || failure.status !== 400) throw failure;
+-      error = failure.message;
+-    }
++    const { answer: rows, failure } = await answerOf(
++      api
++        .query<{ results: RetentionRow[] }>(params.projectId, retentionQuery(deps))
++        .then((answer) => answer.results),
++    );
+     return {
+       events: events.results.map((item) => item.name),
+       dashboards: dashboards.results,
+       rows,
+-      error,
++      failure,
+     };
+   },
+   component: Retention,
+@@ -77,8 +76,12 @@
+ }
+ 
+ function Retention() {
+-  const { events, dashboards, rows, error } = Route.useLoaderData();
++  const { events, dashboards, rows, failure } = Route.useLoaderData();
+   const search = Route.useSearch();
++  const answeredSearch = Route.useLoaderDeps();
++  // The last answer and what it answered, kept on screen while a later query fails.
++  const [shown, setShown] = useState(rows ? { rows, search: answeredSearch } : null);
++  if (rows && rows !== shown?.rows) setShown({ rows, search: answeredSearch });
+   const { projectId } = Route.useParams();
+   const navigate = useNavigate({ from: Route.fullPath });
+ 
+@@ -100,7 +103,7 @@
+         {name}
+       </NativeSelectOption>
+     ));
+-  const unit = search.period.toLowerCase();
++  const unit = (shown?.search ?? search).period.toLowerCase();
+ 
+   return (
+     <div className="grid gap-6">
+@@ -178,26 +181,22 @@
+         </div>
+       </div>
+ 
+-      {error ? (
+-        <p
+-          role="alert"
+-          className="rounded-lg border border-destructive p-3 text-sm text-destructive"
+-        >
+-          {error}
+-        </p>
+-      ) : null}
++      <FailureAlert failure={failure} />
+ 
+-      {rows ? (
++      {shown ? (
+         <section aria-labelledby="retention-heading" className="grid gap-3 rounded-lg border p-4">
+           <div>
+             <h2 id="retention-heading" className="font-medium">
+-              {search.start || "Any event"}, then {search.back || "any event"}
++              {shown.search.start || "Any event"}, then {shown.search.back || "any event"}
+             </h2>
+             <p className="text-sm text-muted-foreground">
+               The share of each {unit}'s cohort that came back in each later {unit}.
+             </p>
++            {rows ? null : (
++              <p className="text-sm text-muted-foreground">{lastAnswerNote(failure)}</p>
++            )}
+           </div>
+-          <RetentionResult rows={rows} label="Retention" />
++          <RetentionResult rows={shown.rows} label="Retention" />
+         </section>
+       ) : null}
+ 
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/insights/stickiness.tsx tree/apps/app/src/routes/_app/project/$projectId/insights/stickiness.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/insights/stickiness.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/routes/_app/project/$projectId/insights/stickiness.tsx	2026-12-05 02:35:18
+@@ -6,10 +6,12 @@
+ import { Link, createFileRoute, useNavigate } from "@tanstack/react-router";
+ import { type KeyboardEvent, useState } from "react";
+ 
++import { FailureAlert } from "@/components/failure-alert";
+ import { StickinessResult } from "@/components/insight-result";
+ import { Refusal } from "@/components/refusal";
+ import { SaveInsight } from "@/components/save-insight";
+-import { ApiError, type StickinessRow, api } from "@/lib/api";
++import { type StickinessRow, api } from "@/lib/api";
++import { answerOf, lastAnswerNote } from "@/lib/failure";
+ import { RANGES, describeQuery, oneOf, rangeLabel } from "@/lib/insights";
+ import { refusedField } from "@/lib/lifecycle";
+ import {
+@@ -29,21 +31,16 @@
+       api.eventDefinitions(params.projectId),
+       api.dashboards(params.projectId),
+     ]);
+-    let rows: StickinessRow[] | null = null;
+-    let error: string | null = null;
+-    try {
+-      rows = (
+-        await api.query<{ results: StickinessRow[] }>(params.projectId, buildStickinessQuery(deps))
+-      ).results;
+-    } catch (failure) {
+-      if (!(failure instanceof ApiError) || failure.status !== 400) throw failure;
+-      error = failure.message;
+-    }
++    const { answer: rows, failure } = await answerOf(
++      api
++        .query<{ results: StickinessRow[] }>(params.projectId, buildStickinessQuery(deps))
++        .then((answer) => answer.results),
++    );
+     return {
+       events: events.results.map((item) => item.name),
+       dashboards: dashboards.results,
+       rows,
+-      error,
++      failure,
+     };
+   },
+   component: Stickiness,
+@@ -103,7 +100,8 @@
+ }
+ 
+ function Stickiness() {
+-  const { events, dashboards, rows, error } = Route.useLoaderData();
++  const { events, dashboards, rows, failure } = Route.useLoaderData();
++  const error = failure && !failure.busy ? failure.message : null;
+   const search = Route.useSearch();
+   const answeredSearch = Route.useLoaderDeps();
+   const { projectId } = Route.useParams();
+@@ -277,6 +275,8 @@
+         </div>
+       </div>
+ 
++      <FailureAlert failure={failure?.busy ? failure : null} />
++
+       {shown && shownQuery ? (
+         <section aria-labelledby="chart-heading" className="grid gap-3 rounded-lg border p-4">
+           <div>
+@@ -289,9 +289,7 @@
+               {shown.search.compare ? ", against the previous period" : ""}.
+             </p>
+             {rows ? null : (
+-              <p className="text-sm text-muted-foreground">
+-                The last answer, until the query above is fixed.
+-              </p>
++              <p className="text-sm text-muted-foreground">{lastAnswerNote(failure)}</p>
+             )}
+           </div>
+           <StickinessResult rows={shown.rows} label="Stickiness" />
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/insights/trends.tsx tree/apps/app/src/routes/_app/project/$projectId/insights/trends.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/insights/trends.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/routes/_app/project/$projectId/insights/trends.tsx	2026-12-05 02:35:22
+@@ -9,10 +9,12 @@
+ import { type KeyboardEvent, useState } from "react";
+ import { flushSync } from "react-dom";
+ 
++import { FailureAlert } from "@/components/failure-alert";
+ import { TrendsResult } from "@/components/insight-result";
+ import { SaveInsight } from "@/components/save-insight";
+ import { MAX_LINES } from "@/components/trends-chart";
+-import { ApiError, type TrendsResponse, api } from "@/lib/api";
++import { type TrendsResponse, api } from "@/lib/api";
++import { answerOf, lastAnswerNote } from "@/lib/failure";
+ import { plural } from "@/lib/groups";
+ import { propertyName } from "@/lib/property-names";
+ import {
+@@ -51,21 +53,16 @@
+       api.dashboards(params.projectId),
+       api.groupTypes(params.projectId),
+     ]);
+-    let result: TrendsResponse | null = null;
+-    let error: string | null = null;
+-    try {
+-      result = await api.query<TrendsResponse>(params.projectId, trendsQuery(deps));
+-    } catch (failure) {
+-      if (!(failure instanceof ApiError) || failure.status !== 400) throw failure;
+-      error = failure.message;
+-    }
++    const { answer: result, failure } = await answerOf(
++      api.query<TrendsResponse>(params.projectId, trendsQuery(deps)),
++    );
+     return {
+       events: events.results.map((item) => item.name),
+       properties: properties.results.map((item) => item.name),
+       dashboards: dashboards.results,
+       groupTypes,
+       result,
+-      error,
++      failure,
+     };
+   },
+   component: Trends,
+@@ -76,7 +73,8 @@
+ }
+ 
+ function Trends() {
+-  const { events, properties, dashboards, groupTypes, result, error } = Route.useLoaderData();
++  const { events, properties, dashboards, groupTypes, result, failure } = Route.useLoaderData();
++  const error = failure && !failure.busy ? failure.message : null;
+   const search = Route.useSearch();
+   const answeredSearch = Route.useLoaderDeps();
+   const { projectId } = Route.useParams();
+@@ -439,14 +437,7 @@
+         </div>
+       </div>
+ 
+-      {error && refused < 0 ? (
+-        <p
+-          role="alert"
+-          className="rounded-lg border border-destructive p-3 text-sm text-destructive"
+-        >
+-          {error}
+-        </p>
+-      ) : null}
++      {failure && (failure.busy || refused < 0) ? <FailureAlert failure={failure} /> : null}
+ 
+       {shown && shownQuery ? (
+         <section aria-labelledby="chart-heading" className="grid gap-3 rounded-lg border p-4">
+@@ -460,9 +451,7 @@
+               {shown.search.compare ? ", against the previous period" : ""}
+             </p>
+             {result ? null : (
+-              <p className="text-sm text-muted-foreground">
+-                The last answer, until the query above is fixed.
+-              </p>
++              <p className="text-sm text-muted-foreground">{lastAnswerNote(failure)}</p>
+             )}
+           </div>
+           <TrendsResult
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/logs.tsx tree/apps/app/src/routes/_app/project/$projectId/logs.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/logs.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/routes/_app/project/$projectId/logs.tsx	2026-12-05 02:39:09
+@@ -18,6 +18,8 @@
+ import { type LogsPage, api } from "@/lib/api";
+ import { formatTime } from "@/lib/format";
+ import { oneOf } from "@/lib/insights";
++import { FailureAlert } from "@/components/failure-alert";
++import { failureOf, kept, useFailure } from "@/lib/failure";
+ 
+ const RANGES = [
+   ["-15m", "Last 15 minutes"],
+@@ -56,13 +58,14 @@
+     q: typeof search.q === "string" && search.q ? search.q : undefined,
+   }),
+   loaderDeps: ({ search }) => search,
+-  loader: async ({ params, deps }) => {
+-    const [page, services] = await Promise.all([
+-      api.logs(params.projectId, logsQuery(deps)),
+-      api.logServices(params.projectId),
+-    ]);
+-    return { page, services: services.results.map((item) => item.name) };
+-  },
++  loader: (context) =>
++    kept(context, async ({ params, deps }) => {
++      const [page, services] = await Promise.all([
++        api.logs(params.projectId, logsQuery(deps)),
++        api.logServices(params.projectId),
++      ]);
++      return { page, services: services.results.map((item) => item.name) };
++    }),
+   component: Logs,
+ });
+ 
+@@ -84,7 +87,8 @@
+ };
+ 
+ function Logs() {
+-  const { page, services } = Route.useLoaderData();
++  const { data, failure } = Route.useLoaderData();
++  const { page, services } = data;
+   const search = Route.useSearch();
+   const { projectId } = Route.useParams();
+   const navigate = useNavigate({ from: Route.fullPath });
+@@ -94,7 +98,8 @@
+   // A new search stops the tail, as in PostHog.
+   const [liveKey, setLiveKey] = useState<string>();
+   const live = liveKey === key;
+-  const [failure, setFailure] = useState<{ key: string; message: string }>();
++  const [stopped, setStopped] = useState<{ key: string; message: string }>();
++  const { failure: unshown, attempt } = useFailure();
+ 
+   function change(next: (held: Held) => Held) {
+     setState((previous) => ({
+@@ -122,12 +127,12 @@
+     },
+     (error) => {
+       setLiveKey(undefined);
+-      setFailure({ key, message: error instanceof Error ? error.message : String(error) });
++      setStopped({ key, message: failureOf(error).message });
+     },
+   );
+ 
+   function toggleLive() {
+-    setFailure(undefined);
++    setStopped(undefined);
+     setLiveKey(live ? undefined : key);
+   }
+ 
+@@ -159,6 +164,7 @@
+ 
+   return (
+     <div className="grid gap-6">
++      <FailureAlert failure={failure} />
+       <div className="flex flex-wrap items-end gap-3">
+         <div className="grid gap-1">
+           <Label htmlFor="logs-range">Time</Label>
+@@ -218,9 +224,9 @@
+         <LiveTailButton running={live} onClick={toggleLive} />
+       </div>
+       {live ? <LiveStatus /> : null}
+-      {failure?.key === key ? (
++      {stopped?.key === key ? (
+         <p role="alert" className="text-sm text-destructive">
+-          Live tail stopped: {failure.message}
++          Live tail stopped: {stopped.message}
+         </p>
+       ) : null}
+ 
+@@ -276,11 +282,12 @@
+       )}
+       {current.cursor ? (
+         <div>
+-          <Button variant="outline" onClick={() => void loadMore()}>
++          <Button variant="outline" onClick={() => void attempt(loadMore)}>
+             Load more
+           </Button>
+         </div>
+       ) : null}
++      <FailureAlert failure={unshown} onRetry={() => void attempt(loadMore)} />
+     </div>
+   );
+ }
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/persons/$personId.tsx tree/apps/app/src/routes/_app/project/$projectId/persons/$personId.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/persons/$personId.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/routes/_app/project/$projectId/persons/$personId.tsx	2026-12-05 02:38:56
+@@ -5,26 +5,31 @@
+ import { Properties } from "@/components/properties";
+ import { api } from "@/lib/api";
+ import { formatTime } from "@/lib/format";
++import { FailureAlert } from "@/components/failure-alert";
++import { kept } from "@/lib/failure";
+ 
+ export const Route = createFileRoute("/_app/project/$projectId/persons/$personId")({
+   head: () => ({ meta: [{ title: "Person · Oxtrail" }] }),
+-  loader: async ({ params }) => {
+-    const [person, events, geoip] = await Promise.all([
+-      api.person(params.projectId, params.personId),
+-      api.events(params.projectId, { person_id: params.personId }),
+-      api.geoip(),
+-    ]);
+-    return { person, events, geoip: geoip.database };
+-  },
++  loader: (context) =>
++    kept(context, async ({ params }) => {
++      const [person, events, geoip] = await Promise.all([
++        api.person(params.projectId, params.personId),
++        api.events(params.projectId, { person_id: params.personId }),
++        api.geoip(),
++      ]);
++      return { person, events, geoip: geoip.database };
++    }),
+   component: PersonPage,
+ });
+ 
+ function PersonPage() {
+-  const { person, events, geoip } = Route.useLoaderData();
++  const { data, failure } = Route.useLoaderData();
++  const { person, events, geoip } = data;
+   const located = Object.keys(person.properties).some((key) => key.includes("geoip_"));
+   const { projectId } = Route.useParams();
+   return (
+     <div className="grid gap-8">
++      <FailureAlert failure={failure} />
+       <section aria-labelledby="person-name">
+         <h2 id="person-name" className="text-lg font-semibold">
+           {person.name}
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/persons/index.tsx tree/apps/app/src/routes/_app/project/$projectId/persons/index.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/persons/index.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/routes/_app/project/$projectId/persons/index.tsx	2026-12-05 02:43:49
+@@ -4,7 +4,9 @@
+ import { Link, createFileRoute, useNavigate } from "@tanstack/react-router";
+ import { type FormEvent, useState } from "react";
+ 
++import { FailureAlert } from "@/components/failure-alert";
+ import { type Person, api } from "@/lib/api";
++import { kept, useFailure } from "@/lib/failure";
+ import { formatTime } from "@/lib/format";
+ 
+ export const Route = createFileRoute("/_app/project/$projectId/persons/")({
+@@ -13,12 +15,13 @@
+     search: typeof search.search === "string" && search.search ? search.search : undefined,
+   }),
+   loaderDeps: ({ search }) => ({ search: search.search }),
+-  loader: ({ params, deps }) => api.persons(params.projectId, { search: deps.search }),
++  loader: (context) =>
++    kept(context, ({ params, deps }) => api.persons(params.projectId, { search: deps.search })),
+   component: Persons,
+ });
+ 
+ function Persons() {
+-  const first = Route.useLoaderData();
++  const { data: first, failure } = Route.useLoaderData();
+   const { search } = Route.useSearch();
+   const navigate = useNavigate({ from: Route.fullPath });
+ 
+@@ -39,7 +42,9 @@
+           Search
+         </Button>
+       </form>
+-      <PersonList key={search ?? ""} first={first} />
++      <FailureAlert failure={failure} />
++      {/* The rows kept while busy answer an earlier search: a fresh answer starts the list again. */}
++      <PersonList key={failure ? "kept" : (search ?? "")} first={first} />
+     </div>
+   );
+ }
+@@ -49,6 +54,7 @@
+   const [rows, setRows] = useState(first.results);
+   const [next, setNext] = useState(first.next);
+   const [loading, setLoading] = useState(false);
++  const { failure, attempt } = useFailure();
+ 
+   async function loadMore() {
+     if (!next || loading) return;
+@@ -108,12 +114,13 @@
+         <Button
+           variant="outline"
+           className="justify-self-start"
+-          onClick={loadMore}
++          onClick={() => void attempt(loadMore)}
+           aria-disabled={loading}
+         >
+           {loading ? "Loading…" : "Load more"}
+         </Button>
+       ) : null}
++      <FailureAlert failure={failure} onRetry={() => void attempt(loadMore)} />
+     </div>
+   );
+ }
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/replays/$sessionId.tsx tree/apps/app/src/routes/_app/project/$projectId/replays/$sessionId.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/replays/$sessionId.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/routes/_app/project/$projectId/replays/$sessionId.tsx	2026-12-05 02:38:56
+@@ -6,26 +6,29 @@
+ import { api } from "@/lib/api";
+ import { formatTime } from "@/lib/format";
+ import { type StoredEvent, parseLines, prepare } from "@/lib/replay";
++import { FailureAlert } from "@/components/failure-alert";
++import { kept } from "@/lib/failure";
+ 
+ /** Most blocks fetched in one request, as the snapshots endpoint allows. */
+ const BLOCKS_PER_REQUEST = 100;
+ 
+ export const Route = createFileRoute("/_app/project/$projectId/replays/$sessionId")({
+   head: () => ({ meta: [{ title: "Replay · Oxtrail" }] }),
+-  loader: async ({ params }) => {
+-    const { projectId, sessionId } = params;
+-    const [recording, { sources }, logs] = await Promise.all([
+-      api.recording(projectId, sessionId),
+-      api.snapshotSources(projectId, sessionId),
+-      api.consoleLogs(projectId, sessionId),
+-    ]);
+-    const stored: StoredEvent[] = [];
+-    for (let start = 0; start < sources.length; start += BLOCKS_PER_REQUEST) {
+-      const end = Math.min(start + BLOCKS_PER_REQUEST, sources.length) - 1;
+-      stored.push(...parseLines(await api.snapshotBlocks(projectId, sessionId, start, end)));
+-    }
+-    return { recording, events: await prepare(stored), logs: logs.results };
+-  },
++  loader: (context) =>
++    kept(context, async ({ params }) => {
++      const { projectId, sessionId } = params;
++      const [recording, { sources }, logs] = await Promise.all([
++        api.recording(projectId, sessionId),
++        api.snapshotSources(projectId, sessionId),
++        api.consoleLogs(projectId, sessionId),
++      ]);
++      const stored: StoredEvent[] = [];
++      for (let start = 0; start < sources.length; start += BLOCKS_PER_REQUEST) {
++        const end = Math.min(start + BLOCKS_PER_REQUEST, sources.length) - 1;
++        stored.push(...parseLines(await api.snapshotBlocks(projectId, sessionId, start, end)));
++      }
++      return { recording, events: await prepare(stored), logs: logs.results };
++    }),
+   component: Replay,
+ });
+ 
+@@ -52,7 +55,8 @@
+ };
+ 
+ function Replay() {
+-  const { recording, events, logs } = Route.useLoaderData();
++  const { data, failure } = Route.useLoaderData();
++  const { recording, events, logs } = data;
+   const { projectId, sessionId } = Route.useParams();
+   const [seekTo, setSeekTo] = useState<{ at: number }>();
+   const first = events[0]?.timestamp ?? 0;
+@@ -63,6 +67,7 @@
+ 
+   return (
+     <div className="grid gap-6">
++      <FailureAlert failure={failure} />
+       <div className="flex flex-wrap items-baseline justify-between gap-2">
+         <h2 className="text-lg font-semibold">{recording.person.name ?? recording.distinct_id}</h2>
+         <Link
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/replays/index.tsx tree/apps/app/src/routes/_app/project/$projectId/replays/index.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/replays/index.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/routes/_app/project/$projectId/replays/index.tsx	2026-12-05 02:39:25
+@@ -10,6 +10,8 @@
+ import { type Recording, api } from "@/lib/api";
+ import { formatTime } from "@/lib/format";
+ import { oneOf } from "@/lib/insights";
++import { FailureAlert } from "@/components/failure-alert";
++import { kept, useFailure } from "@/lib/failure";
+ 
+ const RANGES = [
+   ["-24h", "Last 24 hours"],
+@@ -78,14 +80,15 @@
+     match: oneOf(MATCHES, search.match, "all") === "any" ? "any" : undefined,
+   }),
+   loaderDeps: ({ search }) => search,
+-  loader: ({ params, deps }) => api.recordings(params.projectId, filters(deps)),
++  loader: (context) =>
++    kept(context, ({ params, deps }) => api.recordings(params.projectId, filters(deps))),
+   component: Replays,
+ });
+ 
+ const numberFormat = new Intl.NumberFormat();
+ 
+ function Replays() {
+-  const page = Route.useLoaderData();
++  const { data: page, failure } = Route.useLoaderData();
+   const search = Route.useSearch();
+   const { projectId } = Route.useParams();
+   const navigate = useNavigate({ from: Route.fullPath });
+@@ -97,6 +100,8 @@
+   const rows = [...page.results, ...(extra?.rows ?? [])];
+   const cursor = extra ? extra.cursor : page.has_next ? page.next_cursor : undefined;
+ 
++  const { failure: unshown, attempt } = useFailure();
++
+   async function loadMore() {
+     if (!cursor) return;
+     const next = await api.recordings(projectId, { ...filters(search), after: cursor });
+@@ -109,6 +114,7 @@
+ 
+   return (
+     <div className="grid gap-6">
++      <FailureAlert failure={failure} />
+       <div className="flex flex-wrap items-end gap-3">
+         <div className="grid gap-1">
+           <Label htmlFor="replays-range">Recorded</Label>
+@@ -295,11 +301,12 @@
+       )}
+       {cursor ? (
+         <div>
+-          <Button variant="outline" onClick={() => void loadMore()}>
++          <Button variant="outline" onClick={() => void attempt(loadMore)}>
+             Load more
+           </Button>
+         </div>
+       ) : null}
++      <FailureAlert failure={unshown} onRetry={() => void attempt(loadMore)} />
+     </div>
+   );
+ }
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/settings.tsx tree/apps/app/src/routes/_app/project/$projectId/settings.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/settings.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/routes/_app/project/$projectId/settings.tsx	2026-12-05 02:38:55
+@@ -5,6 +5,7 @@
+ import { createFileRoute, getRouteApi, useRouter } from "@tanstack/react-router";
+ import { useState } from "react";
+ 
++import { FailureAlert } from "@/components/failure-alert";
+ import { GeoipAttribution } from "@/components/geoip";
+ import {
+   type CountedPage,
+@@ -15,20 +16,22 @@
+   type SymbolSet,
+   api,
+ } from "@/lib/api";
++import { kept, useFailure } from "@/lib/failure";
+ import { formatTime } from "@/lib/format";
+ 
+ const project = getRouteApi("/_app/project/$projectId");
+ 
+ export const Route = createFileRoute("/_app/project/$projectId/settings")({
+   head: () => ({ meta: [{ title: "Settings · Oxtrail" }] }),
+-  loader: async ({ params }) => {
+-    const [symbolSets, releases, geoip] = await Promise.all([
+-      api.symbolSets(params.projectId),
+-      api.releases(params.projectId),
+-      api.geoip(),
+-    ]);
+-    return { symbolSets, releases, geoip: geoip.database };
+-  },
++  loader: (context) =>
++    kept(context, async ({ params }) => {
++      const [symbolSets, releases, geoip] = await Promise.all([
++        api.symbolSets(params.projectId),
++        api.releases(params.projectId),
++        api.geoip(),
++      ]);
++      return { symbolSets, releases, geoip: geoip.database };
++    }),
+   component: Settings,
+ });
+ 
+@@ -88,7 +91,7 @@
+ 
+ /** The `OXTRAIL_GEOIP_DB` database events get their country and city from, if any. */
+ function Geolocation() {
+-  const { geoip } = Route.useLoaderData();
++  const { geoip } = Route.useLoaderData().data;
+   return (
+     <section aria-labelledby="geolocation">
+       <h2 id="geolocation" className="text-lg font-semibold">
+@@ -139,7 +142,9 @@
+ 
+ /** How to upload source maps with PostHog's CLI, and what has been uploaded. */
+ function SourceMaps({ project: current, host }: { project: Project; host: string }) {
+-  const { symbolSets, releases } = Route.useLoaderData();
++  const { data, failure } = Route.useLoaderData();
++  const { symbolSets, releases } = data;
++  const { failure: unshown, attempt } = useFailure();
+   const router = useRouter();
+   // Pages after the first, once "Show more" has loaded them.
+   const [more, setMore] = useState<{ sets: SymbolSet[]; next: string | null } | null>(null);
+@@ -167,6 +172,7 @@
+ 
+   return (
+     <section aria-labelledby="source-maps" className="grid grid-cols-[minmax(0,1fr)] gap-3">
++      <FailureAlert failure={failure} />
+       <div>
+         <h2 id="source-maps" className="text-lg font-semibold">
+           Source maps
+@@ -218,11 +224,12 @@
+       )}
+       {next ? (
+         <div>
+-          <Button variant="outline" onClick={() => void showMore()}>
++          <Button variant="outline" onClick={() => void attempt(showMore)}>
+             Show more
+           </Button>
+         </div>
+       ) : null}
++      <FailureAlert failure={unshown} onRetry={() => void attempt(showMore)} />
+ 
+       <h3 className="text-sm font-semibold">Releases ({releases.count})</h3>
+       {releases.results.length === 0 ? (
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/surveys/$surveyId/edit.tsx tree/apps/app/src/routes/_app/project/$projectId/surveys/$surveyId/edit.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/surveys/$surveyId/edit.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/routes/_app/project/$projectId/surveys/$surveyId/edit.tsx	2026-12-05 02:33:44
+@@ -4,7 +4,8 @@
+ 
+ import { SurveyEditor } from "@/components/survey-editor";
+ import { ApiError, api } from "@/lib/api";
+-import { failureOf, statusOf } from "@/lib/surveys";
++import { failureOf, isBusy } from "@/lib/failure";
++import { statusOf } from "@/lib/surveys";
+ 
+ export const Route = createFileRoute("/_app/project/$projectId/surveys/$surveyId/edit")({
+   head: () => ({ meta: [{ title: "Edit survey · Oxtrail" }] }),
+@@ -16,7 +17,7 @@
+         api.survey(params.projectId, params.surveyId),
+         // Whether it has responses locks its questions; a busy server leaves that unknown.
+         api.surveyResponseCounts(params.projectId, [params.surveyId]).catch((error: unknown) => {
+-          if (error instanceof ApiError && error.status === 429) return null;
++          if (isBusy(error)) return null;
+           throw error;
+         }),
+       ]);
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/surveys/$surveyId/index.tsx tree/apps/app/src/routes/_app/project/$projectId/surveys/$surveyId/index.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/surveys/$surveyId/index.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/routes/_app/project/$projectId/surveys/$surveyId/index.tsx	2026-12-05 02:33:53
+@@ -14,10 +14,12 @@
+   SurveyTotals,
+   firstPages,
+ } from "@/components/survey-results";
++import { FailureAlert } from "@/components/failure-alert";
+ import { ApiError, type Survey, type SurveyResponse, api } from "@/lib/api";
++import { failureOf, isBusy } from "@/lib/failure";
+ import { formatTime } from "@/lib/format";
+ import { oneOf } from "@/lib/insights";
+-import { STATUS_NAMES, SURVEY_TYPES, failureOf, statusOf } from "@/lib/surveys";
++import { STATUS_NAMES, SURVEY_TYPES, statusOf } from "@/lib/surveys";
+ 
+ const project = getRouteApi("/_app/project/$projectId");
+ 
+@@ -50,7 +52,7 @@
+     ]);
+     return { stats, pages, archived, failure: null };
+   } catch (error) {
+-    if (!(error instanceof ApiError) || ![400, 429].includes(error.status)) throw error;
++    if (!(error instanceof ApiError) || (error.status !== 400 && !isBusy(error))) throw error;
+     return { stats: null, pages: null, archived: [], failure: failureOf(error) };
+   }
+ }
+@@ -98,7 +100,6 @@
+   const search = Route.useSearch();
+   const { projectId } = Route.useParams();
+   const navigate = useNavigate({ from: Route.fullPath });
+-  const router = useRouter();
+   const status = statusOf(survey);
+   const scope = { since: search.range, hideArchived: search.archived === "hidden" };
+ 
+@@ -185,18 +186,7 @@
+             Launch the survey to collect responses; they show here.
+           </p>
+         ) : results.failure ? (
+-          <div
+-            role="alert"
+-            className="flex flex-wrap items-center gap-3 rounded-lg border border-destructive p-3 text-sm text-destructive"
+-          >
+-            <CircleAlert aria-hidden className="size-4 shrink-0" />
+-            <span className="min-w-0 flex-1">{results.failure.message}</span>
+-            {results.failure.busy ? (
+-              <Button variant="outline" size="sm" onClick={() => void router.invalidate()}>
+-                Try again
+-              </Button>
+-            ) : null}
+-          </div>
++          <FailureAlert failure={results.failure} />
+         ) : (
+           <Results
+             key={`${search.range ?? ""}:${scope.hideArchived}`}
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/surveys/index.tsx tree/apps/app/src/routes/_app/project/$projectId/surveys/index.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/surveys/index.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/routes/_app/project/$projectId/surveys/index.tsx	2026-12-05 02:33:44
+@@ -13,10 +13,11 @@
+ import { CircleAlert } from "lucide-react";
+ import { type FormEvent, useState } from "react";
+ 
+-import { ApiError, type CountedPage, type Survey, api } from "@/lib/api";
++import { type CountedPage, type Survey, api } from "@/lib/api";
++import { failureOf, isBusy } from "@/lib/failure";
+ import { formatTime } from "@/lib/format";
+ import { oneOf } from "@/lib/insights";
+-import { STATUS_NAMES, SURVEY_TYPES, failureOf, statusOf } from "@/lib/surveys";
++import { STATUS_NAMES, SURVEY_TYPES, statusOf } from "@/lib/surveys";
+ 
+ const STATUSES = [
+   ["all", "All but archived"],
+@@ -62,7 +63,7 @@
+     const counts = ids.length > 0 ? await api.surveyResponseCounts(project, ids) : {};
+     return { page, counts, failure: null };
+   } catch (error) {
+-    if (!(error instanceof ApiError) || error.status !== 429) throw error;
++    if (!isBusy(error)) throw error;
+     return { page, counts: null, failure: failureOf(error).message };
+   }
+ }
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/apps/app/src/routes/_app/project/$projectId/web.tsx tree/apps/app/src/routes/_app/project/$projectId/web.tsx
+--- base/apps/app/src/routes/_app/project/$projectId/web.tsx	2026-12-05 02:20:57
++++ tree/apps/app/src/routes/_app/project/$projectId/web.tsx	2026-12-05 02:37:16
+@@ -14,8 +14,10 @@
+   WebVitals,
+   vitalsSeries,
+ } from "@/components/web-vitals";
++import { FailureAlert } from "@/components/failure-alert";
+ import { GeoipAttribution } from "@/components/geoip";
+ import { ApiError, type GeoipDatabase, type TrendsResponse, api } from "@/lib/api";
++import { kept } from "@/lib/failure";
+ import { formatDuration, oneOf } from "@/lib/insights";
+ 
+ const RANGES = [
+@@ -74,73 +76,75 @@
+     metric: oneOf(METRICS, search.metric, "INP"),
+   }),
+   loaderDeps: ({ search }) => search,
+-  loader: async ({ params, deps }) => {
+-    const base = { properties: [], dateRange: { date_from: deps.range } };
+-    if (deps.view === "vitals") {
+-      const source = {
+-        kind: "TrendsQuery",
+-        dateRange: base.dateRange,
+-        interval: deps.range === "-24h" ? "hour" : "day",
+-        series: vitalsSeries(deps.percentile),
+-        properties: [],
+-      };
+-      const [series, totals, paths] = await Promise.all([
+-        api.query<TrendsResponse>(params.projectId, {
+-          kind: "WebVitalsQuery",
+-          ...base,
+-          source: { ...source, trendsFilter: { display: "ActionsLineGraph" } },
+-        }),
+-        api.query<TrendsResponse>(params.projectId, {
+-          ...source,
+-          trendsFilter: { display: "BoldNumber" },
+-        }),
+-        api.query<{ results: PathBands[] }>(params.projectId, {
+-          kind: "WebVitalsPathBreakdownQuery",
+-          ...base,
+-          percentile: deps.percentile,
+-          metric: deps.metric,
+-          thresholds: THRESHOLDS[deps.metric],
+-        }),
+-      ]);
+-      return {
+-        vitals: {
+-          series: series.results,
+-          totals: totals.results,
+-          paths: paths.results[0] ?? { good: [], needs_improvements: [], poor: [] },
+-        },
+-        overview: [],
+-        tables: [],
+-        geoip: null,
+-        rebuilding: null,
+-      };
+-    }
+-    const answers = Promise.all([
+-      api.geoip().then((answer) => answer.database),
+-      api.query<{ results: OverviewItem[] }>(params.projectId, {
+-        kind: "WebOverviewQuery",
++  loader: (context) => kept(context, load, ({ params, deps }) => [params, deps.view]),
++  component: Web,
++});
++
++async function load({ params, deps }: { params: { projectId: string }; deps: WebSearch }) {
++  const base = { properties: [], dateRange: { date_from: deps.range } };
++  if (deps.view === "vitals") {
++    const source = {
++      kind: "TrendsQuery",
++      dateRange: base.dateRange,
++      interval: deps.range === "-24h" ? "hour" : "day",
++      series: vitalsSeries(deps.percentile),
++      properties: [],
++    };
++    const [series, totals, paths] = await Promise.all([
++      api.query<TrendsResponse>(params.projectId, {
++        kind: "WebVitalsQuery",
+         ...base,
+-        compareFilter: { compare: true },
++        source: { ...source, trendsFilter: { display: "ActionsLineGraph" } },
+       }),
+-      ...TABLES.map(([breakdownBy]) =>
+-        api.query<{ results: StatsRow[]; columns: string[] }>(params.projectId, {
+-          kind: "WebStatsTableQuery",
+-          ...base,
+-          breakdownBy,
+-          includeBounceRate: breakdownBy === "Page" || breakdownBy === "InitialPage",
+-          limit: 10,
+-        }),
+-      ),
++      api.query<TrendsResponse>(params.projectId, {
++        ...source,
++        trendsFilter: { display: "BoldNumber" },
++      }),
++      api.query<{ results: PathBands[] }>(params.projectId, {
++        kind: "WebVitalsPathBreakdownQuery",
++        ...base,
++        percentile: deps.percentile,
++        metric: deps.metric,
++        thresholds: THRESHOLDS[deps.metric],
++      }),
+     ]);
+-    try {
+-      const [geoip, overview, ...tables] = await answers;
+-      return { vitals: null, overview: overview.results, tables, geoip, rebuilding: null };
+-    } catch (error) {
+-      if (!(error instanceof ApiError && error.code === "web_analytics_rebuilding")) throw error;
+-      return { vitals: null, overview: [], tables: [], geoip: null, rebuilding: error.message };
+-    }
+-  },
+-  component: Web,
+-});
++    return {
++      vitals: {
++        series: series.results,
++        totals: totals.results,
++        paths: paths.results[0] ?? { good: [], needs_improvements: [], poor: [] },
++      },
++      overview: [],
++      tables: [],
++      geoip: null,
++      rebuilding: null,
++    };
++  }
++  const answers = Promise.all([
++    api.geoip().then((answer) => answer.database),
++    api.query<{ results: OverviewItem[] }>(params.projectId, {
++      kind: "WebOverviewQuery",
++      ...base,
++      compareFilter: { compare: true },
++    }),
++    ...TABLES.map(([breakdownBy]) =>
++      api.query<{ results: StatsRow[]; columns: string[] }>(params.projectId, {
++        kind: "WebStatsTableQuery",
++        ...base,
++        breakdownBy,
++        includeBounceRate: breakdownBy === "Page" || breakdownBy === "InitialPage",
++        limit: 10,
++      }),
++    ),
++  ]);
++  try {
++    const [geoip, overview, ...tables] = await answers;
++    return { vitals: null, overview: overview.results, tables, geoip, rebuilding: null };
++  } catch (error) {
++    if (!(error instanceof ApiError && error.code === "web_analytics_rebuilding")) throw error;
++    return { vitals: null, overview: [], tables: [], geoip: null, rebuilding: error.message };
++  }
++}
+ 
+ const numberFormat = new Intl.NumberFormat();
+ const percentFormat = new Intl.NumberFormat(undefined, {
+@@ -164,7 +168,8 @@
+ }
+ 
+ function Web() {
+-  const { vitals, overview, tables, geoip, rebuilding } = Route.useLoaderData();
++  const { data, failure } = Route.useLoaderData();
++  const { vitals, overview, tables, geoip, rebuilding } = data;
+   const search = Route.useSearch();
+   const navigate = useNavigate({ from: Route.fullPath });
+   const router = useRouter();
+@@ -216,6 +221,8 @@
+           ))}
+         </NativeSelect>
+       </div>
++
++      <FailureAlert failure={failure} />
+ 
+       {vitals ? (
+         <WebVitals
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/tests/e2e/45-busy.spec.ts tree/tests/e2e/45-busy.spec.ts
+--- base/tests/e2e/45-busy.spec.ts	1970-01-01 01:00:00
++++ tree/tests/e2e/45-busy.spec.ts	2026-12-05 02:42:30
+@@ -0,0 +1,247 @@
++import { type Page, type Route, expect } from "@playwright/test";
++
++import { createProject, signIn, test } from "./admin.ts";
++
++// The tests share one project and its events, made by the first.
++test.describe.configure({ mode: "serial" });
++test.use({ locale: "en-US" });
++
++const BUSY = "Oxtrail is busy answering other requests, so this can't be read now.";
++const BUSY_DETAIL =
++  "Too many queries are running right now — please try again in a moment. Expected available in 5 seconds.";
++
++let project = "";
++
++/** The server's answer when a read gets no turn: 429 `throttled_error` with `Retry-After: 5`. */
++function throttled(route: Route) {
++  return route.fulfill({
++    status: 429,
++    headers: { "Retry-After": "5" },
++    contentType: "application/json",
++    body: JSON.stringify({
++      type: "throttled_error",
++      code: "throttled",
++      detail: BUSY_DETAIL,
++      attr: null,
++    }),
++  });
++}
++
++function tab(page: Page, name: string) {
++  return page.getByRole("navigation", { name: "Project", exact: true }).getByRole("link", { name });
++}
++
++function insightsView(page: Page, name: string) {
++  return page.getByRole("navigation", { name: "Insights" }).getByRole("link", { name });
++}
++
++function busyAlert(page: Page) {
++  return page.getByRole("alert").filter({ hasText: BUSY });
++}
++
++/** Reloads until both events are offered: the writer stores events in batches. */
++async function waitForDefinitions(page: Page, select: string) {
++  await expect(async () => {
++    await page.reload();
++    const options = page.getByLabel(select, { exact: true }).locator("option");
++    await expect(options.filter({ hasText: /^signup$/ })).toHaveCount(1, { timeout: 5_000 });
++    await expect(options.filter({ hasText: /^activated$/ })).toHaveCount(1, { timeout: 5_000 });
++  }).toPass({ timeout: 60_000 });
++}
++
++test("busy: Trends keeps its last chart and says busy with Try again, which reads the answer; a refusal still shows at its control", async ({
++  page,
++}) => {
++  test.setTimeout(120_000); // the events can take up to 30 s to be stored
++  await signIn(page);
++  const token = await createProject(page, "Busy");
++  project = /\/project\/([^/]+)\//.exec(page.url())?.[1] ?? "";
++
++  // Five people sign up in the last minutes, three of them activate; one signed up three days ago.
++  const now = Date.now();
++  const at = (ms: number) => new Date(now - ms).toISOString();
++  const batch = [
++    ...[0, 1, 2, 3, 4].map((index) => ({
++      event: "signup",
++      distinct_id: `busy-${index}@example.com`,
++      timestamp: at(120_000 + index * 60_000),
++    })),
++    ...[0, 1, 2].map((index) => ({
++      event: "activated",
++      distinct_id: `busy-${index}@example.com`,
++      timestamp: at(60_000 + index * 60_000),
++    })),
++    { event: "signup", distinct_id: "early@example.com", timestamp: at(3 * 86_400_000) },
++  ];
++  const sent = await page.request.post("/batch/", { data: { api_key: token, batch } });
++  expect(sent.status()).toBe(200);
++
++  await tab(page, "Insights").click();
++  await insightsView(page, "Trends").click();
++  await waitForDefinitions(page, "Event 1");
++  await page.getByLabel("Event 1").selectOption("signup");
++  const total = page
++    .getByRole("region", { name: "Trends as a table" })
++    .getByRole("row", { name: /^signup/ })
++    .getByRole("cell")
++    .first();
++  await expect(async () => {
++    await page.reload();
++    await expect(total).toHaveText("6", { timeout: 5_000 });
++  }).toPass({ timeout: 60_000 });
++
++  // A busy server keeps the chart and the range as chosen, and says so with the wait it named.
++  const query = (url: URL) => url.pathname === `/api/projects/${project}/query/`;
++  await page.route(query, throttled);
++  await page.getByLabel("Date range").selectOption({ label: "Last 24 hours" });
++  const busy = busyAlert(page);
++  await expect(busy).toContainText(`${BUSY} Try again in 5 seconds.`);
++  await expect(page.getByText("The last answer, while Oxtrail is busy.")).toBeVisible();
++  await expect(total).toHaveText("6");
++  await expect(page.getByLabel("Date range")).toHaveValue("-24h");
++  await expect(page.getByRole("button", { name: "Save insight" })).toHaveCount(0);
++  await page.unroute(query);
++  await busy.getByRole("button", { name: "Try again" }).click();
++  await expect(total).toHaveText("5");
++  await expect(busy).toHaveCount(0);
++  await expect(page.getByText("The last answer, while Oxtrail is busy.")).toHaveCount(0);
++
++  // A real refusal is still the server's sentence beside its formula, with nothing to try again.
++  await page.getByRole("button", { name: "Add formula" }).click();
++  const formula = page.getByLabel("Formula 1", { exact: true });
++  await formula.fill("A / C");
++  await formula.press("Enter");
++  await expect(formula).toHaveAccessibleDescription(/^Formula references series C/);
++  await expect(formula).toHaveAttribute("aria-invalid", "true");
++  await expect(page.getByText("The last answer, until the query above is fixed.")).toBeVisible();
++  await expect(total).toHaveText("5");
++  await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(0);
++});
++
++test("busy: Funnels keeps its last answer and Try again reads the new one", async ({ page }) => {
++  await signIn(page);
++  await page.goto(`/project/${project}/insights/funnels`);
++  await page.getByLabel("Step 1").selectOption("signup");
++  await page.getByRole("button", { name: "Add step" }).click();
++  await page.getByLabel("Step 2").selectOption("activated");
++  const activated = page.getByRole("region", { name: "Funnel" }).getByRole("row", {
++    name: /^2\. activated/,
++  });
++  await expect(activated).toContainText("50%");
++
++  const query = (url: URL) => url.pathname === `/api/projects/${project}/query/`;
++  await page.route(query, throttled);
++  await page.getByLabel("Date range").selectOption({ label: "Last 24 hours" });
++  const busy = busyAlert(page);
++  await expect(busy).toContainText(`${BUSY} Try again in 5 seconds.`);
++  await expect(page.getByText("The last answer, while Oxtrail is busy.")).toBeVisible();
++  await expect(activated).toContainText("50%");
++  await page.unroute(query);
++  await busy.getByRole("button", { name: "Try again" }).click();
++  await expect(activated).toContainText("60%");
++  await expect(busy).toHaveCount(0);
++});
++
++test("busy: one busy tile keeps its last answer and offers Try again while the other tile shows", async ({
++  page,
++}) => {
++  await signIn(page);
++  const board = await page.request.post(`/api/projects/${project}/dashboards/`, {
++    data: { name: "Busy board" },
++  });
++  const { id } = (await board.json()) as { id: number };
++  for (const [name, event] of [
++    ["Signups", "signup"],
++    ["Activations", "activated"],
++  ]) {
++    const saved = await page.request.post(`/api/projects/${project}/insights/`, {
++      data: {
++        name,
++        query: {
++          kind: "TrendsQuery",
++          series: [{ kind: "EventsNode", event, math: "total" }],
++          dateRange: { date_from: "-7d" },
++          interval: "day",
++        },
++        dashboards: [id],
++      },
++    });
++    expect(saved.ok()).toBe(true);
++  }
++  await page.goto(`/project/${project}/dashboards/${id}`);
++  const tile = (name: string) => page.getByRole("region", { name, exact: true });
++  const totalOf = (name: string, event: string) =>
++    page
++      .getByRole("region", { name: `${name} as a table` })
++      .getByRole("row", { name: new RegExp(`^${event}`) })
++      .getByRole("cell")
++      .first();
++  await expect(totalOf("Signups", "signup")).toHaveText("6");
++  await expect(totalOf("Activations", "activated")).toHaveText("3");
++
++  // The server's answer for a tile whose query got no turn: rate_limited, the other tiles computed.
++  const dashboard = (url: URL) => url.pathname === `/api/projects/${project}/dashboards/${id}/`;
++  await page.route(dashboard, async (route) => {
++    if (route.request().method() !== "GET") return route.fallback();
++    const response = await route.fetch();
++    const body = (await response.json()) as {
++      tiles: { insight: { name: string; result: unknown; query_status: unknown } | null }[];
++    };
++    for (const { insight } of body.tiles) {
++      if (insight?.name !== "Activations") continue;
++      insight.result = null;
++      insight.query_status = {
++        error: true,
++        error_message: BUSY_DETAIL,
++        error_code: "rate_limited",
++      };
++    }
++    await route.fulfill({ response, json: body });
++  });
++  await page.getByLabel("Date range").selectOption({ label: "Last 24 hours" });
++  await expect(totalOf("Signups", "signup")).toHaveText("5");
++  const busy = tile("Activations").getByRole("alert").filter({ hasText: BUSY });
++  await expect(busy).toContainText(`${BUSY} Try again.`);
++  await expect(totalOf("Activations", "activated")).toHaveText("3");
++  await expect(tile("Signups").getByRole("alert")).toHaveCount(0);
++  await page.unroute(dashboard);
++  await busy.getByRole("button", { name: "Try again" }).click();
++  await expect(busy).toHaveCount(0);
++  await expect(totalOf("Activations", "activated")).toHaveText("3");
++  await expect(totalOf("Signups", "signup")).toHaveText("5");
++});
++
++test("busy: a list keeps its rows and the search as typed; a page entered while busy keeps the project's tabs", async ({
++  page,
++}) => {
++  await signIn(page);
++  await page.goto(`/project/${project}/persons`);
++  const people = page.getByRole("link", { name: /@example\.com$/ });
++  await expect(people).toHaveCount(6);
++
++  const persons = (url: URL) => url.pathname === `/api/projects/${project}/persons/`;
++  await page.route(persons, throttled);
++  const search = page.getByLabel("Email, name or distinct ID");
++  await search.fill("busy-1@");
++  await page.getByRole("button", { name: "Search" }).click();
++  const busy = busyAlert(page);
++  await expect(busy).toContainText(`${BUSY} Try again in 5 seconds.`);
++  await expect(people).toHaveCount(6);
++  await expect(search).toHaveValue("busy-1@");
++  await page.unroute(persons);
++  await busy.getByRole("button", { name: "Try again" }).click();
++  await expect(people).toHaveCount(1);
++  await expect(busy).toHaveCount(0);
++
++  // Nothing to keep yet: the busy alert stands in for the page, under the project's tabs.
++  const events = (url: URL) => url.pathname === `/api/projects/${project}/events/`;
++  await page.route(events, throttled);
++  await tab(page, "Events").click();
++  await expect(busy).toContainText(`${BUSY} Try again in 5 seconds.`);
++  await expect(tab(page, "Persons")).toBeVisible();
++  await expect(page.getByText("Oxtrail can't be reached")).toHaveCount(0);
++  await page.unroute(events);
++  await busy.getByRole("button", { name: "Try again" }).click();
++  await expect(page.getByRole("button", { name: "signup", exact: true }).first()).toBeVisible();
++  await expect(busy).toHaveCount(0);
++});

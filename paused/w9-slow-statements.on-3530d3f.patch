@@ -1,0 +1,3526 @@
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/THIRD_PARTY_NOTICES.md tree/THIRD_PARTY_NOTICES.md
+--- base/THIRD_PARTY_NOTICES.md	2026-12-04 15:20:10
++++ tree/THIRD_PARTY_NOTICES.md	2026-12-04 17:40:55
+@@ -49,7 +49,9 @@
+ `src/query/formula.rs` adapts the trends formulas (`posthog/hogql_queries/utils/formula_ast.py`,
+ `products/product_analytics/backend/hogql_queries/trends/trends_query_runner.py`): the arithmetic a
+ formula allows, its refusals and their messages, and the rows a formula gives per breakdown value and
+-compare period.
++compare period. `src/query/retention.rs` adapts the retention runner's breakdown ranking
++(`products/product_analytics/backend/hogql_queries/retention/retention_query_runner.py`): values ranked by their
++actors at the start summed over the cohorts, then by value, and those past `breakdown_limit` added into Other.
+ Nothing comes from
+ PostHog's `ee/` directory, which is not under this license.
+ 
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/docs/compat/insights.md tree/docs/compat/insights.md
+--- base/docs/compat/insights.md	2026-12-04 15:20:10
++++ tree/docs/compat/insights.md	2026-12-04 17:40:31
+@@ -52,7 +52,8 @@
+ - `GET dashboards/{id}/run_insights/?output_format=optimized|json&tile_ids=1,2&max_result_chars=2000`: `{"results":
+   [{id, insight: {id, short_id, name, derived_name, result, warnings, user_access_level}, order, last_refresh,
+   is_cached}]}`, one per insight tile; `optimized` (the default) gives `result` as JSON text cut to
+-  `max_result_chars`.
++  `max_result_chars`. A tile whose insight failed (refused, past the request's answers, or `rate_limited`) also
++  carries its `query_status`, which PostHog's summary leaves out, so a client can tell it from a tile without data.
+ - Dashboard `filters` (`date_from`, `date_to`, `properties`) apply to every tile: the dates replace the insight's
+   `dateRange`, the properties are added to its own.
+ - The tile: `id`, `insight` (the object above, or null), `text` (`{id, body, …}` or null), `layouts`, `color`, `order`,
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/docs/compat/query.md tree/docs/compat/query.md
+--- base/docs/compat/query.md	2026-12-04 15:20:10
++++ tree/docs/compat/query.md	2026-12-04 17:59:09
+@@ -43,7 +43,8 @@
+ 
+ - `EventsNode` only (a series without `kind` is one): `event` (absent or null means all events, labelled
+   `All events`), `custom_name`, `name`, `properties`, `math`, `math_property`, `math_property_type`.
+-  `ActionsNode` and the rest answer 400.
++  `ActionsNode` and the rest answer 400. `event`, `name` and `custom_name` are each at most 400 characters (§12),
++  since every row of the answer repeats them (PostHog has no such bound; intake stores no event name over 200).
+ - `math`, per bucket:
+   - `total` (default): events.
+   - `dau`: distinct persons (an event without a person counts its distinct ID).
+@@ -62,14 +63,16 @@
+   - `sum`, `avg`, `min`, `max`, `median`, `p75`, `p90`, `p95`, `p99` of `math_property` (an event property, or a
+     person property with `math_property_type: "person_properties"`): JSON numbers and text holding only a number;
+     empty buckets are 0. Without `math_property`: 400 `The sum math type needs a property.` Percentiles interpolate
+-    linearly between the closest ranks.
++    linearly between the closest ranks with ClickHouse's arithmetic, so they equal PostHog's to the last bit up to
++    8,192 values a bucket; past that, PostHog's `quantile` samples 8,192 of them and Oxtrail's answer is the exact one.
+ - Query `properties` and the series' own are both applied.
+ - A `$pageview` or `$screen` series with `total`, `dau`, `weekly_active`, `monthly_active` or `unique_session`, unless
+   `math_group_type_index` makes it count groups, that reads event properties (`unique_session`, an event-property
+   filter or breakdown) is read from `web_views` (§10) when those filters and breakdowns are all on its columns, and
+   gives the answer the events give, with two exceptions: there a `$session_id` over 200 bytes is the empty session,
+-  and a filter compares a value's first 2 KiB. `gt`, `gte`, `lt` and `lte` filters, and filters on `$pathname` that
+-  tell `""` from not set, read the events. While a fill adds rows to `web_views` (§10), every series reads the events.
++  and `icontains`, `regex`, `ends_with` and their negations test a stored value's first 2 KiB. `gt`, `gte`, `lt` and `lte`
++  filters, filters with a value over 2,044 bytes, and filters on `$pathname` that tell `""` from not set, read the
++  events. While a fill adds rows to `web_views` (§10), every series reads the events.
+ 
+ ## 4. Property filters
+ 
+@@ -83,7 +86,7 @@
+ |---|---|
+ | `exact`, `in` | the value is one of `value` (a scalar or a list) |
+ | `is_not`, `not_in` | not one of them, or not set |
+-| `icontains` / `not_icontains` | contains any of them, ignoring case / contains none, or not set |
++| `icontains` / `not_icontains` | contains any of them, ignoring the case of ASCII letters / contains none, or not set |
+ | `regex` / `not_regex` | matches any / matches none, or not set |
+ | `starts_with`, `ends_with` | starts / ends with any of them |
+ | `gt`, `gte`, `lt`, `lte` | is a number compared with `value` |
+@@ -106,12 +109,15 @@
+ once per distinct value of the range instead of once per row.
+ 
+ Deviation: each value of a `regex`, `not_regex`, `icontains` or `not_icontains` filter is one test of every row the
+-filter reads, and one request makes at most 100 tests of a row (§12): a filter counts once for each trends series or
+-funnel step and exclusion it applies to (the query's own `properties` once for each), retention's query `properties`
+-twice. PostHog has no such bound; its editor sends one value per filter. A filter's patterns are tested as one
++filter reads, and one request makes at most 100 tests of a row (§12): a trends filter counts once for each series it
++applies to (the query's own `properties` once for each series), a funnel's query `properties` once in all and each
++step's and exclusion's own once, retention's query `properties` twice. PostHog has no such bound; its editor sends one value per filter. A filter's patterns are tested as one
+ alternation, `(?:a)|(?:b)`, when each compiles alone and the alternation does (a pattern with the `x` flag stays
+ alone), and `icontains` lowers its values once; both match exactly where the filter did before.
+ 
++Deviation: `icontains` and `not_icontains` ignore case by lowering ASCII letters only (`A` to `Z`), in the value and in
++the filter, so `İ`, `ß`, `Σ` and other letters outside ASCII match only as written; PostHog's `ilike` folds them too.
++
+ ## 5. Breakdowns
+ 
+ - `breakdownFilter.breakdowns: [{property, type}]` (up to 3; what the MCP server sends; `breakdown_value` is an array)
+@@ -138,7 +144,8 @@
+   relative `date_to`, PostHog starts it a day later, so the two share a day. `compare_to: "-1w"` (any relative
+   date, from `date_from`) sets its start instead. `display: "Metric"` compares too, unless `metricShowChange` is
+   false, `metricSummary` is `latest` or `date_from` is `all`.
+-- Formulas: `trendsFilter.formulaNodes` (`[{formula, custom_name}]`), else one node per `formulas`, else `formula`.
++- Formulas: `trendsFilter.formulaNodes` (`[{formula, custom_name}]`, `custom_name` at most 400 characters), else one
++  node per `formulas`, else `formula`.
+   The letters `A` to `Z` (either case) are the series in query order, and a formula is arithmetic between them as
+   Python reads it: `+ - * / % **`, unary `+` and `-`, brackets, and number literals (`2`, `0.5`, `1_000`, `1e3`,
+   `0x10`). Whole numbers stay whole except through `/`, `%` takes the divisor's sign, and a division or `%` by zero, or
+@@ -204,7 +211,7 @@
+ Taken from PostHog's funnel runner (`…/hogql_queries/funnels/`) and its matching code (`funnel-udf/`, Rust, MIT).
+ 
+ - `series`: 2 to 32 steps, `EventsNode` only (`event` null matches any event; `custom_name` and `properties` per
+-  step). `dateRange`, `interval` (only rounds `date_to`) and `properties` as for trends.
++  step; `event` and `custom_name` at most 400 characters). `dateRange`, `interval` (only rounds `date_to`) and `properties` as for trends.
+   `aggregation_group_type_index` makes the actor the event's group of that type, leaving out events without one;
+   it takes precedence over `funnelAggregateByHogQL`.
+ - `funnelsFilter`: `funnelOrderType` `ordered` (default), `strict` or `unordered`; `funnelWindowInterval` (default 14;
+@@ -223,10 +230,10 @@
+ - An ordered or unordered funnel of persons whose steps and exclusions all name an event reads a `$pageview` or
+   `$screen` step from `web_views` (§10) when its events would be read with their JSON (a breakdown or an event
+   property filter) and that table holds all of it, by §3's rules; other events still come from the events. The answer
+-  is the same, except that a filter compares a value's first 2 KiB; a breakdown value the table may have cut is read
+-  from its event. Strict, group and session funnels, and every funnel while a fill adds rows, read only the events.
++  is the same, except that `icontains`, `regex`, `ends_with` and their negations test a stored value's first 2 KiB. Strict, group
++  and session funnels, and every funnel while a fill adds rows, read only the events.
+ - Breakdowns: the single form only (`breakdown`, a property name or a list of them, and `breakdown_type` `event`,
+-  `person`, or `group` with `breakdown_group_type_index`; at most 3 properties); `breakdowns` is ignored, as PostHog does. A value is a list of texts, `""` when missing, attributed
++  `person`, or `group` with `breakdown_group_type_index`; at most 3 properties); `breakdowns` is ignored, as PostHog does. A value is a list of texts, each cut to 400 characters as trends cut theirs (PostHog cuts only trends' values), `""` when missing, attributed
+   from the actor's first (or last) event carrying one. Groups rank by the last step's count, then the one before,
+   and so on; past `breakdown_limit` (25, at most 10,000) they add up into `["Other"]`, ranked with the rest.
+ - `results`, steps: `[{"name", "custom_name", "order", "people": [], "count", "average_conversion_time",
+@@ -258,14 +265,15 @@
+   event ignoring its filters, kept only if it matches them. Each actor counts at offset 0, and at offset `k` when it
+   has a return event `k` periods later (never in the cohort's own period); cumulative also counts every offset
+   before its last return.
+-- Breakdowns: the first one, event, person or group; a missing value is `""`. Values rank as PostHog ranks them, by
++- Breakdowns: the first one, event, person or group; a value is cut to 400 characters as trends cut theirs (PostHog
++  cuts only trends' values) and a missing one is `""`. Values rank as PostHog ranks them, by
+   their actors at offset 0 summed over the cohorts, most first, then by value; values past `breakdown_limit` (25, at
+   most 10,000) add up into `$$_posthog_breakdown_other_$$`, last. The ranking is computed in the statement, so only
+   the kept values and Other are read.
+ - A `$pageview` or `$screen` target or return entity is read from `web_views` (§10) when its events would be read
+   with their JSON (a breakdown or an event property filter) and that table holds all of it, by §3's rules. The answer
+-  is the same, except that a filter compares a value's first 2 KiB; a breakdown value the table may have cut is read
+-  from its event. Group retention, and every retention while a fill adds rows, read only the events.
++  is the same, except that `icontains`, `regex`, `ends_with` and their negations test a stored value's first 2 KiB. Group
++  retention, and every retention while a fill adds rows, read only the events.
+ - `results`: one row per cohort, empty ones included: `{"breakdown_value": null, "date": "2026-11-28T00:00:00Z",
+   "label": "Day 0", "values": [{"aggregation_value": null, "count": 2.0, "label": "Day 0"}, …]}`, `totalIntervals`
+   values each, counts as floats. With a breakdown, a block of rows per value.
+@@ -354,6 +362,7 @@
+ | Property groups nested in one another | 4 deep | §4 |
+ | A `regex` / `not_regex` pattern; all of one request's | 1 KiB; 4 KiB | §4 |
+ | Trends series | 50 | §3 |
++| A name the answer repeats on each row: a trends series' `event`, `name` and `custom_name`, a formula's `custom_name`, a funnel step's `event` and `custom_name` (characters) | 400 | §3, §6, §8 |
+ | Trends formulas (`formulaNodes`, `formulas`) | 50 | §6 |
+ | One formula: bytes; nested brackets and operators; numbers, letters and operators | 1,024; 100; 256 | §6 |
+ | Buckets of one period | 50,000 | §2 |
+@@ -376,7 +385,10 @@
+ and retention counts above together. An insight whose answer would pass what is left fails as a failed saved insight
+ does (200, `result: null`, and `query_status.error_message` `This request's answers would hold 1000001 numbers in
+ all; one request can hold at most 1000000. …`, which the portal shows on the tile); the insights after it are still
+-computed if they fit. The insights list computes only the page `limit` and `offset` ask for. So one request's
++computed if they fit. An insight without a breakdown knows its size before its statements run and is refused then;
++one with a breakdown is refused before them when even one row of it (one block of cohorts for retention) would pass
++what is left, so one that would have answered nothing is refused too. The insights list computes only the page
++`limit` and `offset` ask for. So one request's
+ answers together are no larger than one answer can be, however many insights it computes.
+ 
+ ## 13. Queries at once
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/src/api/insights.rs tree/src/api/insights.rs
+--- base/src/api/insights.rs	2026-12-04 15:20:10
++++ tree/src/api/insights.rs	2026-12-04 17:40:24
+@@ -1342,6 +1342,10 @@
+         ] {
+             summary.insert(key.into(), full[key].clone());
+         }
++        // PostHog's summary has no `query_status`; without it a refused tile reads as one without data.
++        if !full["query_status"].is_null() {
++            summary.insert("query_status".into(), full["query_status"].take());
++        }
+         summary.insert("result".into(), result);
+         results.push(json!({
+             "id": tile.id,
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/src/query/dates.rs tree/src/query/dates.rs
+--- base/src/query/dates.rs	2026-12-04 15:20:10
++++ tree/src/query/dates.rs	2026-12-04 18:02:15
+@@ -75,13 +75,19 @@
+ pub struct Parsed {
+     pub time: ZonedDateTime,
+     pub delta: Option<Delta>,
++    /// The relative amount would move the time past what a time holds, so it wasn't moved; [`check`] refuses it.
++    pub unreachable: bool,
+ }
+ 
+ /// Parses an absolute date (ISO 8601, naive means UTC) or a relative one (`-7d`, `-1dStart`, `mStart`, `-24h`…),
+ /// like PostHog's `relative_date_parse_with_delta_mapping`. Text that matches neither means `now`.
+ pub fn parse(text: &str, now: &ZonedDateTime, truncate: bool) -> Parsed {
+     if let Some(time) = parse_absolute(text) {
+-        return Parsed { time, delta: None };
++        return Parsed {
++            time,
++            delta: None,
++            unreachable: false,
++        };
+     }
+     let Some((number, kind, position)) = relative_parts(text) else {
+         return Parsed {
+@@ -90,6 +96,7 @@
+                 empty: true,
+                 ..Delta::default()
+             }),
++            unreachable: false,
+         };
+     };
+     let mut time = now.clone();
+@@ -127,21 +134,23 @@
+     let span = match kind {
+         'h' => {
+             delta.hours = number.is_some();
+-            amount.hours()
++            Span::new().try_hours(amount).ok()
+         }
+         'd' => {
+             delta.days = number;
+-            amount.days()
++            Span::new().try_days(amount).ok()
+         }
+-        'w' => amount.weeks(),
+-        'm' => amount.months(),
+-        'M' => amount.minutes(),
+-        's' => amount.seconds(),
+-        'q' => (amount * 3).months(),
+-        'y' => amount.years(),
+-        _ => Span::new(),
++        'w' => Span::new().try_weeks(amount).ok(),
++        'm' => Span::new().try_months(amount).ok(),
++        'M' => Span::new().try_minutes(amount).ok(),
++        's' => Span::new().try_seconds(amount).ok(),
++        'q' => (amount.checked_mul(3)).and_then(|months| Span::new().try_months(months).ok()),
++        'y' => Span::new().try_years(amount).ok(),
++        _ => Some(Span::new()),
+     };
+-    time = add(&time, span.negate());
++    let moved = span.and_then(|span| time.checked_add(span.negate()).ok());
++    let unreachable = moved.is_none();
++    time = moved.unwrap_or(time);
+     if kind == 'q'
+         && let Some(start) = position
+     {
+@@ -169,9 +178,35 @@
+     Parsed {
+         time,
+         delta: Some(delta),
++        unreachable,
+     }
+ }
+ 
++/// Refuses a date of `query` (its `dateRange`, `compareFilter.compare_to`, a recordings query's own dates, and those
++/// of a `source` it wraps) whose relative amount moves `now` past the times there are; PostHog's answer is a 500.
++pub fn check(query: &serde_json::Value, now: &ZonedDateTime) -> Result<(), QueryError> {
++    let texts = [
++        ("date_from", &query["dateRange"]["date_from"]),
++        ("date_to", &query["dateRange"]["date_to"]),
++        ("compare_to", &query["compareFilter"]["compare_to"]),
++        ("date_from", &query["date_from"]),
++        ("date_to", &query["date_to"]),
++    ];
++    for (name, text) in texts {
++        if let Some(text) = text.as_str()
++            && parse(text, now, false).unreachable
++        {
++            return Err(QueryError::new(format!(
++                "`{name}` {text:?} is further from now than a date can be."
++            )));
++        }
++    }
++    match query.get("source") {
++        Some(source) if source.is_object() => check(source, now),
++        _ => Ok(()),
++    }
++}
++
+ /// `-?(number)?(kind)(Start|End)?`, found anywhere in the text as PostHog's unanchored regex does.
+ fn relative_parts(text: &str) -> Option<(Option<i64>, char, Option<bool>)> {
+     let chars: Vec<char> = text.chars().collect();
+@@ -551,6 +586,41 @@
+ 
+     fn at(text: &str) -> String {
+         iso(&parse(text, &now(), false).time)
++    }
++
++    /// A relative amount past what a span holds, or one that moves the time past year 9999, leaves the time and is
++    /// marked unreachable, for every kind; it used to panic.
++    #[test]
++    fn unreachable_relative_dates_are_marked() {
++        for kind in "hdwmqysM".chars() {
++            for amount in [i64::MAX.to_string(), "999999999999".to_owned()] {
++                let text = format!("-{amount}{kind}");
++                let parsed = parse(&text, &now(), true);
++                assert!(parsed.unreachable, "{text}");
++            }
++            assert!(!parse(&format!("-3{kind}"), &now(), true).unreachable);
++        }
++        assert!(parse("-19000y", &now(), false).unreachable);
++        assert_eq!(at("-99999999999d"), "2026-12-01T10:15:30Z");
++        let query = |range: serde_json::Value| serde_json::json!({ "kind": "TrendsQuery", "dateRange": range });
++        assert!(
++            check(
++                &query(serde_json::json!({ "date_from": "-7d", "date_to": "-1d" })),
++                &now()
++            )
++            .is_ok()
++        );
++        let far = check(
++            &query(serde_json::json!({ "date_to": "-99999999999d" })),
++            &now(),
++        );
++        assert_eq!(
++            far.err().map(|error| error.0),
++            Some("`date_to` \"-99999999999d\" is further from now than a date can be.".to_owned())
++        );
++        let wrapped = serde_json::json!({ "kind": "InsightVizNode",
++            "source": { "compareFilter": { "compare": true, "compare_to": "-9999999y" } } });
++        assert!(check(&wrapped, &now()).is_err());
+     }
+ 
+     #[test]
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/src/query/filters.rs tree/src/query/filters.rs
+--- base/src/query/filters.rs	2026-12-04 15:20:10
++++ tree/src/query/filters.rs	2026-12-04 17:30:47
+@@ -366,28 +366,6 @@
+         })
+     }
+ 
+-    /// [`Property::text`] of [`Sql::property`] with every byte: a stored value that may have been cut is read from
+-    /// the JSON of its event, `events` by the uuid of `e`.
+-    pub fn whole_text(&mut self, kind: &str, key: &str) -> Result<String, QueryError> {
+-        let property = self.property(kind, key)?;
+-        let text = property.text();
+-        if !property.stored {
+-            return Ok(text);
+-        }
+-        let json = Property {
+-            json: "x.properties".to_owned(),
+-            path: self.binds.text(&format!("$.\"{key}\"")),
+-            column: false,
+-            stored: false,
+-        };
+-        let cut = format!("octet_length({text}) > {}", crate::web::MAX_TEXT - 4);
+-        // The subquery repeats the test: Turso runs it on every row, whatever the CASE says.
+-        Ok(format!(
+-            "(CASE WHEN {cut} THEN (SELECT {} FROM events x WHERE {cut} AND x.uuid = e.uuid) ELSE {text} END)",
+-            json.text()
+-        ))
+-    }
+-
+     /// A current property of the group at `index` the event names, read through its `g<index>` join;
+     /// `$group_key` is the key itself.
+     pub fn group_property(&mut self, index: i64, key: &str) -> Result<Property, QueryError> {
+@@ -769,11 +747,17 @@
+         )
+     }
+ 
+-    /// A breakdown value: text cut to 400 characters, with PostHog's sentinel for missing or empty.
++    /// The text cut to PostHog's 400 characters of a breakdown value. A stored column keeps more than 400 characters of
++    /// any value it cuts, so this is the same as the cut of the whole value.
++    pub fn breakdown_text(&self) -> String {
++        format!("substr({}, 1, 400)", self.text())
++    }
++
++    /// A trends breakdown value: [`Property::breakdown_text`], with PostHog's sentinel for missing or empty.
+     pub fn breakdown(&self) -> String {
+         format!(
+-            "COALESCE(NULLIF(substr({}, 1, 400), ''), '{NULL_VALUE}')",
+-            self.text()
++            "COALESCE(NULLIF({}, ''), '{NULL_VALUE}')",
++            self.breakdown_text()
+         )
+     }
+ }
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/src/query/formula.rs tree/src/query/formula.rs
+--- base/src/query/formula.rs	2026-12-04 15:20:10
++++ tree/src/query/formula.rs	2026-12-04 17:42:33
+@@ -283,6 +283,7 @@
+     /// A formula past [`MAX_FORMULA_BYTES`], [`MAX_FORMULA_DEPTH`] or [`MAX_FORMULA_NODES`] is refused here;
+     /// PostHog's own errors wait for a row, as there.
+     pub fn new(node: &FormulaNode) -> Result<Self, QueryError> {
++        super::within_name("A formula's `custom_name`", node.custom_name.as_deref())?;
+         let parsed = match parse(&node.formula) {
+             Ok(parsed) => Ok(parsed),
+             Err(Refusal::Invalid(error)) => Err(error),
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/src/query/funnels.rs tree/src/query/funnels.rs
+--- base/src/query/funnels.rs	2026-12-04 15:20:10
++++ tree/src/query/funnels.rs	2026-12-04 21:17:54
+@@ -13,8 +13,13 @@
+ use super::trends::{BreakdownFilter, earliest, stored_filter};
+ use super::web::view_column;
+ use super::{Answer, Failure, QueryError};
++use crate::api::rows::{Binds, Row};
+ 
+ const MAX_STEPS: usize = 32;
++/// The most rows one page of an every-event stream reads ([`Stream::every`]).
++const PAGE: usize = 100_000;
++/// The most distinct IDs one lookup of their persons binds.
++const PERSONS: usize = 10_000;
+ /// The most exclusions one funnel has; each is a branch of the stream statement when it names its own event.
+ const MAX_EXCLUSIONS: usize = 32;
+ /// The most properties one breakdown lists.
+@@ -86,7 +91,7 @@
+ }
+ 
+ /// One actor's way through the funnel: the timestamps of the steps it reached, in milliseconds.
+-#[derive(Debug, Clone)]
++#[derive(Debug, Clone, PartialEq)]
+ struct Path {
+     times: Vec<i64>,
+ }
+@@ -152,6 +157,8 @@
+                     "{kind} funnel steps aren't supported yet: use EventsNode."
+                 )));
+             }
++            super::within_name("A funnel step's `event`", step.event.as_deref())?;
++            super::within_name("A funnel step's `custom_name`", step.custom_name.as_deref())?;
+         }
+         let group = match query.aggregation_group_type_index {
+             Some(index) if !(0..crate::groups::MAX_GROUP_TYPES).contains(&index) => {
+@@ -277,8 +284,10 @@
+         funnel: &funnel,
+         millis: (0, 1),
+     };
+-    stream.events_statement(project)?;
+-    Ok(())
++    match stream.every_event() {
++        true => stream.pages(project, PAGE).map(drop),
++        false => stream.events_statement(project).map(drop),
++    }
+ }
+ 
+ pub async fn run(
+@@ -301,66 +310,15 @@
+     };
+     let range = Range::new(&input, interval, now, earliest);
+ 
+-    // The event stream: per actor, in time order.
+     let stream = Stream {
+         query,
+         funnel: &funnel,
+         millis: range.millis(),
+     };
+-    let mut built = stream.events_statement(project)?;
+-    if web.rebuilding().is_none()
+-        && let Some(mixed) = stream.mixed_statement(project)
+-    {
+-        built = mixed;
+-    }
+-    let (sql, statement) = built;
+-    let mut types = vec![Type::String, Type::I64, Type::I64, Type::I64];
+-    types.extend(std::iter::repeat_n(Type::String, funnel.breakdown.len()));
+-    let rows = sql.binds.query(db, &statement, &types).await?;
++    let groups = paths(db, web, project, &stream, (PAGE, PERSONS)).await?;
+ 
+-    // Walk each actor's stream.
+     let step_count = steps.len();
+     let last = step_count - 1;
+-    let mut groups: BTreeMap<Vec<String>, Vec<Path>> = BTreeMap::new();
+-    let mut at = 0;
+-    while at < rows.len() {
+-        let actor = rows[at].text(0);
+-        let mut stream = Vec::new();
+-        while at < rows.len() && rows[at].text(0) == actor {
+-            let row = &rows[at];
+-            let bits =
+-                |mask: i64, count: usize| (0..count).map(|bit| mask >> bit & 1 == 1).collect();
+-            stream.push(StreamEvent {
+-                at: row.int(1),
+-                steps: bits(row.int(2), step_count),
+-                exclusions: bits(row.int(3), funnel.exclusions.len()),
+-                breakdown: (0..funnel.breakdown.len())
+-                    .map(|index| row.text(4 + index))
+-                    .collect(),
+-            });
+-            at += 1;
+-        }
+-        let path = match funnel.order {
+-            Order::Unordered => unordered(&stream, step_count, funnel.window_ms),
+-            _ => ordered(
+-                &stream,
+-                step_count,
+-                &funnel.exclusions,
+-                funnel.window_ms,
+-                funnel.order == Order::Strict,
+-            ),
+-        };
+-        let Some(path) = path else {
+-            continue;
+-        };
+-        let value = if funnel.breakdown.is_empty() {
+-            Vec::new()
+-        } else {
+-            attribute(&stream, funnel.last_touch, funnel.breakdown.len())
+-        };
+-        groups.entry(value).or_default().push(path);
+-    }
+-
+     let completers: Vec<f64> = groups
+         .values()
+         .flatten()
+@@ -437,6 +395,217 @@
+     })
+ }
+ 
++/// Each actor's path by breakdown value, the paths of a value in the order of their actors.
++type Paths = BTreeMap<Vec<String>, Vec<Path>>;
++
++/// The paths of the actors in `stream`; `sizes` are the page and person lookup sizes of [`Stream::every`].
++async fn paths(
++    db: &toasty::Db,
++    web: &crate::web::Fill,
++    project: uuid::Uuid,
++    stream: &Stream<'_>,
++    sizes: (usize, usize),
++) -> Result<Paths, Failure> {
++    let funnel = stream.funnel;
++    if stream.every_event() {
++        let pages = stream.pages(project, sizes.0)?;
++        let every = stream.every(db, project, pages, sizes.1).await?;
++        return Ok(walk_every(funnel, &every));
++    }
++    let mut built = stream.events_statement(project)?;
++    if web.rebuilding().is_none()
++        && let Some(mixed) = stream.mixed_statement(project)
++    {
++        built = mixed;
++    }
++    let (sql, statement) = built;
++    let mut types = vec![Type::String, Type::I64, Type::I64, Type::I64];
++    types.extend(std::iter::repeat_n(Type::String, funnel.breakdown.len()));
++    let rows = sql.binds.query(db, &statement, &types).await?;
++    Ok(walk_rows(funnel, &rows))
++}
++
++/// The paths of rows sorted by actor and time: actor, time, the two masks, then the breakdown values.
++fn walk_rows(funnel: &Funnel, rows: &[Row]) -> Paths {
++    let mut groups = Paths::new();
++    for actor in rows.chunk_by(|a, b| a.text(0) == b.text(0)) {
++        let stream: Vec<StreamEvent> = (actor.iter())
++            .map(|row| StreamEvent {
++                at: row.int(1),
++                steps: bits(row.int(2), funnel.steps.len()),
++                exclusions: bits(row.int(3), funnel.exclusions.len()),
++                breakdown: (0..funnel.breakdown.len())
++                    .map(|index| row.text(4 + index))
++                    .collect(),
++            })
++            .collect();
++        walk(funnel, &stream, &mut groups);
++    }
++    groups
++}
++
++/// The low `count` bits of `mask`.
++fn bits(mask: i64, count: usize) -> Vec<bool> {
++    (0..count).map(|bit| mask >> bit & 1 == 1).collect()
++}
++
++/// Adds the path of one actor's stream to `groups`, under its breakdown value, when it entered the funnel.
++fn walk(funnel: &Funnel, stream: &[StreamEvent], groups: &mut Paths) {
++    let steps = funnel.steps.len();
++    let path = match funnel.order {
++        Order::Unordered => unordered(stream, steps, funnel.window_ms),
++        _ => ordered(
++            stream,
++            steps,
++            &funnel.exclusions,
++            funnel.window_ms,
++            funnel.order == Order::Strict,
++        ),
++    };
++    let Some(path) = path else {
++        return;
++    };
++    let value = if funnel.breakdown.is_empty() {
++        Vec::new()
++    } else {
++        attribute(stream, funnel.last_touch, funnel.breakdown.len())
++    };
++    groups.entry(value).or_default().push(path);
++}
++
++/// The paths of the actors of an every-event stream, each actor's events walked as [`walk`] walks them.
++fn walk_every(funnel: &Funnel, every: &Every) -> Paths {
++    let mut groups = Paths::new();
++    for actor in every.events.chunk_by(|a, b| a.actor == b.actor) {
++        let events: Vec<StreamEvent> = (actor.iter())
++            .map(|event| StreamEvent {
++                at: event.at,
++                steps: bits(event.steps.into(), funnel.steps.len()),
++                exclusions: bits(event.exclusions.into(), funnel.exclusions.len()),
++                breakdown: every.values[event.value as usize].clone(),
++            })
++            .collect();
++        walk(funnel, &events, &mut groups);
++    }
++    groups
++}
++
++/// One event of an every-event stream: its actor (a rank once sorted), breakdown value (an index), time, uuid and masks.
++struct Compact {
++    actor: u32,
++    value: u32,
++    at: i64,
++    uuid: [u8; 16],
++    steps: u32,
++    exclusions: u32,
++}
++
++/// An every-event stream, sorted as `ORDER BY actor, time, uuid` sorts it, and its distinct breakdown values.
++struct Every {
++    events: Vec<Compact>,
++    values: Vec<Vec<String>>,
++}
++
++/// The pages of an every-event stream: its `SELECT … WHERE` and conditions, and whether its actors are distinct IDs.
++struct Pages {
++    select: String,
++    conditions: String,
++    binds: Binds,
++    by_id: bool,
++    /// A row reads `e.properties`, a seek into the table: one pass in time order then reads each table page once.
++    by_time: bool,
++    page: usize,
++    millis: (i64, i64),
++}
++
++impl Pages {
++    /// The page of the events named `name` (all of them when `None`) that follows `after` (a time and a uuid), or the
++    /// first one; in the order of an index, so Turso stops after the page.
++    fn statement(&self, name: Option<&str>, after: Option<(i64, [u8; 16])>) -> (Binds, String) {
++        let (lower, upper) = self.millis;
++        let mut binds = self.binds.clone();
++        let event = name.map_or(String::new(), |name| {
++            format!(" AND e.event = {}", binds.text(name))
++        });
++        let from = binds.int(after.map_or(lower, |(at, _)| at));
++        let to = binds.int(upper);
++        let past = match after {
++            Some((_, id)) => format!(
++                " AND (e.timestamp_ms > {from} OR e.uuid > {})",
++                binds.uuid(uuid::Uuid::from_bytes(id))
++            ),
++            None => String::new(),
++        };
++        let statement = format!(
++            "{}{event} AND e.timestamp_ms >= {from} AND e.timestamp_ms <= {to}{past}{} \
++             ORDER BY e.timestamp_ms, e.uuid LIMIT {}",
++            self.select, self.conditions, self.page
++        );
++        (binds, statement)
++    }
++}
++
++/// Distinct items, each numbered by when it was first seen.
++struct Numbered<T> {
++    numbers: std::collections::HashMap<T, u32>,
++    items: Vec<T>,
++}
++
++impl<T: std::hash::Hash + Eq + Clone> Numbered<T> {
++    fn new() -> Self {
++        Self {
++            numbers: std::collections::HashMap::new(),
++            items: Vec::new(),
++        }
++    }
++
++    fn number(&mut self, item: T) -> u32 {
++        if let Some(number) = self.numbers.get(&item) {
++            return *number;
++        }
++        let number = self.items.len() as u32;
++        self.numbers.insert(item.clone(), number);
++        self.items.push(item);
++        number
++    }
++}
++
++/// The actor of each distinct ID as [`ACTOR`] names it, its person's id in hex or else `d:` and the ID; looked up
++/// `batch` IDs at a time.
++async fn actors(
++    db: &toasty::Db,
++    project: uuid::Uuid,
++    ids: Vec<String>,
++    batch: usize,
++) -> Result<Vec<String>, Failure> {
++    let mut found = std::collections::HashMap::new();
++    for chunk in ids.chunks(batch.max(1)) {
++        let (binds, statement) = persons_statement(project, chunk);
++        for row in binds
++            .query(db, &statement, &[Type::String, Type::String])
++            .await?
++        {
++            found.insert(row.text(0), row.text(1));
++        }
++    }
++    Ok(ids
++        .into_iter()
++        .map(|id| found.remove(&id).unwrap_or_else(|| format!("d:{id}")))
++        .collect())
++}
++
++/// Each of `ids` that has a person, with its person's id in hex: one seek of the distinct ID index per ID, which
++/// `json_each` values reach only through a `CAST`.
++fn persons_statement(project: uuid::Uuid, ids: &[String]) -> (Binds, String) {
++    let mut binds = Binds::new(project);
++    let list = binds.text(&Value::from(ids.to_vec()).to_string());
++    let statement = format!(
++        "SELECT j.value, hex(d.person_id) FROM json_each({list}) j CROSS JOIN person_distinct_ids d \
++         ON d.project_id = ?1 AND d.distinct_id = CAST(j.value AS TEXT) WHERE d.person_id IS NOT NULL"
++    );
++    (binds, statement)
++}
++
+ /// The funnel's event stream over `millis`: per actor and time, the steps and the exclusions each event matches
+ /// (bit `k` of a mask for step or exclusion `k`), and its breakdown values.
+ struct Stream<'a> {
+@@ -524,8 +693,8 @@
+             .iter()
+             .map(|(kind, key, index)| {
+                 let text = match index {
+-                    Some(index) => sql.group_property(*index, key)?.text(),
+-                    None => sql.whole_text(kind, key)?,
++                    Some(index) => sql.group_property(*index, key)?.breakdown_text(),
++                    None => sql.property(kind, key)?.breakdown_text(),
+                 };
+                 Ok(format!("COALESCE({text}, '')"))
+             })
+@@ -553,9 +722,114 @@
+         })
+     }
+ 
+-    /// The stream from `events`: a [`union`] of the step events, or every event of the range for strict funnels and
+-    /// steps without an event.
++    /// Whether the stream holds every event of the range: strict funnels, and funnels with an entity without an event.
++    fn every_event(&self) -> bool {
++        self.funnel.order == Order::Strict || self.entities().any(|entity| entity.event.is_none())
++    }
++
++    /// The every-event stream read from `pages`, by event name or in time order ([`Pages::by_time`]), persons looked
++    /// up `batch` IDs at a time, and sorted here: as one statement, Turso sorts it slowly and Toasty holds every row.
++    async fn every(
++        &self,
++        db: &toasty::Db,
++        project: uuid::Uuid,
++        pages: Pages,
++        batch: usize,
++    ) -> Result<Every, Failure> {
++        let mut types = vec![Type::String, Type::I64, Type::I64, Type::I64];
++        types.extend(std::iter::repeat_n(
++            Type::String,
++            self.funnel.breakdown.len(),
++        ));
++        types.push(Type::Bytes);
++        let id_at = types.len() - 1;
++        let (mut keys, mut values, mut events) = (Numbered::new(), Numbered::new(), Vec::new());
++        let names = match pages.by_time {
++            true => vec![None],
++            false => (event_names(db, project, self.millis).await?.into_iter())
++                .map(Some)
++                .collect(),
++        };
++        for name in &names {
++            let mut after: Option<(i64, [u8; 16])> = None;
++            loop {
++                let (binds, statement) = pages.statement(name.as_deref(), after);
++                let rows = binds.query(db, &statement, &types).await?;
++                for row in &rows {
++                    events.push(Compact {
++                        actor: keys.number(row.text(0)),
++                        value: values.number((4..id_at).map(|index| row.text(index)).collect()),
++                        at: row.int(1),
++                        uuid: row.bytes(id_at).try_into().unwrap_or_default(),
++                        steps: row.int(2) as u32,
++                        exclusions: row.int(3) as u32,
++                    });
++                }
++                if rows.len() < pages.page {
++                    break;
++                }
++                after = events.last().map(|event| (event.at, event.uuid));
++            }
++        }
++        let actors = if pages.by_id {
++            actors(db, project, keys.items, batch).await?
++        } else {
++            keys.items
++        };
++        let mut order: Vec<usize> = (0..actors.len()).collect();
++        order.sort_unstable_by(|a, b| actors[*a].cmp(&actors[*b]));
++        // The distinct IDs of one person share its rank.
++        let mut ranks = vec![0_u32; actors.len()];
++        for at in 1..order.len() {
++            let same = actors[order[at - 1]] == actors[order[at]];
++            ranks[order[at]] = ranks[order[at - 1]] + u32::from(!same);
++        }
++        for event in &mut events {
++            event.actor = ranks[event.actor as usize];
++        }
++        events.sort_unstable_by_key(|event| (event.actor, event.at, event.uuid));
++        Ok(Every {
++            events,
++            values: values.items,
++        })
++    }
++
++    /// How [`Stream::every`] reads pages of at most `page` rows.
++    fn pages(&self, project: uuid::Uuid, page: usize) -> Result<Pages, QueryError> {
++        let funnel = self.funnel;
++        let mut sql = Sql::new(project);
++        let Parts {
++            mut columns,
++            mut joins,
++            conditions,
++        } = self.parts(&mut sql, None)?;
++        // Without person properties a person actor is looked up once per distinct ID, not joined to every event.
++        let by_id = funnel.group.is_none() && !funnel.by_session && !sql.person;
++        if by_id {
++            columns[0] = "e.distinct_id".to_owned();
++            joins = sql.group_joins("e");
++        }
++        let select = format!(
++            "SELECT {}, e.uuid FROM events e {joins} WHERE e.project_id = ?1",
++            columns.join(", ")
++        );
++        let conditions: String = (conditions.iter())
++            .map(|condition| format!(" AND {condition}"))
++            .collect();
++        Ok(Pages {
++            by_time: select.contains("e.properties") || conditions.contains("e.properties"),
++            select,
++            conditions,
++            binds: sql.binds,
++            by_id,
++            page: page.max(1),
++            millis: self.millis,
++        })
++    }
++
++    /// The stream of a funnel that is not strict and whose entities all name their event: a [`union`] of their events.
+     fn events_statement(&self, project: uuid::Uuid) -> Result<(Sql, String), QueryError> {
++        debug_assert!(!self.every_event());
+         let mut sql = Sql::new(project);
+         let (lower, upper) = self.millis;
+         let in_range = format!(
+@@ -566,23 +840,14 @@
+         let Parts {
+             columns,
+             joins,
+-            mut conditions,
++            conditions,
+         } = self.parts(&mut sql, None)?;
+-        let named: Option<Vec<&str>> = self
+-            .entities()
+-            .map(|entity| entity.event.as_deref())
++        let names: Vec<&str> = (self.entities())
++            .filter_map(|entity| entity.event.as_deref())
+             .collect();
+-        let events = match named.filter(|_| self.funnel.order != Order::Strict) {
+-            Some(names) => {
+-                let outside = format!("{} {joins} {}", columns.join(", "), conditions.join(" "));
+-                let read = event_columns(&outside, true);
+-                union(&mut sql, &names, &read, &in_range)
+-            }
+-            None => {
+-                conditions.splice(0..0, ["e.project_id = ?1".to_owned(), in_range]);
+-                "events e".to_owned()
+-            }
+-        };
++        let outside = format!("{} {joins} {}", columns.join(", "), conditions.join(" "));
++        let read = event_columns(&outside, true);
++        let events = union(&mut sql, &names, &read, &in_range);
+         let filtered = if conditions.is_empty() {
+             String::new()
+         } else {
+@@ -717,6 +982,25 @@
+     read
+ }
+ 
++/// The names of the project's events in `millis`, by a skip scan of the event index: a few seeks per name.
++async fn event_names(
++    db: &toasty::Db,
++    project: uuid::Uuid,
++    (lower, upper): (i64, i64),
++) -> Result<Vec<String>, Failure> {
++    let mut binds = Binds::new(project);
++    let (from, to) = (binds.int(lower), binds.int(upper));
++    let statement = format!(
++        "WITH RECURSIVE names(n) AS (SELECT (SELECT e.event FROM events e WHERE e.project_id = ?1 \
++         ORDER BY e.event LIMIT 1) UNION ALL SELECT (SELECT e.event FROM events e WHERE e.project_id = ?1 \
++         AND e.event > names.n ORDER BY e.event LIMIT 1) FROM names WHERE names.n IS NOT NULL) \
++         SELECT n FROM names WHERE n IS NOT NULL AND EXISTS (SELECT 1 FROM events e WHERE e.project_id = ?1 \
++         AND e.event = names.n AND e.timestamp_ms >= {from} AND e.timestamp_ms <= {to})"
++    );
++    let rows = binds.query(db, &statement, &[Type::String]).await?;
++    Ok(rows.iter().map(|row| row.text(0)).collect())
++}
++
+ /// `(… UNION ALL …) e`: the events of each name in `names`, once each, in `in_range` (on `e`), with
+ /// the `read` columns; Turso seeks the event index for each branch, not for an `OR` or `IN` of names.
+ pub(super) fn union(sql: &mut Sql, names: &[&str], read: &str, in_range: &str) -> String {
+@@ -1137,7 +1421,9 @@
+             funnel: &funnel,
+             millis: (0, 1),
+         };
+-        stream.events_statement(project).ok()?;
++        if !stream.every_event() {
++            stream.events_statement(project).ok()?;
++        }
+         stream.mixed_statement(project)
+     }
+ 
+@@ -1167,20 +1453,17 @@
+         }
+     }
+ 
+-    /// A funnel whose `$pageview` or `$screen` branch reads `web_views` answers as it does from `events`: over
+-    /// generated events with mean property values, merged persons and ties, for every column key as a breakdown and
+-    /// under every operator, and mixed funnels with every order, exclusions, windows, attributions and views.
+-    #[tokio::test]
+-    async fn funnels_answer_the_same_from_views_as_from_events() {
+-        let db = crate::db::open("turso::memory:").await.unwrap();
+-        let project = uuid::Uuid::now_v7();
+-        let mut dice = Dice(23);
++    /// Stores 400 generated events in `project`: mean property values, merged persons, a person-less ID, groups,
++    /// sessions, and events at the same millisecond as their actor's last one.
++    async fn seed(db: &toasty::Db, project: uuid::Uuid, dice: &mut Dice) {
+         let mut values = mean_values();
+         // Around the 2 KiB a column keeps: uncut, and cut inside a character.
+         values.extend([
+             Some(json!("x".repeat(2_046))),
+             Some(json!(format!("z{}", "é".repeat(1_024)))),
+             Some(json!("w".repeat(2_050))),
++            Some(json!(format!("{}A", "L".repeat(2_100)))),
++            Some(json!(format!("{}B", "L".repeat(2_100)))),
+         ]);
+         let ids = [
+             "u0", "u1", "u2", "u3", "a0", "a1", "a2", "solo", "ghost", "g",
+@@ -1255,8 +1538,96 @@
+                 at,
+             ));
+         }
+-        store(&db, project, sent).await;
++        store(db, project, sent).await;
++    }
+ 
++    /// A funnel of 2 to 4 random steps, with random filters, breakdowns, order, options and actors.
++    fn random_funnel(dice: &mut Dice) -> Value {
++        let filters = |dice: &mut Dice| {
++            let (operator, value) = dice.pick(&operations()).clone();
++            filter(dice.pick(&VIEW_KEYS), operator, &value)
++        };
++        let person =
++            json!({ "key": "plan", "value": ["pro"], "operator": "exact", "type": "person" });
++        let events = [
++            Some("$pageview"),
++            Some("$screen"),
++            Some("signup"),
++            Some("purchase"),
++        ];
++        let mut steps = Vec::new();
++        for _ in 0..2 + dice.below(3) {
++            let event = if dice.below(15) == 0 {
++                None
++            } else {
++                *dice.pick(&events)
++            };
++            let properties = match dice.below(6) {
++                0 | 1 => json!([filters(dice)]),
++                2 => json!([person.clone()]),
++                _ => Value::Null,
++            };
++            steps.push(step(event, properties));
++        }
++        let mut case = funnel(json!(steps));
++        case["properties"] = match dice.below(6) {
++            0 => json!([filters(dice)]),
++            1 => json!({ "type": "OR", "values": [filters(dice), person.clone()] }),
++            2 => {
++                json!([{ "key": "$lib", "value": "web", "operator": "exact", "type": "event" }])
++            }
++            _ => Value::Null,
++        };
++        let column = *dice.pick(&VIEW_KEYS);
++        case["breakdownFilter"] = match dice.below(7) {
++            0 | 1 => json!({ "breakdown": column, "breakdown_limit": 1 + dice.below(4) }),
++            2 => json!({ "breakdown": "plan", "breakdown_type": "person" }),
++            3 => json!({ "breakdown": [column, "$lib"], "breakdown_type": "event" }),
++            4 => {
++                json!({ "breakdown": "name", "breakdown_type": "group", "breakdown_group_type_index": 0 })
++            }
++            _ => Value::Null,
++        };
++        let order = *dice.pick(&["ordered", "ordered", "unordered", "strict"]);
++        let mut options = json!({
++            "funnelOrderType": order,
++            "breakdownAttributionType": dice.pick(&["first_touch", "last_touch"]),
++            "funnelVizType": dice.pick(&["steps", "steps", "time_to_convert", "flow"]),
++        });
++        if dice.below(2) == 0 {
++            let (count, unit) = *dice.pick(&[(1, "hour"), (2, "day"), (30, "minute"), (1, "week")]);
++            options["funnelWindowInterval"] = json!(count);
++            options["funnelWindowIntervalUnit"] = json!(unit);
++        }
++        if dice.below(3) == 0 {
++            let excluded = dice.pick(&["$autocapture", "$screen", "$pageview"]);
++            let properties = if dice.below(2) == 0 {
++                json!([filters(dice)])
++            } else {
++                Value::Null
++            };
++            options["exclusions"] =
++                json!([{ "kind": "EventsNode", "event": excluded, "properties": properties }]);
++        }
++        match dice.below(10) {
++            0 => options["funnelAggregateByHogQL"] = json!("properties.$session_id"),
++            1 => case["aggregation_group_type_index"] = json!(0),
++            _ => {}
++        }
++        case["funnelsFilter"] = options;
++        case
++    }
++
++    /// A funnel whose `$pageview` or `$screen` branch reads `web_views` answers as it does from `events`: over
++    /// generated events with mean property values, merged persons and ties, for every column key as a breakdown and
++    /// under every operator, and mixed funnels with every order, exclusions, windows, attributions and views.
++    #[tokio::test]
++    async fn funnels_answer_the_same_from_views_as_from_events() {
++        let db = crate::db::open("turso::memory:").await.unwrap();
++        let project = uuid::Uuid::now_v7();
++        let mut dice = Dice(23);
++        seed(&db, project, &mut dice).await;
++
+         let mut cases = Vec::new();
+         // Every key as a breakdown; every operation on `$pathname` and `$browser`, every sixth on the other keys.
+         for (n, key) in VIEW_KEYS.iter().enumerate() {
+@@ -1301,81 +1672,8 @@
+                 cases.push(case);
+             }
+         }
+-        let filters = |dice: &mut Dice| {
+-            let (operator, value) = dice.pick(&operations()).clone();
+-            filter(dice.pick(&VIEW_KEYS), operator, &value)
+-        };
+-        let person =
+-            json!({ "key": "plan", "value": ["pro"], "operator": "exact", "type": "person" });
+-        let events = [
+-            Some("$pageview"),
+-            Some("$screen"),
+-            Some("signup"),
+-            Some("purchase"),
+-        ];
+         for _ in 0..50 {
+-            let mut steps = Vec::new();
+-            for _ in 0..2 + dice.below(3) {
+-                let event = if dice.below(15) == 0 {
+-                    None
+-                } else {
+-                    *dice.pick(&events)
+-                };
+-                let properties = match dice.below(6) {
+-                    0 | 1 => json!([filters(&mut dice)]),
+-                    2 => json!([person.clone()]),
+-                    _ => Value::Null,
+-                };
+-                steps.push(step(event, properties));
+-            }
+-            let mut case = funnel(json!(steps));
+-            case["properties"] = match dice.below(6) {
+-                0 => json!([filters(&mut dice)]),
+-                1 => json!({ "type": "OR", "values": [filters(&mut dice), person.clone()] }),
+-                2 => {
+-                    json!([{ "key": "$lib", "value": "web", "operator": "exact", "type": "event" }])
+-                }
+-                _ => Value::Null,
+-            };
+-            let column = *dice.pick(&VIEW_KEYS);
+-            case["breakdownFilter"] = match dice.below(7) {
+-                0 | 1 => json!({ "breakdown": column, "breakdown_limit": 1 + dice.below(4) }),
+-                2 => json!({ "breakdown": "plan", "breakdown_type": "person" }),
+-                3 => json!({ "breakdown": [column, "$lib"], "breakdown_type": "event" }),
+-                4 => {
+-                    json!({ "breakdown": "name", "breakdown_type": "group", "breakdown_group_type_index": 0 })
+-                }
+-                _ => Value::Null,
+-            };
+-            let order = *dice.pick(&["ordered", "ordered", "unordered", "strict"]);
+-            let mut options = json!({
+-                "funnelOrderType": order,
+-                "breakdownAttributionType": dice.pick(&["first_touch", "last_touch"]),
+-                "funnelVizType": dice.pick(&["steps", "steps", "time_to_convert", "flow"]),
+-            });
+-            if dice.below(2) == 0 {
+-                let (count, unit) =
+-                    *dice.pick(&[(1, "hour"), (2, "day"), (30, "minute"), (1, "week")]);
+-                options["funnelWindowInterval"] = json!(count);
+-                options["funnelWindowIntervalUnit"] = json!(unit);
+-            }
+-            if dice.below(3) == 0 {
+-                let excluded = dice.pick(&["$autocapture", "$screen", "$pageview"]);
+-                let properties = if dice.below(2) == 0 {
+-                    json!([filters(&mut dice)])
+-                } else {
+-                    Value::Null
+-                };
+-                options["exclusions"] =
+-                    json!([{ "kind": "EventsNode", "event": excluded, "properties": properties }]);
+-            }
+-            match dice.below(10) {
+-                0 => options["funnelAggregateByHogQL"] = json!("properties.$session_id"),
+-                1 => case["aggregation_group_type_index"] = json!(0),
+-                _ => {}
+-            }
+-            case["funnelsFilter"] = options;
+-            cases.push(case);
++            cases.push(random_funnel(&mut dice));
+         }
+ 
+         let (stale, current) = (behind(), Fill::default());
+@@ -1701,6 +1999,152 @@
+         }
+     }
+ 
++    /// The paths of an every-event stream read as before: one statement over the range, sorted by Turso.
++    async fn whole(
++        db: &toasty::Db,
++        project: uuid::Uuid,
++        stream: &Stream<'_>,
++    ) -> Result<Paths, Failure> {
++        let mut sql = Sql::new(project);
++        let (lower, upper) = stream.millis;
++        let in_range = format!(
++            "e.timestamp_ms >= {} AND e.timestamp_ms <= {}",
++            sql.binds.int(lower),
++            sql.binds.int(upper)
++        );
++        let Parts {
++            columns,
++            joins,
++            mut conditions,
++        } = stream.parts(&mut sql, None)?;
++        conditions.splice(0..0, ["e.project_id = ?1".to_owned(), in_range]);
++        let statement = format!(
++            "SELECT {} FROM events e {joins} WHERE {} ORDER BY 1, 2, e.uuid",
++            columns.join(", "),
++            conditions.join(" AND ")
++        );
++        let mut types = vec![Type::String, Type::I64, Type::I64, Type::I64];
++        types.extend(std::iter::repeat_n(
++            Type::String,
++            stream.funnel.breakdown.len(),
++        ));
++        let rows = sql.binds.query(db, &statement, &types).await?;
++        Ok(walk_rows(stream.funnel, &rows))
++    }
++
++    /// Every-event streams read in pages, by event name and in time order, and sorted here give each actor the path one
++    /// statement sorted by Turso gave: random strict funnels and funnels with a step without an event, in pages of 7
++    /// rows and person lookups of 3 IDs, over ties, merged persons, a person-less ID, person filters, groups, sessions.
++    #[tokio::test]
++    async fn every_event_streams_walk_as_one_sorted_statement() {
++        let db = crate::db::open("turso::memory:").await.unwrap();
++        let project = uuid::Uuid::now_v7();
++        let mut dice = Dice(41);
++        seed(&db, project, &mut dice).await;
++        let now = ZonedDateTime::now().with_time_zone(jiff::tz::TimeZone::UTC);
++        let (mut compared, mut entered) = (0, 0);
++        while compared < 80 {
++            let mut case = random_funnel(&mut dice);
++            let steps = case["series"].as_array().map_or(0, Vec::len);
++            if dice.below(2) == 0 {
++                case["funnelsFilter"]["funnelOrderType"] = json!("strict");
++            } else {
++                case["series"][dice.below(steps)]["event"] = Value::Null;
++            }
++            let query: FunnelsQuery = serde_json::from_value(case.clone()).unwrap();
++            let Ok(funnel) = Funnel::parse(&query) else {
++                continue;
++            };
++            let input = query.date_range.clone().unwrap_or_default();
++            let range = Range::new(&input, Interval::Day, &now, None);
++            let stream = Stream {
++                query: &query,
++                funnel: &funnel,
++                millis: range.millis(),
++            };
++            assert!(stream.every_event(), "{case}");
++            let Ok(before) = whole(&db, project, &stream).await else {
++                panic!("{case}");
++            };
++            for by_time in [false, true] {
++                let mut pages = stream.pages(project, 7).unwrap();
++                pages.by_time = by_time;
++                let Ok(every) = stream.every(&db, project, pages, 3).await else {
++                    panic!("{case}");
++                };
++                assert_eq!(walk_every(&funnel, &every), before, "{by_time} {case}");
++            }
++            compared += 1;
++            entered += usize::from(!before.is_empty());
++        }
++        assert!(entered * 10 > compared * 8, "{entered} of {compared}");
++    }
++
++    /// A page of an every-event stream seeks an index in its order, with no sorter, so Turso stops at the page's end:
++    /// the event index alone by name, or the time index when rows read their properties. The person lookup seeks the
++    /// distinct ID index once per ID.
++    #[tokio::test]
++    async fn every_event_pages_read_the_event_index_in_order() {
++        const EVENT_SEEK: &str = "SEARCH e USING COVERING INDEX \
++            index_events_by_project_id_and_event_and_timestamp_ms_and_uuid_and_distinct_id \
++            (project_id=? AND event=? AND timestamp_ms>=? AND timestamp_ms<=?)";
++        let db = crate::db::open("turso::memory:").await.unwrap();
++        let project = uuid::Uuid::now_v7();
++        const TIME_SEEK: &str = "SEARCH e USING INDEX index_events_by_project_id_and_timestamp_ms_and_uuid \
++            (project_id=? AND timestamp_ms>=? AND timestamp_ms<=?)";
++        let strict = json!({ "funnelOrderType": "strict" });
++        let browser = json!({ "breakdown": "$browser", "breakdown_type": "event" });
++        let cases = [
++            (
++                step(Some("signup"), Value::Null),
++                strict.clone(),
++                Value::Null,
++            ),
++            (step(None, Value::Null), json!({}), Value::Null),
++            (
++                step(Some("signup"), Value::Null),
++                strict.clone(),
++                browser.clone(),
++            ),
++            (step(None, Value::Null), json!({}), browser),
++        ];
++        for (second, options, breakdown) in cases {
++            let broken = !breakdown.is_null();
++            let mut query = funnel(json!([step(Some("$pageview"), Value::Null), second]));
++            query["funnelsFilter"] = options;
++            query["breakdownFilter"] = breakdown;
++            let query: FunnelsQuery = serde_json::from_value(query).unwrap();
++            let funnel = Funnel::parse(&query).unwrap();
++            let stream = Stream {
++                query: &query,
++                funnel: &funnel,
++                millis: (0, 1),
++            };
++            let pages = stream.pages(project, PAGE).unwrap();
++            let (name, seek) = match pages.by_time {
++                true => (None, TIME_SEEK),
++                false => (Some("$pageview"), EVENT_SEEK),
++            };
++            assert_eq!(pages.by_time, broken);
++            for after in [None, Some((0, [7; 16]))] {
++                let (binds, statement) = pages.statement(name, after);
++                let plan = binds.plan(&db, &statement).await;
++                assert_eq!(plan.len(), 1, "{plan:?}");
++                assert!(plan[0].starts_with(seek), "{plan:?}");
++            }
++        }
++        let ids = ["a".to_owned(), "b".to_owned()];
++        let (binds, statement) = persons_statement(project, &ids);
++        let plan = binds.plan(&db, &statement).await;
++        assert_eq!(
++            plan,
++            [
++                "SCAN json_each AS j",
++                "SEARCH d USING INDEX sqlite_autoindex_person_distinct_ids_1 (project_id=? AND distinct_id=?)"
++            ]
++        );
++    }
++
+     /// The review's request that aborted a debug build on a 2 MiB thread: a step whose properties nest OR groups two
+     /// levels deep, with a `not_regex`.
+     #[tokio::test]
+@@ -1721,5 +2165,70 @@
+             let answer = answer(&db, &fill, uuid::Uuid::now_v7(), &query).await;
+             assert!(answer.get("results").is_some(), "{answer}");
+         }
++    }
++
++    /// The stream statements' texts depend only on the query's shape: two ranges, two windows and two breakdown limits
++    /// give one text each, so Turso's per-connection statement cache keeps one entry for each.
++    #[test]
++    fn stream_texts_depend_only_on_the_shape() {
++        let project = uuid::Uuid::now_v7();
++        let checkout = json!([
++            step(Some("$pageview"), Value::Null),
++            step(Some("signup"), Value::Null)
++        ]);
++        let anything = json!([
++            step(Some("$pageview"), Value::Null),
++            step(None, Value::Null)
++        ]);
++        let shapes = [
++            (checkout.clone(), json!({})),
++            (checkout.clone(), json!({ "funnelOrderType": "strict" })),
++            (anything, json!({})),
++            (checkout, json!({ "funnelOrderType": "unordered" })),
++        ];
++        for (steps, options) in shapes {
++            let mut texts = Vec::new();
++            for (millis, window, limit) in [
++                ((T0, T0 + 9 * HOUR), 14, 3),
++                ((T0 - HOUR, T0 + 40 * HOUR), 7, 5),
++            ] {
++                let mut query = funnel(steps.clone());
++                query["funnelsFilter"] = options.clone();
++                query["funnelsFilter"]["funnelWindowInterval"] = json!(window);
++                query["breakdownFilter"] =
++                    json!({ "breakdown": "$browser", "breakdown_limit": limit });
++                let query: FunnelsQuery = serde_json::from_value(query).unwrap();
++                let funnel = Funnel::parse(&query).unwrap();
++                let stream = Stream {
++                    query: &query,
++                    funnel: &funnel,
++                    millis,
++                };
++                let mut text = Vec::new();
++                if stream.every_event() {
++                    let pages = stream.pages(project, PAGE).unwrap();
++                    let after = Some((millis.0 + 5, [7; 16]));
++                    text.extend([
++                        pages.statement(Some("$pageview"), None).1,
++                        pages.statement(Some("x"), after).1,
++                        pages.statement(None, after).1,
++                    ]);
++                } else {
++                    text.push(stream.events_statement(project).unwrap().1);
++                    text.extend(
++                        stream
++                            .mixed_statement(project)
++                            .map(|(_, statement)| statement),
++                    );
++                }
++                texts.push(text);
++            }
++            assert_eq!(texts[0], texts[1], "{options}");
++        }
++        let ids = |count: usize| (0..count).map(|n| format!("u{n}")).collect::<Vec<_>>();
++        assert_eq!(
++            persons_statement(project, &ids(2)).1,
++            persons_statement(project, &ids(5)).1
++        );
+     }
+ }
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/src/query/mod.rs tree/src/query/mod.rs
+--- base/src/query/mod.rs	2026-12-04 15:20:10
++++ tree/src/query/mod.rs	2026-12-04 18:02:49
+@@ -161,6 +161,26 @@
+     }
+ }
+ 
++/// Refuses, before its statements run, a query whose answer holds at least `least` numbers, rows and retention counts
++/// unless it is empty, when that is past what the request has left; an answer that would have been empty is refused too.
++pub fn within_least(least: [usize; 3]) -> Result<(), QueryError> {
++    let units = [Unit::Numbers, Unit::Rows, Unit::Counts];
++    let past = share(|share| {
++        (units.into_iter().zip(least))
++            .map(|(unit, least)| (unit, share.done[unit as usize].saturating_add(least)))
++            .find(|(unit, total)| *total > unit.bound())
++    });
++    match past {
++        Some(Some((unit, total))) => Err(QueryError::new(format!(
++            "This request's answers would hold at least {total} {} in all; one request can hold at most {}. Compute \
++             fewer insights at once, or open this one on its own.",
++            unit.name(),
++            unit.bound()
++        ))),
++        _ => Ok(()),
++    }
++}
++
+ /// Ends the running query's count: an answer that is kept counts against the request's budget, a refused one doesn't.
+ fn settle(kept: bool) {
+     share(|share| {
+@@ -218,6 +238,19 @@
+     Ok(limit)
+ }
+ 
++/// The most characters of a name a request sets that its answer repeats on every row: an event, `name`, `custom_name`.
++pub const MAX_NAME_CHARS: usize = 400;
++
++/// Refuses `name`, the `what` of a request (such as "A series' `custom_name`"), past [`MAX_NAME_CHARS`] characters.
++pub fn within_name(what: &str, name: Option<&str>) -> Result<(), QueryError> {
++    match name.map(|name| name.chars().count()) {
++        Some(chars) if chars > MAX_NAME_CHARS => Err(QueryError::new(format!(
++            "{what} is {chars} characters long; it can be at most {MAX_NAME_CHARS}."
++        ))),
++        _ => Ok(()),
++    }
++}
++
+ pub enum Failure {
+     Invalid(QueryError),
+     Database(toasty::Error),
+@@ -395,6 +428,7 @@
+         _ => query,
+     };
+     let now = ZonedDateTime::now().with_time_zone(jiff::tz::TimeZone::UTC);
++    dates::check(source, &now)?;
+     let kind = source.get("kind").and_then(Value::as_str);
+     let answer = match kind {
+         Some("TrendsQuery") => {
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/src/query/retention/before.rs tree/src/query/retention/before.rs
+--- base/src/query/retention/before.rs	2026-12-04 15:20:10
++++ tree/src/query/retention/before.rs	2026-12-04 17:33:04
+@@ -1,4 +1,4 @@
+-//! Retention as it was counted before values were ranked in SQL, kept to compare answers with.
++//! Retention as it was counted before values were ranked in SQL, kept to compare answers with; values cut as now.
+ 
+ use std::collections::{BTreeMap, HashMap, HashSet};
+ 
+@@ -141,7 +141,7 @@
+     let breakdown_sql = match &breakdown {
+         Some(breakdown) => Some(format!(
+             "COALESCE({}, '')",
+-            read(&mut sql, breakdown)?.text()
++            read(&mut sql, breakdown)?.breakdown_text()
+         )),
+         None => None,
+     };
+@@ -242,7 +242,10 @@
+             None => None,
+         };
+         let value_column = match &breakdown {
+-            Some(breakdown) => format!("COALESCE({}, '')", read(&mut sql, breakdown)?.text()),
++            Some(breakdown) => format!(
++                "COALESCE({}, '')",
++                read(&mut sql, breakdown)?.breakdown_text()
++            ),
+             None => "''".to_owned(),
+         };
+         let mut conditions = vec!["e.project_id = ?1".to_owned()];
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/src/query/retention.rs tree/src/query/retention.rs
+--- base/src/query/retention.rs	2026-12-04 15:20:10
++++ tree/src/query/retention.rs	2026-12-04 22:48:31
+@@ -252,6 +252,8 @@
+         if self.breakdown.is_none() {
+             within_counts(cohorts * total, less)?;
+             within_rows(cohorts, less)?;
++        } else {
++            super::within_least([0, cohorts, cohorts * total])?;
+         }
+         let counting = Counting {
+             retention: self,
+@@ -265,15 +267,14 @@
+             views: web.rebuilding().is_none(),
+         };
+         let (sql, statement) = counting.statement()?;
+-        let types = [Type::I64, Type::I64, Type::I64, Type::I64, Type::String];
++        let types = [Type::I64, Type::I64, Type::String, Type::String];
+         let rows = sql.binds.query(db, &statement, &types).await?;
+ 
+         // The blocks: the kept values in rank order, then Other when a value was left out.
+-        let ranked: BTreeMap<i64, String> = rows
+-            .iter()
+-            .filter(|row| row.int(1) < 0)
+-            .map(|row| (row.int(0), row.text(4)))
+-            .collect();
++        let mut ranked = BTreeMap::new();
++        for row in &rows {
++            ranked.entry(row.int(0)).or_insert_with(|| row.text(3));
++        }
+         let mut blocks: Vec<String> = ranked
+             .range(1..=limit as i64)
+             .map(|(_, value)| value.clone())
+@@ -287,24 +288,29 @@
+         within_counts(blocks.len() * cohorts * total, less)?;
+         within_rows(blocks.len() * cohorts, less)?;
+         let mut counts = vec![vec![0.0; total]; blocks.len() * cohorts];
+-        for row in rows.iter().filter(|row| row.int(1) >= 0) {
+-            let (Ok(block), Ok(cohort), Ok(offset)) = (
+-                usize::try_from(row.int(0) - 1),
+-                usize::try_from(row.int(1)),
+-                usize::try_from(row.int(2)),
+-            ) else {
++        for row in &rows {
++            let Ok(block) = usize::try_from(row.int(0) - 1) else {
+                 continue;
+             };
+-            if block >= blocks.len() || cohort >= cohorts || offset >= total {
++            let Ok(mut list) = serde_json::from_str::<Vec<i64>>(&row.text(2)) else {
+                 continue;
++            };
++            if block >= blocks.len() {
++                continue;
+             }
+-            let cells = &mut counts[block * cohorts + cohort];
+-            let actors = row.int(3) as f64;
+-            if self.cumulative {
+-                cells[..=offset].iter_mut().for_each(|cell| *cell += actors);
+-            } else {
+-                cells[offset] += actors;
+-            }
++            list.sort_unstable();
++            let actors = row.int(1) as f64;
++            pairs(&list, total, self.cumulative, |cohort, offset| {
++                if cohort >= cohorts {
++                    return;
++                }
++                let cells = &mut counts[block * cohorts + cohort];
++                if self.cumulative {
++                    cells[..=offset].iter_mut().for_each(|cell| *cell += actors);
++                } else {
++                    cells[offset] += actors;
++                }
++            });
+         }
+ 
+         let period_name = self.period;
+@@ -346,6 +352,42 @@
+     }
+ }
+ 
++/// Calls `add(cohort, offset)` for each start in `list` (sorted `period * 4 + starts * 2 + returns`, one per period)
++/// and each return less than `total` periods after it, offset 0 for the start itself; cumulative, once per start with
++/// its furthest. Returns how many later periods it looked at: at most `total` per start.
++fn pairs(list: &[i64], total: usize, cumulative: bool, mut add: impl FnMut(usize, usize)) -> usize {
++    let mut steps = 0;
++    for (at, &first) in list.iter().enumerate() {
++        let Ok(cohort) = usize::try_from(first / 4) else {
++            continue;
++        };
++        if first / 2 % 2 != 1 {
++            continue;
++        }
++        let mut furthest = 0;
++        if !cumulative {
++            add(cohort, 0);
++        }
++        for &later in &list[at + 1..] {
++            steps += 1;
++            let offset = usize::try_from(later / 4 - first / 4).unwrap_or(0);
++            if offset >= total {
++                break;
++            }
++            if later % 2 == 1 && offset > 0 {
++                match cumulative {
++                    true => furthest = offset,
++                    false => add(cohort, offset),
++                }
++            }
++        }
++        if cumulative {
++            add(cohort, furthest);
++        }
++    }
++    steps
++}
++
+ /// A period's number: hours, days or months since 1970, or weeks from Sunday 1970-01-04.
+ fn period(time: &ZonedDateTime, interval: Interval) -> i64 {
+     let ms = time.timestamp().as_millisecond();
+@@ -390,8 +432,41 @@
+     starts: String,
+     returns: String,
+     from: String,
++    /// `FROM … WHERE …` without the person join, when the actor is the only thing read from the person.
++    alone: Option<String>,
+ }
+ 
++impl Branch {
++    /// The distinct `(who, columns…)` of the branch's events, `columns` as `(expression, name)`; without person
++    /// properties the events are made distinct by distinct ID first, so each is joined to its person once. By `GROUP
++    /// BY`, whose sorter spills to disk: Turso's `DISTINCT` hash table ends up holding every distinct row.
++    fn distinct(&self, columns: &[(&str, &str)]) -> String {
++        let select: Vec<String> = (columns.iter())
++            .map(|(expression, name)| format!("{expression} AS {name}"))
++            .collect();
++        let group: Vec<String> = (1..=columns.len() + 1).map(|at| at.to_string()).collect();
++        let group = group.join(", ");
++        let Some(alone) = &self.alone else {
++            return format!(
++                "SELECT {} AS who, {} {} GROUP BY {group}",
++                self.who,
++                select.join(", "),
++                self.from
++            );
++        };
++        let outer: Vec<String> = (columns.iter())
++            .map(|(_, name)| format!("w.{name} AS {name}"))
++            .collect();
++        format!(
++            "SELECT COALESCE(d.person_id, 'd:' || w.did) AS who, {} FROM (SELECT e.distinct_id AS did, {} \
++             {alone} GROUP BY {group}) w LEFT JOIN person_distinct_ids d ON d.project_id = ?1 \
++             AND d.distinct_id = w.did GROUP BY {group}",
++            outer.join(", "),
++            select.join(", ")
++        )
++    }
++}
++
+ /// One run's counting statement over the cohorts from `millis.0` to `millis.1`, the first numbered `first`.
+ struct Counting<'a> {
+     retention: &'a Retention<'a>,
+@@ -411,14 +486,20 @@
+         }
+     }
+ 
+-    /// The breakdown value of an event, `''` without a breakdown.
++    /// The breakdown value of an event, cut as trends cut theirs; `''` when missing or without a breakdown.
+     fn value(&self, sql: &mut Sql) -> Result<String, QueryError> {
+         Ok(match &self.retention.breakdown {
+             None => "''".to_owned(),
+             Some((_, key, Some(index))) => {
+-                format!("COALESCE({}, '')", sql.group_property(*index, key)?.text())
++                let value = sql.group_property(*index, key)?.breakdown_text();
++                format!("COALESCE({value}, '')")
+             }
+-            Some((kind, key, None)) => format!("COALESCE({}, '')", sql.whole_text(kind, key)?),
++            Some((kind, key, None)) => {
++                format!(
++                    "COALESCE({}, '')",
++                    sql.property(kind, key)?.breakdown_text()
++                )
++            }
+         })
+     }
+ 
+@@ -429,7 +510,7 @@
+         sql: &mut Sql,
+         name: Option<&str>,
+         table: Table,
+-        (from, end): (&str, &str),
++        (from, end, first): (&str, &str, &str),
+     ) -> Result<Branch, QueryError> {
+         let retention = self.retention;
+         let range = format!(" AND x.timestamp_ms >= {from} AND x.timestamp_ms < {end}");
+@@ -464,17 +545,16 @@
+             conditions.push(format!("NULLIF({who}, '') IS NOT NULL"));
+         }
+         let value = self.value(sql)?;
++        let conditions = conditions.join(" AND ");
++        let alone = (retention.group.is_none() && !sql.person)
++            .then(|| format!("FROM {source} e{} WHERE {conditions}", sql.group_joins("e")));
+         Ok(Branch {
+             period: format!(
+-                "({} - {})",
+-                period_sql(retention.interval, "e.timestamp_ms"),
+-                self.first
++                "({} - {first})",
++                period_sql(retention.interval, "e.timestamp_ms")
+             ),
+-            from: format!(
+-                "FROM {source} e {} WHERE {}",
+-                joins(sql),
+-                conditions.join(" AND ")
+-            ),
++            from: format!("FROM {source} e {} WHERE {conditions}", joins(sql)),
++            alone,
+             who,
+             value,
+             starts,
+@@ -488,7 +568,7 @@
+         &self,
+         sql: &mut Sql,
+         table: Table,
+-        (from, end): (&str, &str),
++        (from, end, first): (&str, &str, &str),
+     ) -> Result<String, QueryError> {
+         let retention = self.retention;
+         let (source, which) = point(sql, table, retention.target.event.as_deref(), "");
+@@ -518,11 +598,10 @@
+         };
+         let value = self.value(sql)?;
+         Ok(format!(
+-            "SELECT who, v, ({} - {}) AS p, 1 AS s, 0 AS r FROM (SELECT {who} AS who, {value} AS v, \
++            "SELECT who, v, ({} - {first}) AS p, 1 AS s, 0 AS r FROM (SELECT {who} AS who, {value} AS v, \
+              min(e.timestamp_ms) AS anchor, {keep} AS keep FROM {source} e {} WHERE {} GROUP BY 1, 2) \
+              WHERE keep = anchor AND anchor >= {from} AND anchor < {end}",
+             period_sql(retention.interval, "anchor"),
+-            self.first,
+             joins(sql),
+             conditions.join(" AND "),
+         ))
+@@ -555,13 +634,14 @@
+         })
+     }
+ 
+-    /// The counting statement. Its rows are (rank, cohort, offset, actors, ''), the rank one past the kept values for
+-    /// Other, or the furthest offset when cumulative; then (rank, -1, -1, 0, value) per ranked value.
++    /// The counting statement. Its rows are (rank, actors, periods, value) per rank and distinct list of periods
++    /// ([`pairs`]); the rank one past the kept values is Other, whose value is any of its values.
+     fn statement(&self) -> Result<(Sql, String), QueryError> {
+         let retention = self.retention;
+         let mut sql = Sql::new(self.project);
+         let (from, end) = (sql.binds.int(self.millis.0), sql.binds.int(self.millis.1));
+-        let range = (from.as_str(), end.as_str());
++        let first = sql.binds.int(self.first);
++        let range = (from.as_str(), end.as_str(), first.as_str());
+         let names: Vec<Option<&str>> = match (
+             retention.target.event.as_deref(),
+             retention.returning.event.as_deref(),
+@@ -574,42 +654,34 @@
+         let mut branches = Vec::new();
+         for name in names {
+             let table = self.table(name, |sql, table| {
+-                let branch = self.rows(sql, name, table, ("0", "0"))?;
++                let branch = self.rows(sql, name, table, ("0", "0", "0"))?;
+                 Ok(format!("{} {} {}", branch.who, branch.value, branch.from))
+             })?;
+             branches.push(self.rows(&mut sql, name, table, range)?);
+         }
+-        // Per actor and value: how many periods it starts in, and its periods as p * 4 + starts * 2 + returns.
++        // Per actor and value: how many periods it starts in, and its periods in order as p * 4 + starts * 2 + returns.
+         let per_actor = if retention.first_time.is_none() && retention.same() {
+-            let Branch {
+-                who,
+-                value,
+-                period,
+-                from,
+-                ..
+-            } = &branches[0];
++            let branch = &branches[0];
++            let rows = branch.distinct(&[(&branch.value, "v"), (&branch.period, "p")]);
+             format!(
+-                "SELECT {who} AS who, {value} AS v, count(DISTINCT {period}) AS n, \
+-                 json_group_array(DISTINCT {period} * 4 + 3) AS ps {from} GROUP BY 1, 2"
++                "SELECT who, v, count(*) AS n, json_group_array(p * 4 + 3) AS ps FROM ({rows} ORDER BY 1, 2, 3) \
++                 GROUP BY 1, 2"
+             )
+         } else {
+-            let mut union: Vec<String> = branches
+-                .iter()
++            let mut union: Vec<String> = (branches.iter())
+                 .map(|branch| {
+-                    format!(
+-                        "SELECT {} AS who, {} AS v, {} AS p, {} AS s, {} AS r {}",
+-                        branch.who,
+-                        branch.value,
+-                        branch.period,
+-                        branch.starts,
+-                        branch.returns,
+-                        branch.from
+-                    )
++                    branch.distinct(&[
++                        (&branch.value, "v"),
++                        (&branch.period, "p"),
++                        (&branch.starts, "s"),
++                        (&branch.returns, "r"),
++                    ])
+                 })
+                 .collect();
+             if retention.first_time.is_some() {
+                 let name = retention.target.event.as_deref();
+-                let table = self.table(name, |sql, table| self.firsts(sql, table, ("0", "0")))?;
++                let table =
++                    self.table(name, |sql, table| self.firsts(sql, table, ("0", "0", "0")))?;
+                 union.push(self.firsts(&mut sql, table, range)?);
+             }
+             format!(
+@@ -619,38 +691,31 @@
+             )
+         };
+         let (limit, total) = (retention.limit, retention.total);
+-        let cells = self.cohorts * total;
+         let most_blocks = MAX_ANSWER_COUNTS
+-            .checked_div(cells)
++            .checked_div(self.cohorts * total)
+             .map_or(limit + 1, |most| most.min(MAX_ANSWER_ROWS / self.cohorts));
+-        let (who, by_start) = if retention.cumulative {
+-            ("who, v, ", "")
+-        } else {
+-            ("", ", b.value / 4 - a.value / 4")
++        // One reference to the per-actor rows: Turso copies a subquery's plan into every place that reads it.
++        let statement = match retention.breakdown.is_some() {
++            false => {
++                format!("SELECT 1, count(*), ps, '' FROM ({per_actor}) WHERE n > 0 GROUP BY 3")
++            }
++            true => {
++                // Past the bounds a rank's lists are left out: its rank alone sizes the refusal.
++                let cut = match most_blocks <= limit {
++                    true => most_blocks as i64,
++                    false => i64::MAX,
++                };
++                let (other, cut) = (sql.binds.int(limit as i64 + 1), sql.binds.int(cut));
++                // The windows read one row per value and list, not one per actor.
++                format!(
++                    "SELECT min(rank, {other}), sum(c), CASE WHEN rank <= {cut} THEN ps ELSE '' END, min(v) \
++                     FROM (SELECT v, ps, c, dense_rank() OVER (ORDER BY t DESC, v) AS rank FROM \
++                     (SELECT v, ps, c, sum(m) OVER (PARTITION BY v) AS t FROM \
++                     (SELECT v, ps, count(*) AS c, sum(n) AS m FROM ({per_actor}) WHERE n > 0 GROUP BY v, ps))) \
++                     GROUP BY 1, 3"
++                )
++            }
+         };
+-        let pairs = format!(
+-            "FROM x, json_each(x.ps) a, json_each(x.ps) b WHERE a.value / 2 % 2 = 1 AND (b.value = a.value \
+-             OR (b.value % 2 = 1 AND b.value / 4 > a.value / 4 AND b.value / 4 < a.value / 4 + {total}))"
+-        );
+-        let counts = if retention.cumulative {
+-            format!(
+-                "SELECT k, c, m, count(*), '' FROM (SELECT x.k AS k, a.value / 4 AS c, \
+-                 max(b.value / 4 - a.value / 4) AS m {pairs} GROUP BY x.who, x.v, a.value) GROUP BY 1, 2, 3"
+-            )
+-        } else {
+-            format!("SELECT x.k, a.value / 4{by_start}, count(*), '' {pairs} GROUP BY 1, 2, 3")
+-        };
+-        // Past the bounds `x` is empty; the ranks join inside `q`, since an outer `UNION ALL` arm computes `g` again.
+-        let statement = format!(
+-            "WITH g AS MATERIALIZED ({per_actor}), \
+-             top AS MATERIALIZED (SELECT v, row_number() OVER (ORDER BY sum(n) DESC, v) AS rank FROM g \
+-             GROUP BY v HAVING sum(n) > 0 ORDER BY 2 LIMIT {other}), \
+-             x AS MATERIALIZED (SELECT {who}COALESCE((SELECT rank FROM top WHERE top.v = g.v \
+-             AND top.rank <= {limit}), {other}) AS k, ps FROM g \
+-             WHERE n > 0 AND (SELECT count(*) FROM top) <= {most_blocks}), \
+-             q AS MATERIALIZED ({counts} UNION ALL SELECT rank, -1, -1, 0, v FROM top) SELECT * FROM q",
+-            other = limit + 1,
+-        );
+         Ok((sql, statement))
+     }
+ }
+@@ -839,6 +904,8 @@
+             Some(json!("x".repeat(2_046))),
+             Some(json!(format!("z{}", "é".repeat(1_024)))),
+             Some(json!("w".repeat(2_050))),
++            Some(json!(format!("{}A", "L".repeat(2_100)))),
++            Some(json!(format!("{}B", "L".repeat(2_100)))),
+         ]);
+         let ids = [
+             "u0", "u1", "u2", "u3", "u4", "a0", "a1", "a2", "solo", "ghost", "g",
+@@ -1077,7 +1144,9 @@
+         assert!(nonzero * 2 > cases.len(), "{nonzero} of {}", cases.len());
+     }
+ 
+-    /// The statement returns the kept values' counts and Other's, not every value's: 300 paths, 3 kept.
++    /// The statement returns the kept values' counts and Other's, not every value's: 300 paths, 3 kept. It reads the
++    /// per-actor rows in one place, with no CTE (Turso copies a subquery's plan into each place that reads it), and
++    /// groups them by value and list before its windows.
+     #[tokio::test]
+     async fn the_statement_returns_only_what_the_answer_keeps() {
+         let db = crate::db::open("turso::memory:").await.unwrap();
+@@ -1114,11 +1183,22 @@
+                 views,
+             };
+             let (sql, statement) = counting.statement().unwrap();
+-            let types = [Type::I64, Type::I64, Type::I64, Type::I64, Type::String];
++            assert!(!statement.contains("WITH"), "{statement}");
++            assert_eq!(
++                statement.matches("e.project_id = ?1").count(),
++                1,
++                "{statement}"
++            );
++            assert!(
++                statement.contains("WHERE n > 0 GROUP BY v, ps)))"),
++                "{statement}"
++            );
++            let types = [Type::I64, Type::I64, Type::String, Type::String];
+             let rows = sql.binds.query(&db, &statement, &types).await.unwrap();
+-            let ranks = rows.iter().filter(|row| row.int(1) < 0).count();
+-            assert_eq!(ranks, 4, "3 kept and one for Other");
+-            assert!(rows.len() <= ranks + 4 * 5 * 5, "{}", rows.len());
++            let ranks: std::collections::BTreeSet<i64> =
++                rows.iter().map(|row| row.int(0)).collect();
++            assert_eq!(ranks.len(), 4, "3 kept and one for Other");
++            assert!(rows.len() <= 4 * 5 * 5, "{}", rows.len());
+             let fill = if views { Fill::default() } else { behind() };
+             let Ok(answer) = retention.run(&db, &fill, project, &now).await else {
+                 panic!("refused");
+@@ -1136,6 +1216,251 @@
+                 .collect();
+             assert_eq!(values.len(), 4, "{values:?}");
+             assert_eq!(values[3], OTHER_VALUE);
++        }
++    }
++
++    /// Other keeps every folded value's lists while the answer fits, though the bounds allow fewer values than it folds:
++    /// 300 paths, 3 kept, and 10,000 cohorts of 5 intervals let at most 5 blocks through.
++    #[tokio::test]
++    async fn other_keeps_every_folded_value_within_the_bounds() {
++        let db = crate::db::open("turso::memory:").await.unwrap();
++        let project = uuid::Uuid::now_v7();
++        let sent = (0..900)
++            .map(|n| {
++                let properties = json!({ "$pathname": format!("/p{}", n % 300) });
++                let at = T0 + (n % 5) as i64 * 24 * HOUR;
++                (
++                    "$pageview".to_owned(),
++                    format!("u{}", n % 40),
++                    properties,
++                    at,
++                )
++            })
++            .collect();
++        store(&db, project, sent).await;
++        let query: RetentionQuery = serde_json::from_value(json!({ "kind": "RetentionQuery",
++            "retentionFilter": { "period": "Day", "totalIntervals": 5 },
++            "breakdownFilter": { "breakdown": "$pathname", "breakdown_limit": 3 } }))
++        .unwrap();
++        let now = ZonedDateTime::now().with_time_zone(jiff::tz::TimeZone::UTC);
++        let retention = Retention::new(&query, &now).unwrap();
++        let mut answers = Vec::new();
++        for cohorts in [5, MAX_COHORTS] {
++            let counting = Counting {
++                retention: &retention,
++                project,
++                millis: (T0, T0 + 5 * 24 * HOUR),
++                first: T0 / (24 * HOUR),
++                cohorts,
++                views: false,
++            };
++            let (sql, statement) = counting.statement().unwrap();
++            let types = [Type::I64, Type::I64, Type::String, Type::String];
++            let rows = sql.binds.query(&db, &statement, &types).await.unwrap();
++            let mut rows: Vec<_> = (rows.iter())
++                .map(|row| (row.int(0), row.int(1), row.text(2)))
++                .collect();
++            rows.sort();
++            answers.push(rows);
++        }
++        assert!(answers[0].iter().any(|row| row.0 == 4), "{:?}", answers[0]);
++        assert_eq!(answers[0], answers[1]);
++    }
++
++    /// Without person properties the events are made distinct per distinct ID before the person join; a person filter
++    /// joins the person to each event.
++    #[test]
++    fn persons_are_joined_after_the_events_are_made_distinct() {
++        let now = ZonedDateTime::now().with_time_zone(jiff::tz::TimeZone::UTC);
++        let plain = json!({ "kind": "RetentionQuery",
++            "retentionFilter": { "period": "Day", "totalIntervals": 5 } });
++        let mut filtered = plain.clone();
++        filtered["properties"] =
++            json!([{ "key": "plan", "value": ["pro"], "operator": "exact", "type": "person" }]);
++        for (query, alone) in [(plain, true), (filtered, false)] {
++            let query: RetentionQuery = serde_json::from_value(query).unwrap();
++            let retention = Retention::new(&query, &now).unwrap();
++            let counting = Counting {
++                retention: &retention,
++                project: uuid::Uuid::now_v7(),
++                millis: (T0, T0 + 5 * 24 * HOUR),
++                first: T0 / (24 * HOUR),
++                cohorts: 5,
++                views: false,
++            };
++            let (_, statement) = counting.statement().unwrap();
++            assert_eq!(
++                statement.contains("d.distinct_id = w.did"),
++                alone,
++                "{statement}"
++            );
++            assert_eq!(
++                statement.contains("d.distinct_id = e.distinct_id"),
++                !alone,
++                "{statement}"
++            );
++        }
++    }
++
++    /// Rows are made distinct by a sort, not by Turso's `DISTINCT` hash table, which holds every distinct row: with and
++    /// without a breakdown, for two events, first time and with a person filter.
++    #[tokio::test]
++    async fn rows_are_made_distinct_by_a_sort() {
++        let db = crate::db::open("turso::memory:").await.unwrap();
++        let now = ZonedDateTime::now().with_time_zone(jiff::tz::TimeZone::UTC);
++        let person =
++            json!([{ "key": "plan", "value": ["pro"], "operator": "exact", "type": "person" }]);
++        let shapes = [
++            json!({ "retentionFilter": { "period": "Day" } }),
++            json!({ "retentionFilter": { "period": "Day" }, "breakdownFilter": { "breakdown": "$pathname" } }),
++            json!({ "retentionFilter": { "period": "Week",
++                "targetEntity": { "id": "signup", "type": "events" } } }),
++            json!({ "retentionFilter": { "period": "Day", "retentionType": "retention_first_time" } }),
++            json!({ "retentionFilter": { "period": "Day" }, "properties": person }),
++        ];
++        for mut query in shapes {
++            query["kind"] = json!("RetentionQuery");
++            let query: RetentionQuery = serde_json::from_value(query).unwrap();
++            let retention = Retention::new(&query, &now).unwrap();
++            let counting = Counting {
++                retention: &retention,
++                project: uuid::Uuid::now_v7(),
++                millis: (T0, T0 + 5 * 24 * HOUR),
++                first: T0 / (24 * HOUR),
++                cohorts: 5,
++                views: false,
++            };
++            let (sql, statement) = counting.statement().unwrap();
++            let plan = sql.binds.plan(&db, &statement).await;
++            assert!(
++                plan.iter().any(|step| step.contains("SEARCH e")),
++                "{plan:?}"
++            );
++            assert!(
++                !plan.iter().any(|step| step.contains("DISTINCT")),
++                "{plan:?}"
++            );
++        }
++    }
++
++    /// One actor active in every period of the longest range the bounds allow (10,000 hourly cohorts, 25 intervals):
++    /// the statement returns its one list without pairing it, and [`pairs`] looks at most `total` periods a start.
++    #[tokio::test]
++    async fn a_dense_actor_is_paired_in_linear_steps() {
++        let db = crate::db::open("turso::memory:").await.unwrap();
++        let project = uuid::Uuid::now_v7();
++        let (cohorts, total) = (MAX_COHORTS, MAX_ANSWER_COUNTS / MAX_COHORTS);
++        let periods = cohorts + total;
++        let sent = (0..periods as i64)
++            .map(|hour| {
++                (
++                    "$pageview".to_owned(),
++                    "u".to_owned(),
++                    json!({}),
++                    T0 + hour * HOUR,
++                )
++            })
++            .collect();
++        store(&db, project, sent).await;
++        let query: RetentionQuery = serde_json::from_value(json!({ "kind": "RetentionQuery",
++            "retentionFilter": { "period": "Hour", "totalIntervals": total } }))
++        .unwrap();
++        let now = ZonedDateTime::now().with_time_zone(jiff::tz::TimeZone::UTC);
++        let retention = Retention::new(&query, &now).unwrap();
++        let counting = Counting {
++            retention: &retention,
++            project,
++            millis: (T0, T0 + periods as i64 * HOUR),
++            first: T0 / HOUR,
++            cohorts,
++            views: false,
++        };
++        let (sql, statement) = counting.statement().unwrap();
++        let plan = sql.binds.clone().plan(&db, &statement).await;
++        assert!(
++            !plan.iter().any(|step| step.contains("json_each")),
++            "{plan:?}"
++        );
++        let types = [Type::I64, Type::I64, Type::String, Type::String];
++        let rows = sql.binds.query(&db, &statement, &types).await.unwrap();
++        let lists: Vec<Vec<i64>> = (rows.iter())
++            .map(|row| serde_json::from_str(&row.text(2)).unwrap())
++            .collect();
++        assert_eq!(lists.len(), 1);
++        assert_eq!(lists[0].len(), periods);
++        let mut cells = 0;
++        let steps = pairs(&lists[0], total, false, |cohort, _| {
++            cells += usize::from(cohort < cohorts)
++        });
++        assert!(steps <= periods * total, "{steps} steps");
++        assert_eq!(cells, cohorts * total);
++    }
++
++    /// The counting statement's text depends only on the query's shape: two days, two ranges, two intervals and two
++    /// breakdown limits give one text, so Turso's per-connection statement cache keeps one entry for it.
++    #[test]
++    fn the_statement_text_depends_only_on_the_shape() {
++        let shapes = [
++            json!({ "retentionFilter": { "period": "Day" } }),
++            json!({ "retentionFilter": { "period": "Week", "retentionType": "retention_first_time",
++                "returningEntity": { "id": "$pageview", "type": "events" } } }),
++            json!({ "retentionFilter": { "period": "Hour", "cumulative": true,
++                "targetEntity": { "id": "signup", "type": "events" } },
++                "breakdownFilter": { "breakdown": "$browser" } }),
++        ];
++        for shape in shapes {
++            let mut texts = Vec::new();
++            for (millis, first, cohorts, total, limit) in [
++                ((T0, T0 + 9 * HOUR), 11, 8, 8, 3),
++                ((T0 + HOUR, T0 + 40 * HOUR), 12, 30, 10, 5),
++            ] {
++                let mut query = shape.clone();
++                query["kind"] = json!("RetentionQuery");
++                query["retentionFilter"]["totalIntervals"] = json!(total);
++                if query.get("breakdownFilter").is_some() {
++                    query["breakdownFilter"]["breakdown_limit"] = json!(limit);
++                }
++                let query: RetentionQuery = serde_json::from_value(query).unwrap();
++                let now = ZonedDateTime::now().with_time_zone(jiff::tz::TimeZone::UTC);
++                let retention = Retention::new(&query, &now).unwrap();
++                let counting = Counting {
++                    retention: &retention,
++                    project: uuid::Uuid::now_v7(),
++                    millis,
++                    first,
++                    cohorts,
++                    views: true,
++                };
++                texts.push(counting.statement().unwrap().1);
++            }
++            assert_eq!(texts[0], texts[1], "{shape}");
++        }
++    }
++
++    /// A breakdown whose one block of cohorts is past what the request has left is refused before its statement, though
++    /// with no events it would have answered nothing.
++    #[tokio::test]
++    async fn a_breakdown_past_what_is_left_is_refused_before_its_statement() {
++        let db = crate::db::open("turso::memory:").await.unwrap();
++        let project = uuid::Uuid::now_v7();
++        let query: RetentionQuery = serde_json::from_value(json!({ "kind": "RetentionQuery",
++            "dateRange": { "date_from": "-9d" }, "retentionFilter": { "period": "Day", "totalIntervals": 10 },
++            "breakdownFilter": { "breakdown": "$browser" } }))
++        .unwrap();
++        let now = ZonedDateTime::now().with_time_zone(jiff::tz::TimeZone::UTC);
++        let retention = Retention::new(&query, &now).unwrap();
++        let answer = crate::query::budgeted(async {
++            crate::query::within_counts(MAX_ANSWER_COUNTS - 50, "").unwrap();
++            crate::query::settle(true);
++            retention.run(&db, &Fill::default(), project, &now).await
++        })
++        .await;
++        match answer {
++            Err(Failure::Invalid(QueryError(detail))) => {
++                assert!(detail.contains("at least 250050"), "{detail}")
++            }
++            Err(Failure::Database(error)) => panic!("the statement ran: {error}"),
++            _ => panic!("not refused"),
+         }
+     }
+ }
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/src/query/trends.rs tree/src/query/trends.rs
+--- base/src/query/trends.rs	2026-12-04 15:20:10
++++ tree/src/query/trends.rs	2026-12-05 01:18:19
+@@ -15,7 +15,7 @@
+ use super::formula::{self, Formula, FormulaNode};
+ use super::web::view_column;
+ use super::{Answer, Failure, QueryError, within_cells, within_rows};
+-use crate::api::rows::Row;
++use crate::api::rows::{Binds, Row};
+ 
+ /// Most buckets one chart may have.
+ const MAX_BUCKETS: usize = 50_000;
+@@ -440,6 +440,12 @@
+         .into_iter()
+         .zip(period_buckets.into_iter().zip(widths.iter().copied()))
+     {
++        // With a breakdown, each series that has events adds at least one row: refused before its statements past that.
++        let least = |cells: usize, rows: usize| match breakdowns.items.is_empty() {
++            true => Ok(()),
++            false => super::within_least([cells + width, rows + 1, 0]),
++        };
++        least(cells, answer_rows)?;
+         let mut quantile_values: HashMap<usize, Values> = HashMap::new();
+         for group in quantile_groups(&series) {
+             let members: Vec<&Series> = group.iter().map(|&at| &series[at]).collect();
+@@ -454,6 +460,7 @@
+             None
+         };
+         for (order, one) in series.iter().enumerate() {
++            least(cells, answer_rows)?;
+             let mut values = if let Some(values) = quantile_values.remove(&order) {
+                 values
+             } else if total_value {
+@@ -620,6 +627,9 @@
+             )));
+         }
+     }
++    super::within_name("A series' `event`", input.event.as_deref())?;
++    super::within_name("A series' `name`", input.name.as_deref())?;
++    super::within_name("A series' `custom_name`", input.custom_name.as_deref())?;
+     let math = Math::parse(input.math.as_deref())?;
+     let math_property = match (&input.math_property, math.needs_property()) {
+         (Some(key), true) => {
+@@ -802,10 +812,16 @@
+     }
+ }
+ 
+-/// Whether a `web_views` column answers a filter as the event's JSON does: it keeps reals to 15 digits, and its
+-/// `$pathname` holds `''` as not set.
++/// Whether a `web_views` column answers a filter as the event's JSON does: it keeps reals to 15 digits, its
++/// `$pathname` holds `''` as not set, and a value it cut has more bytes than any value the filter may then have.
+ pub(super) fn stored_filter(key: &str, operator: &str, values: &[String]) -> bool {
+     let empty = values.iter().any(String::is_empty);
++    if values
++        .iter()
++        .any(|value| value.len() > crate::web::MAX_TEXT - 4)
++    {
++        return false;
++    }
+     match operator {
+         "gt" | "gte" | "lt" | "lte" => false,
+         _ if key != "$pathname" => true,
+@@ -825,8 +841,12 @@
+     conditions: String,
+     group_joins: String,
+     columns: Vec<String>,
++    /// Which breakdown columns read person properties; [`Source::pairs`] reads them after its person join.
++    outer: Vec<bool>,
+     /// A filter, breakdown or math property reads person properties (`p`).
+     person: bool,
++    /// A filter or the math property reads person properties.
++    filters_person: bool,
+ }
+ 
+ impl Source {
+@@ -847,22 +867,59 @@
+         )
+     }
+ 
+-    /// `FROM` the distinct `(keys…, distinct ID)` of the events, each joined to its person once, and the keys
+-    /// as read from it; count persons with [`PAIR_ACTOR`]. Only without person properties.
+-    fn pairs(&self, keys: &[String]) -> (String, Vec<String>) {
+-        let mut inner: Vec<String> = keys
+-            .iter()
+-            .enumerate()
+-            .map(|(at, key)| format!("{key} AS k{at}"))
+-            .collect();
++    /// How the events reach their persons: `None` per event, else per distinct ID through [`Source::pairs`], counted
++    /// (`Some(true)`) for `count(*)`. Per distinct ID needs filters and a math property without person properties.
++    fn by_id(&self, series: &Series) -> Option<bool> {
++        #[cfg(test)]
++        if self.person && tests::PER_EVENT.get() {
++            return None;
++        }
++        match series.math {
++            _ if self.filters_person => None,
++            _ if series.counts_persons() => Some(false),
++            Math::Total if self.person => Some(true),
++            _ => None,
++        }
++    }
++
++    /// `FROM` the distinct `(lead…, columns…, distinct ID)` of the events, each joined to its person once, and the
++    /// keys as read from it, the [`Source::outer`] columns after the join; `counted` adds each one's events as `x.n`.
++    /// Count persons with [`PAIR_ACTOR`].
++    fn pairs(&self, lead: &[String], counted: bool) -> (String, Vec<String>) {
++        let outer = std::iter::repeat_n(&false, lead.len()).chain(&self.outer);
++        let (mut inner, mut keys) = (Vec::new(), Vec::new());
++        for (at, (key, outer)) in lead.iter().chain(&self.columns).zip(outer).enumerate() {
++            if *outer {
++                keys.push(key.clone());
++            } else {
++                inner.push(format!("{key} AS k{at}"));
++                keys.push(format!("x.k{at}"));
++            }
++        }
+         inner.push("e.distinct_id AS distinct_id".to_owned());
++        let events = format!(
++            "FROM {} e{} WHERE {}",
++            self.table, self.group_joins, self.conditions
++        );
++        let pairs = if counted {
++            let group: Vec<String> = (1..=inner.len()).map(|n| n.to_string()).collect();
++            format!(
++                "SELECT {}, count(*) AS n {events} GROUP BY {}",
++                inner.join(", "),
++                group.join(", ")
++            )
++        } else {
++            format!("SELECT DISTINCT {} {events}", inner.join(", "))
++        };
++        let people = match self.outer.contains(&true) {
++            true => " LEFT JOIN people p ON p.id = d.person_id",
++            false => "",
++        };
+         let from = format!(
+-            "FROM (SELECT DISTINCT {} {}) x \
+-             LEFT JOIN person_distinct_ids d ON d.project_id = ?1 AND d.distinct_id = x.distinct_id",
+-            inner.join(", "),
+-            self.from(false)
++            "FROM ({pairs}) x LEFT JOIN person_distinct_ids d ON d.project_id = ?1 \
++             AND d.distinct_id = x.distinct_id{people}"
+         );
+-        (from, (0..keys.len()).map(|at| format!("x.k{at}")).collect())
++        (from, keys)
+     }
+ }
+ 
+@@ -914,17 +971,18 @@
+             conditions.push(condition);
+         }
+     }
+-    let columns = breakdowns
+-        .items
+-        .iter()
+-        .map(
+-            |(kind, key, index)| match index.filter(|_| kind == "group") {
+-                Some(index) => sql.group_property(index, key),
+-                None => sql.property(kind, key),
+-            },
+-        )
+-        .map(|property| property.map(|property| property.breakdown()))
+-        .collect::<Result<Vec<_>, _>>()?;
++    let filters_person = sql.person;
++    let (mut columns, mut outer) = (Vec::new(), Vec::new());
++    for (kind, key, index) in &breakdowns.items {
++        sql.person = false;
++        let property = match index.filter(|_| kind == "group") {
++            Some(index) => sql.group_property(index, key)?,
++            None => sql.property(kind, key)?,
++        };
++        columns.push(property.breakdown());
++        outer.push(sql.person);
++    }
++    sql.person = filters_person || outer.contains(&true);
+     Ok(Source {
+         table: match table {
+             Table::Events => "events",
+@@ -933,7 +991,9 @@
+         conditions: conditions.join(" AND "),
+         group_joins: sql.group_joins("e"),
+         columns,
++        outer,
+         person: sql.person,
++        filters_person,
+     })
+ }
+ 
+@@ -1011,8 +1071,8 @@
+                 .collect::<Vec<_>>()
+                 .join(", ")
+         };
+-        let active = if series.counts_persons() && !source.person {
+-            let (from, keys) = source.pairs(&[[day].as_slice(), &source.columns].concat());
++        let active = if source.by_id(series).is_some() {
++            let (from, keys) = source.pairs(&[day], false);
+             let select = named([keys[0].clone(), PAIR_ACTOR.to_owned()], &keys[1..]);
+             format!("SELECT DISTINCT {select} {from}")
+         } else {
+@@ -1052,9 +1112,12 @@
+         .chain(3..3 + columns.len())
+         .map(|n| n.to_string())
+         .collect();
+-    let statement = if series.counts_persons() && !source.person {
+-        let (from, keys) = source.pairs(&[[bucket].as_slice(), columns].concat());
+-        let count = format!("CAST(count(DISTINCT {PAIR_ACTOR}) AS REAL)");
++    let statement = if let Some(counted) = source.by_id(series) {
++        let (from, keys) = source.pairs(&[bucket], counted);
++        let count = match counted {
++            true => "CAST(sum(x.n) AS REAL)".to_owned(),
++            false => format!("CAST(count(DISTINCT {PAIR_ACTOR}) AS REAL)"),
++        };
+         let select = select_list(&[keys[0].clone(), count], &keys[1..]);
+         format!("SELECT {select} {from} GROUP BY {}", group.join(", "))
+     } else {
+@@ -1072,7 +1135,7 @@
+     range: &Range,
+     buckets: &[ZonedDateTime],
+ ) -> Result<Values, Failure> {
+-    let (sql, statement) = reader.statement(series, |table| {
++    let (mut sql, statement) = reader.statement(series, |table| {
+         series_statement(reader.project, query, series, breakdowns, range, table)
+     })?;
+     let columns = breakdowns.items.len();
+@@ -1089,7 +1152,13 @@
+         0 => statement,
+         _ => {
+             types.push(Type::I64);
+-            within_values(&statement, lead.len() + columns, columns, buckets.len())
++            within_values(
++                &mut sql.binds,
++                &statement,
++                lead.len() + columns,
++                columns,
++                buckets.len(),
++            )
+         }
+     };
+     let mut rows = sql.binds.query(reader.db, &statement, &types).await?;
+@@ -1154,15 +1223,21 @@
+ /// `statement`, whose last `keys` of `width` columns are breakdown values, read only while those values times
+ /// `buckets` are within [`MAX_RANKED_CELLS`]: each row ends with how many values there are, at most one past the
+ /// bound, and past it the one row is all NULL but that count.
+-fn within_values(statement: &str, width: usize, keys: usize, buckets: usize) -> String {
+-    let most = MAX_RANKED_CELLS / buckets.max(1);
++fn within_values(
++    binds: &mut Binds,
++    statement: &str,
++    width: usize,
++    keys: usize,
++    buckets: usize,
++) -> String {
++    let most = (MAX_RANKED_CELLS / buckets.max(1)) as i64;
++    let (most, past) = (binds.int(most), binds.int(most + 1));
+     let names: Vec<String> = (0..width).map(|at| format!("c{at}")).collect();
+     format!(
+         "WITH s({}) AS MATERIALIZED ({statement}), v AS MATERIALIZED (SELECT count(*) AS n FROM \
+-         (SELECT DISTINCT {} FROM s LIMIT {})) SELECT s.*, v.n FROM v LEFT JOIN s ON v.n <= {most}",
++         (SELECT DISTINCT {} FROM s LIMIT {past})) SELECT s.*, v.n FROM v LEFT JOIN s ON v.n <= {most}",
+         names.join(", "),
+         names[width - keys..].join(", "),
+-        most + 1,
+     )
+ }
+ 
+@@ -1196,7 +1271,8 @@
+ }
+ 
+ /// Values of quantile series that read the same events, from one statement: per bucket, or one total
+-/// without `buckets`. Each series' samples are its own non-NULL values.
++/// without `buckets`. Each series' samples are its own non-NULL values, and Turso's `percentile_cont`
++/// interpolates them as ClickHouse's `quantile` does, so only one value per bucket and breakdown value is read.
+ async fn quantiles(
+     db: &toasty::Db,
+     project: uuid::Uuid,
+@@ -1247,7 +1323,16 @@
+         .map(|_| "CAST(t.b AS INTEGER)".to_owned())
+         .into_iter()
+         .collect();
+-    first.extend(values.iter().map(|value| format!("CAST({value} AS REAL)")));
++    for (series, value) in group.iter().zip(&values) {
++        let q = match series.math {
++            Math::Quantile(q) => q,
++            _ => 0.5,
++        };
++        first.push(format!(
++            "percentile_cont({}) WITHIN GROUP (ORDER BY CAST({value} AS REAL))",
++            sql.binds.real(q)
++        ));
++    }
+     let keys: Vec<String> = (0..columns.len()).map(|at| format!("t.k{at}")).collect();
+     let any = super::filters::balanced(
+         &values
+@@ -1256,28 +1341,49 @@
+             .collect::<Vec<_>>(),
+         " OR ",
+     );
+-    let statement = format!(
++    let offset = usize::from(buckets.is_some());
++    let lead = offset + group.len();
++    let grouped: Vec<String> = (1..=offset)
++        .chain(lead + 1..=lead + columns.len())
++        .map(|at| at.to_string())
++        .collect();
++    let mut statement = format!(
+         "SELECT {} FROM (SELECT {} FROM (SELECT {} {}) u) t WHERE {any}",
+         select_list(&first, &keys),
+         middle.join(", "),
+         inner.join(", "),
+         source.from(false)
+     );
+-    let offset = usize::from(buckets.is_some());
++    if !grouped.is_empty() {
++        statement += &format!(" GROUP BY {}", grouped.join(", "));
++    }
++    let width = buckets.map_or(1, <[ZonedDateTime]>::len);
+     let mut kinds = vec![Type::I64; offset];
+     kinds.extend(std::iter::repeat_n(Type::F64, group.len()));
+-    let rows = sql
+-        .binds
+-        .query(db, &statement, &types(&kinds, columns.len()))
+-        .await?;
++    let mut kinds = types(&kinds, columns.len());
++    if !columns.is_empty() {
++        kinds.push(Type::I64);
++        statement = within_values(
++            &mut sql.binds,
++            &statement,
++            lead + columns.len(),
++            columns.len(),
++            width,
++        );
++    }
++    let mut rows = sql.binds.query(db, &statement, &kinds).await?;
++    if !columns.is_empty() {
++        let counted = rows.first().map_or(0, |row| row.int(lead + columns.len()));
++        within_ranked(counted as usize, width)?;
++        rows.retain(|row| row.optional_text(lead).is_some());
++    }
+     let index: HashMap<i64, usize> = buckets
+         .unwrap_or_default()
+         .iter()
+         .enumerate()
+         .map(|(index, bucket)| (bucket.timestamp().as_millisecond(), index))
+         .collect();
+-    let width = buckets.map_or(1, <[ZonedDateTime]>::len);
+-    let mut samples: Vec<HashMap<Vec<String>, Vec<Vec<f64>>>> = vec![HashMap::new(); group.len()];
++    let mut series: Vec<Values> = vec![Values::new(); group.len()];
+     for row in &rows {
+         let at = match buckets {
+             Some(_) => match index.get(&row.int(0)) {
+@@ -1286,39 +1392,18 @@
+             },
+             None => 0,
+         };
+-        let key = key_of(row, offset + group.len(), columns.len());
+-        for (column, samples) in samples.iter_mut().enumerate() {
++        let key = key_of(row, lead, columns.len());
++        for (column, values) in series.iter_mut().enumerate() {
+             if let Some(value) = row.float(offset + column) {
+-                if !samples.contains_key(&key) {
+-                    within_ranked(samples.len() + 1, width)?;
+-                }
+-                samples
++                values
+                     .entry(key.clone())
+-                    .or_insert_with(|| vec![Vec::new(); width])[at]
+-                    .push(value);
++                    .or_insert_with(|| vec![0.0; width])[at] = value;
+             }
+         }
+     }
+-    group
+-        .iter()
+-        .zip(samples)
+-        .map(|(series, samples)| {
+-            let q = match series.math {
+-                Math::Quantile(q) => q,
+-                _ => 0.5,
+-            };
+-            let values = samples
+-                .into_iter()
+-                .map(|(key, per_bucket)| {
+-                    let data = per_bucket
+-                        .into_iter()
+-                        .map(|samples| quantile(samples, q))
+-                        .collect();
+-                    (key, data)
+-                })
+-                .collect();
+-            finish(values, breakdowns, width)
+-        })
++    series
++        .into_iter()
++        .map(|values| finish(values, breakdowns, width))
+         .collect()
+ }
+ 
+@@ -1350,13 +1435,13 @@
+     let source = source(&mut sql, query, series, breakdowns, (lower, upper), table)?;
+     let from = source.from(series.counts_persons());
+     let columns = &source.columns;
+-    let mut statement = if series.counts_persons() && !source.person {
+-        let (from, keys) = source.pairs(columns);
+-        let select = select_list(
+-            &[format!("CAST(count(DISTINCT {PAIR_ACTOR}) AS REAL)")],
+-            &keys,
+-        );
+-        format!("SELECT {select} {from}")
++    let mut statement = if let Some(counted) = source.by_id(series) {
++        let (from, keys) = source.pairs(&[], counted);
++        let count = match counted {
++            true => "CAST(sum(x.n) AS REAL)".to_owned(),
++            false => format!("CAST(count(DISTINCT {PAIR_ACTOR}) AS REAL)"),
++        };
++        format!("SELECT {} {from}", select_list(&[count], &keys))
+     } else {
+         let select = select_list(&[format!("CAST({aggregate} AS REAL)")], columns);
+         format!("SELECT {select} {from}")
+@@ -1612,17 +1697,6 @@
+         .collect()
+ }
+ 
+-/// Linear interpolation between the closest ranks; 0 without samples.
+-pub(super) fn quantile(mut samples: Vec<f64>, q: f64) -> f64 {
+-    if samples.is_empty() {
+-        return 0.0;
+-    }
+-    samples.sort_by(f64::total_cmp);
+-    let position = q * (samples.len() - 1) as f64;
+-    let (below, above) = (position.floor() as usize, position.ceil() as usize);
+-    samples[below] + (samples[above] - samples[below]) * (position - below as f64)
+-}
+-
+ /// `floor(avg(data[i-n+1..=i]))`, PostHog's `smoothingIntervals`.
+ fn smooth(data: &[f64], intervals: usize) -> Vec<f64> {
+     (0..data.len())
+@@ -1676,6 +1750,32 @@
+     use crate::intake::writer::{EventWriter, NewEvent};
+     use crate::web::Fill;
+ 
++    /// A breakdown series whose one row is past what the request has left is refused before its statements, though
++    /// with no events it would have answered nothing.
++    #[tokio::test]
++    async fn a_breakdown_past_what_is_left_is_refused_before_its_statements() {
++        let db = crate::db::open("turso::memory:").await.unwrap();
++        let project = uuid::Uuid::now_v7();
++        let query: TrendsQuery = serde_json::from_value(json!({ "kind": "TrendsQuery",
++            "series": [{ "kind": "EventsNode", "event": "signup" }], "dateRange": { "date_from": "-7d" },
++            "breakdownFilter": { "breakdown": "$browser" } }))
++        .unwrap();
++        let now = ZonedDateTime::now().with_time_zone(jiff::tz::TimeZone::UTC);
++        let answer = crate::query::budgeted(async {
++            crate::query::within_cells(crate::query::MAX_ANSWER_CELLS - 3, "").unwrap();
++            crate::query::settle(true);
++            run(&db, &Fill::default(), project, &query, &now).await
++        })
++        .await;
++        match answer {
++            Err(Failure::Invalid(QueryError(detail))) => {
++                assert!(detail.contains("at least 1000005"), "{detail}")
++            }
++            Err(Failure::Database(error)) => panic!("a statement ran: {error}"),
++            _ => panic!("not refused"),
++        }
++    }
++
+     /// 2026-01-01T00:00:00Z.
+     pub(in crate::query) const T0: i64 = 1_767_225_600_000;
+     pub(in crate::query) const HOUR: i64 = 3_600_000;
+@@ -2152,6 +2252,9 @@
+             ("lte", json!(1e21)),
+             ("is_set", Value::Null),
+             ("is_not_set", Value::Null),
++            // Past the 2 KiB `web_views` keeps: one value stored as is, one sharing its first 2 KiB.
++            ("is_not", json!(format!("/{}", "é".repeat(1_200)))),
++            ("exact", json!(format!("{}A", "L".repeat(2_100)))),
+         ]
+     }
+ 
+@@ -2201,10 +2304,10 @@
+             (MAX_RANKED_CELLS / 10, 1, 11),
+             (MAX_RANKED_CELLS / 30, 60, 30),
+         ] {
+-            let (sql, statement) =
++            let (mut sql, statement) =
+                 series_statement(project, &query, &series, &breakdowns, &range, Table::Events)
+                     .unwrap();
+-            let statement = within_values(&statement, 3, 1, buckets);
++            let statement = within_values(&mut sql.binds, &statement, 3, 1, buckets);
+             let read = sql.binds.query(&db, &statement, &types).await.unwrap();
+             assert_eq!(read.len(), rows);
+             assert!(read.iter().all(|row| row.int(3) == counted), "{buckets}");
+@@ -2212,15 +2315,13 @@
+         }
+     }
+ 
+-    /// A series that reads `web_views` answers as it does from `events`, value for value: over generated events with
+-    /// mean property values, merged persons, sessions with and without IDs and times at bucket edges, for every column
+-    /// key under every operator and as a breakdown, every math it reads there, mixed queries, relative ranges and
+-    /// compared periods, and beside another project with the same events.
+-    #[tokio::test]
+-    async fn series_answer_the_same_from_views_as_from_events() {
+-        let db = crate::db::open("turso::memory:").await.unwrap();
+-        let project = uuid::Uuid::now_v7();
+-        let mut dice = Dice(11);
++    /// Stores 700 generated events in `project` and returns them: mean property values, merged persons, a person with
++    /// a number for `plan`, a person-less ID, sessions with and without IDs, and times at bucket and range edges.
++    async fn seed(
++        db: &toasty::Db,
++        project: uuid::Uuid,
++        dice: &mut Dice,
++    ) -> Vec<(String, String, Value, i64)> {
+         let values = mean_values();
+         let mut sessions: Vec<Option<Value>> =
+             (1..=24).map(|n| Some(json!(format!("s{n}")))).collect();
+@@ -2307,8 +2408,22 @@
+                 at,
+             ));
+         }
+-        store(&db, project, sent.clone()).await;
++        store(db, project, sent.clone()).await;
++        sent
++    }
+ 
++    /// A series that reads `web_views` answers as it does from `events`, value for value: over generated events with
++    /// mean property values, merged persons, sessions with and without IDs and times at bucket edges, for every column
++    /// key under every operator and as a breakdown, every math it reads there, mixed queries, relative ranges and
++    /// compared periods, and beside another project with the same events.
++    #[tokio::test]
++    async fn series_answer_the_same_from_views_as_from_events() {
++        let db = crate::db::open("turso::memory:").await.unwrap();
++        let project = uuid::Uuid::now_v7();
++        let mut dice = Dice(11);
++        let sent = seed(&db, project, &mut dice).await;
++        let day = DAY_MS;
++
+         let ranges = [
+             ("2025-12-20", "2026-01-31", "day"),
+             ("2025-12-20", "2026-01-31", "week"),
+@@ -2500,6 +2615,194 @@
+         }
+     }
+ 
++    /// ClickHouse's `quantileInterpolated` over all of `samples`: PostHog's `quantile(q)` below its 8192-sample reservoir.
++    pub(in crate::query) fn clickhouse_quantile(mut samples: Vec<f64>, q: f64) -> f64 {
++        if samples.is_empty() {
++            return 0.0;
++        }
++        samples.sort_by(f64::total_cmp);
++        let index = q * (samples.len() - 1) as f64;
++        let left = index as usize;
++        if left + 1 == samples.len() {
++            return samples[left];
++        }
++        samples[left] * ((left + 1) as f64 - index) + samples[left + 1] * (index - left as f64)
++    }
++
++    /// Quantiles answer as ClickHouse interpolates PostHog's `quantile(q)`, per day, per breakdown value and in total,
++    /// over ties, events without the property and a day without samples: the median of 0.1 and 0.5 is 0.3, where
++    /// `a + (b - a) * w` gives 0.30000000000000004.
++    #[tokio::test]
++    async fn quantiles_interpolate_as_clickhouse() {
++        let db = crate::db::open("turso::memory:").await.unwrap();
++        let project = uuid::Uuid::now_v7();
++        let mut dice = Dice(5);
++        let browsers = ["Chrome", "Safari", "Firefox"];
++        let (mut sent, mut samples) = (Vec::new(), Vec::new());
++        for _ in 0..300 {
++            let (day, browser) = (dice.below(3), *dice.pick(&browsers));
++            let mut properties = json!({ "$browser": browser });
++            if dice.below(5) > 0 {
++                let scale = if dice.below(4) == 0 { 7.3 } else { 1.0 };
++                let value = (1 + dice.below(60)) as f64 / 10.0 * scale;
++                properties["load"] = json!(value);
++                samples.push((day, browser, value));
++            }
++            let at = T0 + day as i64 * 24 * HOUR + HOUR;
++            sent.push((
++                "$pageview".to_owned(),
++                format!("u{}", dice.below(20)),
++                properties,
++                at,
++            ));
++        }
++        for value in [0.1, 0.5] {
++            let properties = json!({ "$browser": "Edge", "load": value });
++            sent.push((
++                "$pageview".to_owned(),
++                "pin".to_owned(),
++                properties,
++                T0 + 3 * 24 * HOUR,
++            ));
++            samples.push((3, "Edge", value));
++        }
++        store(&db, project, sent).await;
++        let now = ZonedDateTime::now().with_time_zone(jiff::tz::TimeZone::UTC);
++        for (math, q) in [
++            ("median", 0.5),
++            ("p75", 0.75),
++            ("p90", 0.9),
++            ("p95", 0.95),
++            ("p99", 0.99),
++        ] {
++            for (by, total) in [(false, false), (true, false), (false, true), (true, true)] {
++                let mut query = json!({ "kind": "TrendsQuery", "interval": "day",
++                    "dateRange": { "date_from": "2026-01-01", "date_to": "2026-01-05" },
++                    "series": [{ "kind": "EventsNode", "event": "$pageview", "math": math, "math_property": "load" }] });
++                if by {
++                    query["breakdownFilter"] = json!({ "breakdown": "$browser" });
++                }
++                if total {
++                    query["trendsFilter"] = json!({ "display": "BoldNumber" });
++                }
++                let mut grouped: BTreeMap<String, Vec<Vec<f64>>> = BTreeMap::new();
++                for (day, browser, value) in &samples {
++                    let key = if by {
++                        browser.to_string()
++                    } else {
++                        String::new()
++                    };
++                    let days = grouped.entry(key).or_insert_with(|| vec![Vec::new(); 5]);
++                    days[if total { 0 } else { *day }].push(*value);
++                }
++                let expected: BTreeMap<String, Vec<f64>> = (grouped.into_iter())
++                    .map(|(key, days)| {
++                        let width = if total { 1 } else { 5 };
++                        let data = days.into_iter().take(width);
++                        (
++                            key,
++                            data.map(|values| clickhouse_quantile(values, q)).collect(),
++                        )
++                    })
++                    .collect();
++                let answer = answer_at(&db, &Fill::default(), project, &query, &now).await;
++                let figure = if total { "aggregated_value" } else { "data" };
++                let answered: BTreeMap<String, Vec<f64>> = (answer["results"]
++                    .as_array()
++                    .unwrap()
++                    .iter())
++                .map(|row| {
++                    let key = row["breakdown_value"]
++                        .as_str()
++                        .unwrap_or_default()
++                        .to_owned();
++                    let data = match &row[figure] {
++                        Value::Array(data) => data.iter().filter_map(Value::as_f64).collect(),
++                        value => value.as_f64().into_iter().collect(),
++                    };
++                    (key, data)
++                })
++                .collect();
++                assert_eq!(answered, expected, "{query}");
++            }
++        }
++        assert_eq!(clickhouse_quantile(vec![0.5, 0.1], 0.5), 0.3);
++    }
++
++    thread_local! {
++        /// Set, a series that reads person properties joins every event to its person: the reference that the
++        /// statements joining persons per distinct ID are compared with.
++        pub(super) static PER_EVENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++    }
++
++    /// A series broken down by a person property, its persons joined per distinct ID, answers as it did with them
++    /// joined per event: counts and person counts, person beside event breakdowns, every interval, totals, compared
++    /// periods, event filters and person filters (still per event), from `events` and `web_views`.
++    #[tokio::test]
++    async fn person_breakdowns_answer_per_distinct_id_as_per_event() {
++        let db = crate::db::open("turso::memory:").await.unwrap();
++        let project = uuid::Uuid::now_v7();
++        let mut dice = Dice(29);
++        seed(&db, project, &mut dice).await;
++        let ranges = [
++            ("2025-12-20", "2026-01-31", "day"),
++            ("2025-12-20", "2026-01-31", "week"),
++            ("2025-11-01", "2026-02-28", "month"),
++            ("2026-01-01", "2026-01-03", "hour"),
++        ];
++        let now = ZonedDateTime::now().with_time_zone(jiff::tz::TimeZone::UTC);
++        let figures = |answer: &Value| {
++            let rows = answer["results"].as_array().into_iter().flatten();
++            rows.flat_map(|row| {
++                let data = row["data"].as_array().into_iter().flatten();
++                data.chain([&row["aggregated_value"]])
++            })
++            .any(|figure| figure.as_f64().is_some_and(|figure| figure != 0.0))
++        };
++        let (cases, mut counted) = (64, 0);
++        for n in 0..cases {
++            let (from, to, interval) = *dice.pick(&ranges);
++            let event = *dice.pick(&[Some("$pageview"), Some("$screen"), None]);
++            let mut case = json!({ "kind": "TrendsQuery", "interval": interval,
++                "dateRange": { "date_from": from, "date_to": to },
++                "series": [{ "kind": "EventsNode", "event": event, "math": COUNTS[n % 4] }] });
++            let column = *dice.pick(&VIEW_KEYS);
++            let plan = json!({ "property": "plan", "type": "person" });
++            case["breakdownFilter"] = match dice.below(3) {
++                0 => json!({ "breakdown": "plan", "breakdown_type": "person" }),
++                1 => json!({ "breakdowns": [{ "property": column, "type": "event" }, plan] }),
++                _ => json!({ "breakdowns": [plan, { "property": column }], "breakdown_limit": 2 }),
++            };
++            case["properties"] = match dice.below(4) {
++                0 => {
++                    let (operator, value) = dice.pick(&operations()).clone();
++                    json!([filter(column, operator, &value)])
++                }
++                1 => {
++                    json!([{ "key": "plan", "value": ["pro"], "operator": "exact", "type": "person" }])
++                }
++                _ => Value::Null,
++            };
++            let display = dice.pick(&["ActionsLineGraph", "BoldNumber", "ActionsTable"]);
++            case["trendsFilter"] = json!({ "display": display });
++            if dice.below(3) == 0 {
++                case["compareFilter"] = json!({ "compare": true });
++            }
++            let fill = if n % 2 == 0 {
++                behind()
++            } else {
++                Fill::default()
++            };
++            PER_EVENT.set(true);
++            let before = answer_at(&db, &fill, project, &case, &now).await;
++            PER_EVENT.set(false);
++            let after = answer_at(&db, &fill, project, &case, &now).await;
++            assert_eq!(after, before, "{case}");
++            counted += usize::from(figures(&after));
++        }
++        assert!(counted * 10 > cases * 8, "{counted} of {cases}");
++    }
++
+     /// Which series read `web_views`: counts, users and sessions of `$pageview` and `$screen` that read event
+     /// properties, all of them filters and breakdowns its columns answer exactly; everything else reads `events`.
+     #[test]
+@@ -2644,7 +2947,7 @@
+     }
+ 
+     /// Where `web_views` holds something else than the event, a series read there answers so (docs/compat/query.md
+-    /// §3): a `$session_id` over 200 bytes is the empty session; a filter reads 2 KiB.
++    /// §3): a `$session_id` over 200 bytes is the empty session; a pattern filter tests a longer value's first 2 KiB.
+     #[tokio::test]
+     async fn views_answer_their_documented_differences() {
+         let db = crate::db::open("turso::memory:").await.unwrap();
+@@ -3230,5 +3533,113 @@
+         )
+         .await;
+         assert_eq!(hidden["results"].as_array().unwrap().len(), 1);
++    }
++
++    /// A total broken down by a person property counts its events per distinct ID before the person join; a person
++    /// filter keeps the join per event.
++    #[test]
++    fn a_person_breakdown_counts_per_distinct_id_before_the_join() {
++        let now = ZonedDateTime::now().with_time_zone(jiff::tz::TimeZone::UTC);
++        let range = Range::new(
++            &DateRangeInput::default(),
++            Interval::parse(Some("day")).unwrap(),
++            &now,
++            None,
++        );
++        let plain = json!({ "kind": "TrendsQuery", "series": [{ "kind": "EventsNode", "event": "$pageview" }],
++            "breakdownFilter": { "breakdown": "plan", "breakdown_type": "person" } });
++        let mut filtered = plain.clone();
++        filtered["properties"] =
++            json!([{ "key": "plan", "value": ["pro"], "operator": "exact", "type": "person" }]);
++        for (query, by_id) in [(plain, true), (filtered, false)] {
++            let query: TrendsQuery = serde_json::from_value(query).unwrap();
++            let series = parse_series(&query.series[0]).unwrap();
++            let breakdowns = parse_breakdowns(query.breakdown_filter.as_ref()).unwrap();
++            let project = uuid::Uuid::now_v7();
++            let (_, over_time) =
++                series_statement(project, &query, &series, &breakdowns, &range, Table::Events)
++                    .unwrap();
++            let (_, total) =
++                totals_statement(project, &query, &series, &breakdowns, &range, Table::Events)
++                    .unwrap();
++            for statement in [over_time, total] {
++                assert_eq!(
++                    statement.contains("d.distinct_id = x.distinct_id"),
++                    by_id,
++                    "{statement}"
++                );
++                assert_eq!(statement.contains("sum(x.n)"), by_id, "{statement}");
++                assert_eq!(
++                    statement.contains("d.distinct_id = e.distinct_id"),
++                    !by_id,
++                    "{statement}"
++                );
++            }
++        }
++    }
++
++    /// The time `text` (RFC 3339) in UTC.
++    pub(in crate::query) fn at(text: &str) -> ZonedDateTime {
++        let time: jiff::Timestamp = text.parse().unwrap();
++        time.to_zoned_datetime(jiff::tz::TimeZone::UTC)
++    }
++
++    /// A statement's text depends only on the query's shape: the same query on two days, over two ranges and with two
++    /// breakdown limits has one text, so Turso's per-connection statement cache keeps one entry for it.
++    #[test]
++    fn statement_texts_depend_only_on_the_shape() {
++        let project = uuid::Uuid::now_v7();
++        let pv = json!({ "kind": "EventsNode", "event": "$pageview" });
++        let browser = json!({ "breakdown": "$browser" });
++        let shapes = [
++            json!({ "series": [pv] }),
++            json!({ "series": [{ "kind": "EventsNode", "event": "$pageview", "math": "dau" }],
++                "breakdownFilter": browser }),
++            json!({ "series": [{ "kind": "EventsNode", "event": "$pageview", "math": "weekly_active" }] }),
++            json!({ "series": [{ "kind": "EventsNode", "event": null }],
++                "breakdownFilter": { "breakdown": "plan", "breakdown_type": "person" } }),
++            json!({ "series": [{ "kind": "EventsNode", "event": "$pageview", "math": "unique_session" }],
++                "breakdownFilter": { "breakdown": "$pathname" },
++                "properties": [{ "key": "$browser", "value": ["Chrome"], "operator": "exact" }] }),
++        ];
++        for shape in shapes {
++            let mut texts = Vec::new();
++            for (now, from, limit) in [
++                ("2026-03-10T12:00:00Z", "-7d", 3),
++                ("2026-03-11T09:30:00Z", "-7d", 3),
++                ("2026-03-10T12:00:00Z", "-30d", 5),
++            ] {
++                let mut query = shape.clone();
++                query["kind"] = json!("TrendsQuery");
++                query["dateRange"] = json!({ "date_from": from });
++                if query.get("breakdownFilter").is_some() {
++                    query["breakdownFilter"]["breakdown_limit"] = json!(limit);
++                }
++                let query: TrendsQuery = serde_json::from_value(query).unwrap();
++                let series = parse_series(&query.series[0]).unwrap();
++                let breakdowns = parse_breakdowns(query.breakdown_filter.as_ref()).unwrap();
++                let input = query.date_range.clone().unwrap();
++                let range = Range::new(
++                    &input,
++                    Interval::parse(Some("day")).unwrap(),
++                    &at(now),
++                    None,
++                );
++                let (_, over_time) =
++                    series_statement(project, &query, &series, &breakdowns, &range, Table::Events)
++                        .unwrap();
++                let (_, total) =
++                    totals_statement(project, &query, &series, &breakdowns, &range, Table::Events)
++                        .unwrap();
++                texts.push((over_time, total));
++            }
++            assert!(
++                texts.windows(2).all(|pair| pair[0] == pair[1]),
++                "{shape}\n{texts:#?}"
++            );
++        }
++        let ranked =
++            |buckets| within_values(&mut Binds::new(project), "SELECT 1, 2, 'a'", 3, 1, buckets);
++        assert_eq!(ranked(7), ranked(31));
+     }
+ }
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/src/query/web_vitals.rs tree/src/query/web_vitals.rs
+--- base/src/query/web_vitals.rs	2026-12-04 15:20:10
++++ tree/src/query/web_vitals.rs	2026-12-04 18:10:01
+@@ -12,9 +12,12 @@
+ use super::filters::{Sql, number_of_json, read_once, text_of_json};
+ use super::web::{WebQuery, bounds, periods, web_answer};
+ use super::{Answer, Failure, QueryError};
++use crate::api::rows::Binds;
+ 
+ /// Paths each band lists at most.
+ const PATHS_PER_BAND: usize = 20;
++/// Samples read at once.
++const PAGE: usize = 100_000;
+ const METRICS: [&str; 4] = ["INP", "LCP", "CLS", "FCP"];
+ 
+ #[derive(Debug, Deserialize)]
+@@ -55,13 +58,16 @@
+     Ok(Value::Array(kept))
+ }
+ 
+-/// A checked `WebVitalsPathBreakdownQuery`: its statement, and what turns the statement's rows into bands.
++/// A checked `WebVitalsPathBreakdownQuery`: its samples' statement, read in pages, and what turns them into bands.
+ pub struct PathBreakdown {
+     sql: Sql,
+-    statement: String,
++    /// The samples' statement up to its range: `{range}` is replaced by each page's bounds and order.
++    select: String,
++    /// Disjoint, in time order: the period's and, when comparing, the previous period's, merged where they touch.
++    spans: Vec<(i64, i64)>,
+     q: f64,
+-    thresholds: (f64, f64),
+     min_samples: usize,
++    thresholds: (f64, f64),
+     range: Range,
+     previous: Option<Range>,
+ }
+@@ -79,12 +85,19 @@
+             ))
+             .into());
+         }
+-        let (good, poor) = breakdown.thresholds;
+         let min_samples = breakdown.min_samples.unwrap_or(1).max(1) as usize;
+         web.properties = web.properties.as_ref().map(applicable).transpose()?;
+         let (range, previous) = periods(&web, now)?;
+-        let mut spans = vec![bounds(&range)];
++        let mut spans: Vec<(i64, i64)> = vec![bounds(&range)];
+         spans.extend(previous.as_ref().map(bounds));
++        spans.sort_unstable();
++        spans.dedup_by(|next, kept| {
++            let touches = next.0 <= kept.1.saturating_add(1);
++            if touches {
++                kept.1 = kept.1.max(next.1);
++            }
++            touches
++        });
+ 
+         let mut sql = Sql::new(project);
+         let metric = format!("$web_vitals_{}_value", breakdown.metric);
+@@ -100,17 +113,6 @@
+             "e.project_id = ?1".to_owned(),
+             "e.event = '$web_vitals'".to_owned(),
+         ];
+-        let periods: Vec<String> = spans
+-            .iter()
+-            .map(|(from, to)| {
+-                format!(
+-                    "(e.timestamp_ms >= {} AND e.timestamp_ms <= {})",
+-                    sql.binds.int(*from),
+-                    sql.binds.int(*to)
+-                )
+-            })
+-            .collect();
+-        conditions.push(format!("({})", periods.join(" OR ")));
+         if let Some(filters) = &web.properties
+             && let Some(condition) = sql.condition(filters)?
+         {
+@@ -122,38 +124,54 @@
+         } else {
+             ""
+         };
+-        let statement = format!(
+-            "SELECT CAST({path} AS TEXT), CAST({value} AS REAL) FROM (SELECT {path_json} AS path, {value_json} AS value \
+-         FROM (SELECT {} FROM events e{person_join}{} WHERE {}) u) t \
+-         WHERE NULLIF({path}, '') IS NOT NULL AND {value} IS NOT NULL",
++        let select = format!(
++            "SELECT CAST({path} AS TEXT), CAST({value} AS REAL), t.at, t.id FROM (SELECT {path_json} AS path, \
++             {value_json} AS value, u.at, u.id FROM (SELECT {}, e.timestamp_ms AS at, e.uuid AS id FROM events \
++             e{person_join}{} WHERE {} AND {{range}}) u) t",
+             read.inner.join(", "),
+             sql.group_joins("e"),
+             conditions.join(" AND ")
+         );
+         Ok(Self {
+             sql,
+-            statement,
++            select,
++            spans,
+             q,
+-            thresholds: (good, poor),
+             min_samples,
++            thresholds: breakdown.thresholds,
+             range,
+             previous,
+         })
+     }
+ 
++    /// The statement of the page of `span` after `after` (a time and uuid): at most `page` samples, in the event
++    /// index's order.
++    fn page_statement(
++        &self,
++        (from, to): (i64, i64),
++        after: Option<(i64, uuid::Uuid)>,
++        page: usize,
++    ) -> (Binds, String) {
++        let mut binds = self.sql.binds.clone();
++        let lower = binds.int(after.map_or(from, |(at, _)| at));
++        let upper = binds.int(to);
++        let past = match after {
++            Some((_, id)) => format!(
++                " AND (e.timestamp_ms > {lower} OR e.uuid > {})",
++                binds.uuid(id)
++            ),
++            None => String::new(),
++        };
++        let range = format!(
++            "e.timestamp_ms >= {lower} AND e.timestamp_ms <= {upper}{past} ORDER BY e.timestamp_ms, e.uuid LIMIT {}",
++            binds.int(page as i64)
++        );
++        (binds, self.select.replace("{range}", &range))
++    }
++
+     /// The metric's percentile per path over the period (both periods when comparing), in three bands.
+     pub async fn run(self, db: &toasty::Db) -> Result<Answer, Failure> {
+-        let rows = self
+-            .sql
+-            .binds
+-            .query(db, &self.statement, &[Type::String, Type::F64])
+-            .await?;
+-        let mut samples: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+-        for row in &rows {
+-            if let Some(value) = row.float(1) {
+-                samples.entry(row.text(0)).or_default().push(value);
+-            }
+-        }
++        let samples = self.samples(db, PAGE).await?;
+         let results = json!([bands(samples, self.q, self.thresholds, self.min_samples)]);
+         Ok(web_answer(
+             &self.range,
+@@ -162,22 +180,57 @@
+             Map::new(),
+         ))
+     }
++
++    /// Each path's samples, read `page` events at a time: the rows held at once are one page, not every sample.
++    async fn samples(
++        &self,
++        db: &toasty::Db,
++        page: usize,
++    ) -> Result<BTreeMap<String, Vec<f64>>, Failure> {
++        let types = [Type::String, Type::F64, Type::I64, Type::Bytes];
++        let mut samples: BTreeMap<String, Vec<f64>> = BTreeMap::new();
++        for &span in &self.spans {
++            let mut after = None;
++            loop {
++                let (binds, statement) = self.page_statement(span, after, page);
++                let rows = binds.query(db, &statement, &types).await?;
++                for row in &rows {
++                    let path = row.text(0);
++                    if let Some(value) = row.float(1).filter(|_| !path.is_empty()) {
++                        samples.entry(path).or_default().push(value);
++                    }
++                }
++                if rows.len() < page {
++                    break;
++                }
++                after = rows.iter().map(|row| (row.int(2), row.uuid(3))).max();
++            }
++        }
++        Ok(samples)
++    }
+ }
+ 
+-/// `{good, needs_improvements, poor}`: each band's paths, worst first, at most 20.
++/// ClickHouse's `quantile(q)` of `values`: linear between the closest ranks, weighted as ClickHouse weighs them.
++fn percentile(values: &mut [f64], q: f64) -> f64 {
++    values.sort_by(f64::total_cmp);
++    let index = q * (values.len() - 1) as f64;
++    let left = index as usize;
++    if left + 1 >= values.len() {
++        return values[values.len() - 1];
++    }
++    values[left] * ((left + 1) as f64 - index) + values[left + 1] * (index - left as f64)
++}
++
++/// `{good, needs_improvements, poor}`: each band's paths with at least `min_samples`, worst first, at most 20.
+ fn bands(
+     samples: BTreeMap<String, Vec<f64>>,
+     q: f64,
+     (good, poor): (f64, f64),
+     min_samples: usize,
+ ) -> Value {
+-    let mut rows: Vec<(String, f64, usize)> = samples
+-        .into_iter()
++    let mut rows: Vec<(String, f64, usize)> = (samples.into_iter())
+         .filter(|(_, values)| values.len() >= min_samples)
+-        .map(|(path, values)| {
+-            let count = values.len();
+-            (path, super::trends::quantile(values, q), count)
+-        })
++        .map(|(path, mut values)| (path, percentile(&mut values, q), values.len()))
+         .filter(|(_, value, _)| *value >= 0.0)
+         .collect();
+     rows.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+@@ -201,17 +254,54 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use crate::query::trends::tests::{HOUR, T0, clickhouse_quantile, store};
+ 
+-    #[test]
+-    fn bands_split_at_both_thresholds_worst_first() {
+-        let mut samples = BTreeMap::new();
+-        for (path, value) in [("/a", 200.0), ("/b", 500.0), ("/c", 501.0), ("/d", 199.0)] {
+-            samples.insert(path.to_owned(), vec![value]);
+-        }
+-        samples.insert("/e".to_owned(), vec![10.0, 20.0]);
+-        let bands = bands(samples.clone(), 0.75, (200.0, 500.0), 1);
++    /// The bands of a `p75` or `p90` path breakdown over `$web_vitals` events with these `(path, INP)` samples.
++    async fn bands_of(
++        samples: &[(&str, f64)],
++        percentile: &str,
++        bounds: (f64, f64),
++        least: u64,
++    ) -> Value {
++        let db = crate::db::open("turso::memory:").await.unwrap();
++        let project = uuid::Uuid::now_v7();
++        let sent = (samples.iter())
++            .map(|(path, value)| {
++                let properties = json!({ "$pathname": path, "$web_vitals_INP_value": value });
++                (
++                    "$web_vitals".to_owned(),
++                    "u".to_owned(),
++                    properties,
++                    T0 + HOUR,
++                )
++            })
++            .collect();
++        store(&db, project, sent).await;
++        let query = json!({ "kind": "WebVitalsPathBreakdownQuery", "percentile": percentile, "metric": "INP",
++            "thresholds": [bounds.0, bounds.1], "minSamples": least,
++            "dateRange": { "date_from": "2026-01-01", "date_to": "2026-01-02" } });
++        let now = ZonedDateTime::now().with_time_zone(jiff::tz::TimeZone::UTC);
++        let Ok(breakdown) = PathBreakdown::new(project, &query, &now) else {
++            panic!("{query}");
++        };
++        let Ok(answer) = breakdown.run(&db).await else {
++            panic!("{query}");
++        };
++        answer.results[0].clone()
++    }
++
++    #[tokio::test]
++    async fn bands_split_at_both_thresholds_worst_first() {
++        let samples = [
++            ("/a", 200.0),
++            ("/b", 500.0),
++            ("/c", 501.0),
++            ("/d", 199.0),
++            ("/e", 10.0),
++            ("/e", 20.0),
++        ];
+         assert_eq!(
+-            bands,
++            bands_of(&samples, "p75", (200.0, 500.0), 1).await,
+             json!({
+                 "good": [
+                     {"path": "/a", "value": 200.0, "count": 1},
+@@ -222,7 +312,7 @@
+                 "poor": [{"path": "/c", "value": 501.0, "count": 1}],
+             })
+         );
+-        let only_e = bands_paths(&super::bands(samples, 0.75, (200.0, 500.0), 2));
++        let only_e = bands_paths(&bands_of(&samples, "p75", (200.0, 500.0), 2).await);
+         assert_eq!(only_e, vec!["/e"]);
+     }
+ 
+@@ -234,12 +324,13 @@
+             .collect()
+     }
+ 
+-    #[test]
+-    fn a_band_lists_twenty_paths_and_ties_go_by_path() {
+-        let samples: BTreeMap<String, Vec<f64>> = (0..25)
+-            .map(|at| (format!("/{at:02}"), vec![if at < 2 { 900.0 } else { 50.0 }]))
++    #[tokio::test]
++    async fn a_band_lists_twenty_paths_and_ties_go_by_path() {
++        let paths: Vec<String> = (0..25).map(|at| format!("/{at:02}")).collect();
++        let samples: Vec<(&str, f64)> = (paths.iter().enumerate())
++            .map(|(at, path)| (path.as_str(), if at < 2 { 900.0 } else { 50.0 }))
+             .collect();
+-        let bands = bands(samples, 0.9, (100.0, 800.0), 1);
++        let bands = bands_of(&samples, "p90", (100.0, 800.0), 1).await;
+         assert_eq!(bands["poor"].as_array().unwrap().len(), 2);
+         let good = bands["good"].as_array().unwrap();
+         assert_eq!(good.len(), 20);
+@@ -247,9 +338,89 @@
+         assert_eq!(good[19]["path"], "/21");
+     }
+ 
++    /// The percentile interpolates as ClickHouse's `quantile`: 365 for PostHog's own eight values, and the p75 of 0.1
++    /// and 0.8 is 0.6250000000000001, where `a + (b - a) * w` gives 0.625.
++    #[tokio::test]
++    async fn the_percentile_interpolates_as_posthog() {
++        let eight: Vec<(&str, f64)> = (1..=8).map(|n| ("/a", f64::from(n) * 50.0)).collect();
++        let bands = bands_of(&eight, "p90", (200.0, 500.0), 1).await;
++        assert_eq!(bands["needs_improvements"][0]["value"], json!(365.0));
++        let two = [("/b", 0.1), ("/b", 0.8)];
++        let expected = clickhouse_quantile(vec![0.1, 0.8], 0.75);
++        assert_ne!(expected, 0.1 + (0.8 - 0.1) * 0.75);
++        let bands = bands_of(&two, "p75", (200.0, 500.0), 1).await;
++        assert_eq!(bands["good"][0]["value"], json!(expected));
++    }
++
++    /// The statement's text depends only on the query's shape: two days, two ranges, two percentiles, two thresholds and
++    /// two sample minimums give one text, so Turso's per-connection statement cache keeps one entry for it.
+     #[test]
+-    fn p90_of_eight_values_interpolates_as_posthog() {
+-        let values: Vec<f64> = (1..=8).map(|n| f64::from(n) * 50.0).collect();
+-        assert_eq!(crate::query::trends::quantile(values, 0.9), 365.0);
++    fn the_statement_text_depends_only_on_the_shape() {
++        let project = uuid::Uuid::now_v7();
++        let texts: Vec<[String; 2]> = [
++            ("2026-03-10T12:00:00Z", "-7d", "p75", [2500, 4000], 1),
++            ("2026-03-11T08:00:00Z", "-30d", "p90", [1800, 3000], 5),
++        ]
++        .into_iter()
++        .map(|(now, from, percentile, thresholds, least)| {
++            let source = json!({ "kind": "WebVitalsPathBreakdownQuery", "percentile": percentile, "metric": "LCP",
++                "thresholds": thresholds, "minSamples": least, "dateRange": { "date_from": from } });
++            let Ok(breakdown) = PathBreakdown::new(project, &source, &crate::query::trends::tests::at(now))
++            else {
++                panic!("refused: {source}");
++            };
++            let span = breakdown.spans[0];
++            let after = Some((span.0 + 9, uuid::Uuid::now_v7()));
++            [None, after].map(|after| breakdown.page_statement(span, after, PAGE).1)
++        })
++        .collect();
++        assert_eq!(texts[0], texts[1]);
++    }
++
++    /// Pages of two, in the event index's order, read every sample once, within one millisecond too (by uuid), and over a
++    /// previous period that touches the current one: the samples equal one page's.
++    #[tokio::test]
++    async fn pages_read_every_sample_once() {
++        let db = crate::db::open("turso::memory:").await.unwrap();
++        let project = uuid::Uuid::now_v7();
++        let sent = (0..23)
++            .map(|n: i64| {
++                let properties = json!({ "$pathname": format!("/{}", n % 4), "$web_vitals_INP_value": n * 37 % 600 });
++                let at = T0 + (n % 3) * 24 * HOUR + HOUR;
++                ("$web_vitals".to_owned(), format!("u{n}"), properties, at)
++            })
++            .collect();
++        store(&db, project, sent).await;
++        let query = json!({ "kind": "WebVitalsPathBreakdownQuery", "percentile": "p75", "metric": "INP",
++            "thresholds": [200, 500], "dateRange": { "date_from": "2026-01-02", "date_to": "2026-01-03" },
++            "compareFilter": { "compare": true } });
++        let now = ZonedDateTime::now().with_time_zone(jiff::tz::TimeZone::UTC);
++        let Ok(breakdown) = PathBreakdown::new(project, &query, &now) else {
++            panic!("{query}");
++        };
++        assert_eq!(breakdown.spans.len(), 1, "{:?}", breakdown.spans);
++        for after in [None, Some((T0, uuid::Uuid::now_v7()))] {
++            let (binds, statement) = breakdown.page_statement(breakdown.spans[0], after, 2);
++            let plan = binds.plan(&db, &statement).await;
++            let seek = "SEARCH e USING INDEX index_events_by_project_id_and_event_and_timestamp_ms_and_uuid";
++            assert!(plan.iter().any(|step| step.starts_with(seek)), "{plan:?}");
++            assert!(!plan.iter().any(|step| step.contains("B-TREE")), "{plan:?}");
++        }
++        let (Ok(whole), Ok(paged)) = (
++            breakdown.samples(&db, PAGE).await,
++            breakdown.samples(&db, 2).await,
++        ) else {
++            panic!("{query}");
++        };
++        assert_eq!(whole.values().map(Vec::len).sum::<usize>(), 23);
++        let sorted = |samples: BTreeMap<String, Vec<f64>>| {
++            (samples.into_iter())
++                .map(|(path, mut values)| {
++                    values.sort_by(f64::total_cmp);
++                    (path, values)
++                })
++                .collect::<Vec<_>>()
++        };
++        assert_eq!(sorted(whole), sorted(paged));
+     }
+ }
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/tests/concurrent_queries.rs tree/tests/concurrent_queries.rs
+--- base/tests/concurrent_queries.rs	2026-12-04 15:20:10
++++ tree/tests/concurrent_queries.rs	2026-12-04 17:40:31
+@@ -359,12 +359,10 @@
+         assert_eq!(tiles.len(), 4, "{path}: {body}");
+         for tile in tiles {
+             assert_eq!(tile["result"], Value::Null, "{path}: {tile}");
+-            if !path.contains("run_insights") {
+-                assert_eq!(
+-                    tile["query_status"]["error_code"], "rate_limited",
+-                    "{path}: {tile}"
+-                );
+-            }
++            assert_eq!(
++                tile["query_status"]["error_code"], "rate_limited",
++                "{path}: {tile}"
++            );
+         }
+         let wait = Duration::from_secs(2);
+         assert!(waited >= wait && waited < wait * 2, "{path}: {waited:?}");
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/tests/read_limits.rs tree/tests/read_limits.rs
+--- base/tests/read_limits.rs	2026-12-04 15:20:10
++++ tree/tests/read_limits.rs	2026-12-04 19:31:59
+@@ -16,7 +16,8 @@
+ }
+ 
+ impl Setup {
+-    /// Ann signed in, with one project holding a few pageviews of two browsers from the last hour, 201 `tick` events
++    /// Ann signed in, with one project holding a few pageviews of two browsers and a 501-character `long` from the
++    /// last hour, 201 `tick` events
+     /// of one person from the last four hours (`n` 0 to 200), and a `tock` from each of 3,126 people (`n` 0 to 3125).
+     async fn new() -> Self {
+         let db = oxtrail::db::open("turso::memory:").await.unwrap();
+@@ -50,7 +51,7 @@
+         let pageviews = (0..6).map(|n: i64| {
+             let browser = if n % 2 == 0 { "Chrome" } else { "Safari" };
+             let properties = json!({ "$browser": browser, "$session_id": format!("s{n}"),
+-                "$current_url": format!("https://shop.example/p/{n}") });
++                "$current_url": format!("https://shop.example/p/{n}"), "long": format!("{}{n}", "y".repeat(500)) });
+             (
+                 "$pageview",
+                 format!("u{n}"),
+@@ -339,7 +340,7 @@
+     answered(setup.query(table(2_499)).await);
+     let refused = refusal(setup.query(table(2_500)).await);
+     assert!(refused.starts_with(past_rows), "{refused}");
+-    // Retention: 10 blocks of 10,000 daily cohorts; funnels: 3,125 values of 32 steps.
++    // Retention: 10 blocks of 10,000 daily cohorts, and a refusal counts every block; funnels: 3,125 values of 32 steps.
+     let blocks = |limit: usize| {
+         json!({ "kind": "RetentionQuery", "dateRange": { "date_from": "-9999d" },
+             "breakdownFilter": { "breakdown": "n", "breakdown_limit": limit },
+@@ -352,6 +353,11 @@
+         refused.starts_with("The answer would have 110000 rows"),
+         "{refused}"
+     );
++    let refused = refusal(setup.query(blocks(20)).await);
++    assert!(
++        refused.starts_with("The answer would have 210000 rows"),
++        "{refused}"
++    );
+     let steps = |limit: usize| {
+         json!({ "kind": "FunnelsQuery", "dateRange": { "date_from": "-1d" }, "series": vec![tock(); 32],
+             "breakdownFilter": { "breakdown": "n", "breakdown_limit": limit } })
+@@ -523,6 +529,87 @@
+     assert!(refusal(setup.query(web(201)).await).contains("at most 200"));
+ }
+ 
++/// Every name a request sets that its answer repeats on each row answers at 400 characters and 400 past them; a
++/// breakdown value is cut to its first 400 characters in every kind, so values that differ later are one.
++#[tokio::test]
++async fn names_answer_at_400_characters_and_breakdown_values_are_cut() {
++    let setup = Setup::new().await;
++    let series = |key: &str, chars: usize| {
++        let mut series = pageviews();
++        series[0][key] = json!("n".repeat(chars));
++        trends(json!({ "series": series }))
++    };
++    let formula = |chars: usize| {
++        let node = json!({ "formula": "A", "custom_name": "f".repeat(chars) });
++        trends(json!({ "trendsFilter": { "formulaNodes": [node] } }))
++    };
++    let step = |key: &str, chars: usize| {
++        let mut query = funnel(json!({}));
++        query["series"][1][key] = json!("s".repeat(chars));
++        query
++    };
++    let long = |what: &str| format!("{what} is 401 characters long; it can be at most 400.");
++    for key in ["event", "name", "custom_name"] {
++        answered(setup.query(series(key, 400)).await);
++        assert_eq!(
++            refusal(setup.query(series(key, 401)).await),
++            long(&format!("A series' `{key}`"))
++        );
++    }
++    answered(setup.query(formula(400)).await);
++    assert_eq!(
++        refusal(setup.query(formula(401)).await),
++        long("A formula's `custom_name`")
++    );
++    for key in ["event", "custom_name"] {
++        answered(setup.query(step(key, 400)).await);
++        assert_eq!(
++            refusal(setup.query(step(key, 401)).await),
++            long(&format!("A funnel step's `{key}`"))
++        );
++    }
++
++    let by_long = json!({ "breakdownFilter": { "breakdown": "long", "breakdown_type": "event" } });
++    let pageview = json!({ "id": "$pageview", "type": "events" });
++    let retention = json!({ "kind": "RetentionQuery", "dateRange": { "date_from": "-1d" },
++        "retentionFilter": { "period": "Day", "totalIntervals": 2, "targetEntity": pageview,
++            "returningEntity": pageview },
++        "breakdownFilter": { "breakdown": "long", "breakdown_type": "event" } });
++    let mut first_step = funnel(by_long.clone());
++    first_step["funnelsFilter"] = json!({ "funnelOrderType": "unordered" });
++    for query in [
++        trends(by_long.clone()),
++        funnel(by_long),
++        first_step,
++        retention,
++    ] {
++        let (status, answer) = setup.query(query).await;
++        assert_eq!(status, StatusCode::OK, "{answer}");
++        let text = answer["results"].to_string();
++        assert!(text.contains(&format!("\"{}\"", "y".repeat(400))), "{text}");
++        assert!(!text.contains(&"y".repeat(401)), "{text}");
++    }
++}
++
++/// A relative date further from now than a date can be answers 400 in a query and leaves logs' range as it is,
++/// where it used to end the request with a panic.
++#[tokio::test]
++async fn unreachable_dates_answer_400() {
++    let setup = Setup::new().await;
++    let far = "-99999999999d";
++    let detail = |name: &str| format!("`{name}` \"{far}\" is further from now than a date can be.");
++    let compared = trends(json!({ "compareFilter": { "compare": true, "compare_to": far } }));
++    assert_eq!(refusal(setup.query(compared).await), detail("compare_to"));
++    let mut before = funnel(json!({}));
++    before["dateRange"] = json!({ "date_from": far });
++    assert_eq!(refusal(setup.query(before).await), detail("date_from"));
++    answered(
++        setup
++            .logs(json!({ "dateRange": { "date_from": far } }))
++            .await,
++    );
++}
++
+ /// The largest offset a number holds answers an empty page, not an overflow.
+ #[tokio::test]
+ async fn the_largest_offset_answers_an_empty_page() {
+@@ -755,8 +842,9 @@
+         assert!(
+             results[1..]
+                 .iter()
+-                .all(|tile| tile["insight"]["result"].is_null())
++                .all(|tile| tile["insight"]["result"].is_null() && refused(&tile["insight"]))
+         );
++        assert!(results[0]["insight"].get("query_status").is_none());
+ 
+         // The list pages before it computes: `limit=1` computes one insight, `limit=2` is refused the second.
+         let (status, listed) = setup

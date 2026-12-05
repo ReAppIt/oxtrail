@@ -1,0 +1,4954 @@
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/docs/compat/query.md tree/docs/compat/query.md
+--- base/docs/compat/query.md	2026-12-05 01:18:23
++++ tree/docs/compat/query.md	2026-12-05 01:56:15
+@@ -490,3 +490,21 @@
+   cumulative turns each number into the actors with that many or more and labels it `"2 days or more"`. Rows have no
+   `action` key, as PostHog's runner gives none.
+ - Envelope: as trends (§7); `resolved_compare_date_range` is null.
++
++## 16. Days per distinct ID: `event_days`
++
++Lifecycle and stickiness read a table of counts where it holds their answer, instead of every event of the range.
++
++- `event_days` has, per project, event and UTC day (`timestamp_ms / 86,400,000`), one row per distinct ID with its
++  events that day, those sent with `$process_person_profile: false` counted apart; rows with the event `""` count every
++  event. Its key leads with the project, so one project never reads another's rows.
++- The writer adds the events it stores in the same transaction, with one statement per batch. The first start of a
++  version with the table (`0025_event_days`) serves at once and counts the events stored before, a few thousand per
++  turn of the writer between its other work (README, Operations); a fill that fails is tried again every minute.
++  Until every stored event is counted, every query reads events: the answers are the same throughout, never a 503.
++- Read for lifecycle by day, week and month, and for stickiness by day, week and month of all events, when the range
++  starts at a day's start and `date_to` is a day's last second (as every relative range by day, week or month is);
++  that second's events are taken back from the table's day. Person filters test the distinct IDs once joined to their
++  persons. Event and group property filters, `aggregation_group_type_index`, `unique_group`, `intervalCount`, hours
++  and minutes, and ranges that cut a day read events, as before.
++- Nothing deletes events; code that ever does must take them out of the table too.
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/src/event_days.rs tree/src/event_days.rs
+--- base/src/event_days.rs	1970-01-01 01:00:00
++++ tree/src/event_days.rs	2026-12-05 01:49:24
+@@ -0,0 +1,483 @@
++//! `event_days`: how many events each distinct ID did of each event, and of any event, on each UTC day. The writer
++//! adds the events it stores and a fill adds those stored before; lifecycle and stickiness read it once it counts
++//! every stored event (docs/compat/query.md §16). Code that deletes events must subtract them here.
++
++use std::collections::BTreeMap;
++use std::time::Instant;
++
++use toasty::stmt::{Type, Value};
++
++use crate::intake::writer::NewEvent;
++use crate::persons::PersonStep;
++
++/// The `event` of the rows that count every event.
++pub const ANY: &str = "";
++pub const DAY_MS: i64 = 86_400_000;
++/// Why a query reads events and not this table, which holds no event properties, groups or times of day.
++pub const NOT_HELD: &str = "event_days holds no event properties, groups or times of day.";
++/// The key intake keeps, as `false`, in the properties of a personless event.
++const PERSONLESS_KEY: &str = "\"$process_person_profile\"";
++
++/// Adds the rows of a JSON array of `[project hex, event, day, distinct ID, events, personless]`.
++const UPSERT: &str = "INSERT INTO event_days (project_id, event, day, distinct_id, events, personless) \
++     SELECT unhex(value ->> 0), value ->> 1, value ->> 2, value ->> 3, value ->> 4, value ->> 5 FROM json_each(?1) \
++     WHERE true ON CONFLICT (project_id, event, day, distinct_id) DO UPDATE SET \
++     events = events + excluded.events, personless = personless + excluded.personless";
++/// Moves the mark past every stored event when it had reached `?1`; changes no row while the fill is behind it.
++const CATCH_UP: &str = "UPDATE backfills SET mark = (SELECT max(rowid) FROM events) \
++     WHERE name = 'event_days' AND mark >= ?1";
++/// 1 when every stored event is counted.
++const READY: &str = "SELECT CAST(count(*) AS INTEGER) FROM backfills \
++     WHERE name = 'event_days' AND mark >= coalesce((SELECT max(rowid) FROM events), 0)";
++
++/// The rows a writer transaction or a fill step adds, in key order: (events, personless events) per key.
++#[derive(Default)]
++pub struct Batch<'a> {
++    rows: BTreeMap<(uuid::Uuid, &'a str, i64, &'a str), (i64, i64)>,
++}
++
++impl<'a> Batch<'a> {
++    /// Counts a stored event, `properties` as stored: personless when intake kept the flag that made it so.
++    pub fn add(&mut self, event: &'a NewEvent, properties: &str) {
++        let personless =
++            matches!(event.person, PersonStep::Personless) && properties.contains(PERSONLESS_KEY);
++        let day = event.timestamp_ms / DAY_MS;
++        self.count(event.project_id, &event.event, day, &event.distinct_id, personless);
++    }
++
++    fn count(
++        &mut self,
++        project: uuid::Uuid,
++        event: &'a str,
++        day: i64,
++        distinct_id: &'a str,
++        personless: bool,
++    ) {
++        for name in [event, ANY] {
++            let counts = self
++                .rows
++                .entry((project, name, day, distinct_id))
++                .or_default();
++            match personless {
++                true => counts.1 += 1,
++                false => counts.0 += 1,
++            }
++        }
++    }
++
++    fn json(&self) -> String {
++        let rows: Vec<_> = (self.rows.iter())
++            .map(|((project, event, day, id), (events, personless))| {
++                (project.simple().to_string(), event, day, id, events, personless)
++            })
++            .collect();
++        serde_json::to_string(&rows).expect("rows serialize")
++    }
++
++    async fn upsert(&self, executor: &mut dyn toasty::Executor) -> toasty::Result<()> {
++        if self.rows.is_empty() {
++            return Ok(());
++        }
++        toasty::sql::statement(UPSERT)
++            .bind(self.json())
++            .exec(executor)
++            .await
++            .map(drop)
++    }
++}
++
++/// A writer transaction's rows: `batch`, of the events it stored after rowid `before`. They are added, and the mark
++/// moved past them, only when every event up to `before` was counted; otherwise the fill counts them.
++pub async fn store_new(
++    executor: &mut dyn toasty::Executor,
++    batch: &Batch<'_>,
++    before: i64,
++) -> toasty::Result<()> {
++    let caught_up = toasty::sql::statement(CATCH_UP)
++        .bind(before)
++        .exec(executor)
++        .await?;
++    match caught_up {
++        0 => Ok(()),
++        _ => batch.upsert(executor).await,
++    }
++}
++
++/// Whether the table counts every stored event, in a statement slot as reads take them. It stays so once it is: from
++/// then on each writer transaction counts its own events.
++pub async fn ready(db: &toasty::Db) -> toasty::Result<bool> {
++    let mut db = db.clone();
++    let rows = crate::db::statement(async move {
++        toasty::sql::query(READY)
++            .column_types([Type::I64])
++            .exec(&mut db)
++            .await
++    })
++    .await?;
++    Ok(matches!(rows.first(), Some(Value::Record(record)) if record.fields.first() == Some(&Value::I64(1))))
++}
++
++/// Most events one fill step reads, and most bytes of their properties.
++const FILL_ROWS: i64 = 5_000;
++const FILL_BYTES: i64 = 16 * 1024 * 1024;
++
++/// The next events past `?1`, by rowid: rowid, project, event, day, distinct ID, property bytes, and 1 when
++/// personless, tested as lifecycle tests it on events.
++const NEXT: &str = "SELECT rowid, project_id, CAST(event AS TEXT), CAST(timestamp_ms / 86400000 AS INTEGER), \
++     CAST(distinct_id AS TEXT), CAST(octet_length(properties) AS INTEGER), \
++     CASE WHEN instr(properties, '\"$process_person_profile\"') = 0 THEN 0 \
++     WHEN COALESCE(CASE json_type(properties, '$.\"$process_person_profile\"') WHEN 'true' THEN 'true' \
++     WHEN 'false' THEN 'false' ELSE CAST(json_extract(properties, '$.\"$process_person_profile\"') AS TEXT) END, '') \
++     = 'false' THEN 1 ELSE 0 END FROM events WHERE rowid > ?1 ORDER BY rowid LIMIT ?2";
++
++/// A fill from its first step on.
++pub struct Run {
++    began: Instant,
++    from: i64,
++    to: i64,
++    read: u64,
++    /// The last tenth of the way logged.
++    logged: i64,
++}
++
++/// Counts the next events past the mark and moves the mark past them, in one transaction; only the writer calls it,
++/// so no batch runs between its read and its write. `Some(events read)` once none is left.
++pub async fn fill_step(db: &mut toasty::Db, run: &mut Option<Run>) -> toasty::Result<Option<u64>> {
++    fill_step_of(db, run, FILL_ROWS).await
++}
++
++/// [`fill_step`] reading at most `rows` events.
++async fn fill_step_of(
++    db: &mut toasty::Db,
++    run: &mut Option<Run>,
++    rows: i64,
++) -> toasty::Result<Option<u64>> {
++    if run.is_none() {
++        toasty::sql::statement(
++            "INSERT INTO backfills (name, after, done, mark) VALUES ('event_days', NULL, false, 0) \
++             ON CONFLICT (name) DO NOTHING",
++        )
++        .exec(db)
++        .await?;
++    }
++    let mark = mark(db).await?;
++    if run.is_none() {
++        let to = crate::web::last_rowid(db).await?;
++        if to > mark {
++            tracing::info!(events = to - mark, "event days: counting stored events");
++        }
++        *run = Some(Run {
++            began: Instant::now(),
++            from: mark,
++            to,
++            read: 0,
++            logged: 0,
++        });
++    }
++    let Some(run) = run.as_mut() else {
++        return Ok(Some(0));
++    };
++    let began = Instant::now();
++    let rows = toasty::sql::query(NEXT)
++        .column_types([
++            Type::I64,
++            Type::Bytes,
++            Type::String,
++            Type::I64,
++            Type::String,
++            Type::I64,
++            Type::I64,
++        ])
++        .bind(mark)
++        .bind(rows)
++        .exec(db)
++        .await?;
++    let (mut batch, mut bytes, mut last, mut read) = (Batch::default(), 0, None, 0);
++    for row in &rows {
++        let Value::Record(record) = row else { continue };
++        let [
++            Value::I64(rowid),
++            Value::Bytes(project),
++            Value::String(event),
++            Value::I64(day),
++            Value::String(distinct_id),
++            Value::I64(size),
++            Value::I64(personless),
++        ] = record.fields.as_slice()
++        else {
++            continue;
++        };
++        if last.is_some() && bytes + size > FILL_BYTES {
++            break;
++        }
++        bytes += size;
++        last = Some(*rowid);
++        read += 1;
++        if let Ok(project) = uuid::Uuid::from_slice(project) {
++            batch.count(project, event, *day, distinct_id, *personless == 1);
++        }
++    }
++    let Some(last) = last else {
++        toasty::sql::statement("UPDATE backfills SET done = true WHERE name = 'event_days'")
++            .exec(db)
++            .await?;
++        if run.to > run.from {
++            tracing::info!(
++                events = run.read,
++                seconds = run.began.elapsed().as_secs(),
++                "event days: every stored event is counted"
++            );
++        }
++        return Ok(Some(run.read));
++    };
++    let mut tx = db.transaction().await?;
++    batch.upsert(&mut tx).await?;
++    toasty::sql::statement("UPDATE backfills SET mark = ?1, done = false WHERE name = 'event_days'")
++        .bind(last)
++        .exec(&mut tx)
++        .await?;
++    tx.commit().await?;
++    tracing::debug!(events = read, ms = began.elapsed().as_millis(), "event days: a fill step");
++    run.read += read;
++    let span = (run.to - run.from).max(1);
++    let tenth = ((last - run.from) * 10 / span).min(10);
++    if tenth > run.logged && tenth < 10 {
++        run.logged = tenth;
++        tracing::info!(
++            percent = tenth * 10,
++            events = run.read,
++            seconds = run.began.elapsed().as_secs(),
++            "event days: counting stored events"
++        );
++    }
++    Ok(None)
++}
++
++/// The rowid of the last counted event; 0 before the fill's first step.
++async fn mark(db: &mut toasty::Db) -> toasty::Result<i64> {
++    let rows = toasty::sql::query("SELECT mark FROM backfills WHERE name = 'event_days'")
++        .column_types([Type::I64])
++        .exec(db)
++        .await?;
++    Ok(match rows.first() {
++        Some(Value::Record(record)) => match record.fields.first() {
++            Some(Value::I64(mark)) => *mark,
++            _ => 0,
++        },
++        _ => 0,
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::intake::writer::EventWriter;
++    use serde_json::json;
++
++    /// 2026-01-01T00:00:00Z.
++    const T0: i64 = 1_767_225_600_000;
++
++    fn project(n: u128) -> uuid::Uuid {
++        uuid::Uuid::from_u128(n)
++    }
++
++    /// An event as intake prepares it: personless when `properties` say so.
++    fn event(project: uuid::Uuid, name: &str, id: &str, at: i64, properties: serde_json::Value) -> NewEvent {
++        let serde_json::Value::Object(mut properties) = properties else {
++            panic!("properties are an object")
++        };
++        let person = crate::persons::prepare(name, &mut properties);
++        NewEvent {
++            uuid: uuid::Uuid::now_v7(),
++            project_id: project,
++            event: name.to_owned(),
++            distinct_id: id.to_owned(),
++            timestamp_ms: at,
++            received_at_ms: at,
++            properties: serde_json::Value::Object(properties).to_string(),
++            ip: None,
++            person,
++            exception: None,
++        }
++    }
++
++    /// Stores `events` through the writer, after the fill's first step when `filled`.
++    async fn store(db: &toasty::Db, events: Vec<NewEvent>, filled: bool) {
++        let (writer, task) = EventWriter::start(db.clone(), 10_000);
++        if filled {
++            writer.fill_days().await.unwrap();
++        }
++        writer.try_send_all(events).unwrap();
++        drop(writer);
++        task.await.unwrap();
++    }
++
++    async fn rows(db: &toasty::Db) -> Vec<(String, String, i64, String, i64, i64)> {
++        let rows = toasty::sql::query(
++            "SELECT lower(hex(project_id)), event, day, distinct_id, events, personless FROM event_days \
++             ORDER BY 1, 2, 3, 4",
++        )
++        .column_types([Type::String, Type::String, Type::I64, Type::String, Type::I64, Type::I64])
++        .exec(&mut db.clone())
++        .await
++        .unwrap();
++        rows.into_iter()
++            .map(|row| {
++                let Value::Record(record) = row else { panic!("a row") };
++                match record.fields.as_slice() {
++                    [
++                        Value::String(project),
++                        Value::String(event),
++                        Value::I64(day),
++                        Value::String(id),
++                        Value::I64(events),
++                        Value::I64(personless),
++                    ] => (project.clone(), event.clone(), *day, id.clone(), *events, *personless),
++                    other => panic!("{other:?}"),
++                }
++            })
++            .collect()
++    }
++
++    async fn sql(db: &toasty::Db, statement: &str) {
++        toasty::sql::statement(statement)
++            .exec(&mut db.clone())
++            .await
++            .unwrap();
++    }
++
++    /// Runs fill steps of `rows` events until it is done; returns how many steps counted events.
++    async fn fill(db: &toasty::Db, rows: i64) -> usize {
++        let (mut run, mut steps) = (None, 0);
++        while fill_step_of(&mut db.clone(), &mut run, rows).await.unwrap().is_none() {
++            steps += 1;
++        }
++        steps
++    }
++
++    /// Events of two projects across a day's edge, a repeated uuid, and personless ones.
++    fn mixed() -> Vec<NewEvent> {
++        let (a, b) = (project(1), project(2));
++        let mut events = vec![
++            event(a, "$pageview", "ann", T0 - 1, json!({})),
++            event(a, "$pageview", "ann", T0, json!({})),
++            event(a, "$pageview", "ann", T0 + 5, json!({})),
++            event(a, "signed up", "ann", T0 + 6, json!({"$set": {"plan": "pro"}})),
++            event(a, "$pageview", "anon", T0 + 7, json!({"$process_person_profile": false})),
++            event(a, "$pageview", "ann", T0 + 8, json!({"$process_person_profile": false})),
++            event(a, "$pageview", "bob", T0 + 9, json!({"nested": {"$process_person_profile": false}})),
++            event(b, "$pageview", "ann", T0 + DAY_MS - 1, json!({})),
++            event(b, "$pageview", "o'neil \"q\" ☃", T0, json!({})),
++        ];
++        let repeated = event(a, "$pageview", "ann", T0 + 10, json!({}));
++        let mut again = repeated.clone();
++        again.timestamp_ms += 1;
++        events.push(repeated);
++        events.push(again);
++        events
++    }
++
++    fn day(n: i64) -> i64 {
++        T0 / DAY_MS + n
++    }
++
++    #[tokio::test]
++    async fn the_writer_counts_each_stored_event_once_and_personless_apart() {
++        let db = crate::db::open("turso::memory:").await.unwrap();
++        store(&db, mixed(), true).await;
++        let (a, b) = (project(1).simple().to_string(), project(2).simple().to_string());
++        let row = |p: &str, e: &str, d: i64, id: &str, n: i64, l: i64| {
++            (p.to_owned(), e.to_owned(), d, id.to_owned(), n, l)
++        };
++        assert_eq!(
++            rows(&db).await,
++            vec![
++                row(&a, "", day(-1), "ann", 1, 0),
++                row(&a, "", day(0), "ann", 4, 1),
++                row(&a, "", day(0), "anon", 0, 1),
++                row(&a, "", day(0), "bob", 1, 0),
++                row(&a, "$pageview", day(-1), "ann", 1, 0),
++                row(&a, "$pageview", day(0), "ann", 3, 1),
++                row(&a, "$pageview", day(0), "anon", 0, 1),
++                row(&a, "$pageview", day(0), "bob", 1, 0),
++                row(&a, "signed up", day(0), "ann", 1, 0),
++                row(&b, "", day(0), "ann", 1, 0),
++                row(&b, "", day(0), "o'neil \"q\" ☃", 1, 0),
++                row(&b, "$pageview", day(0), "ann", 1, 0),
++                row(&b, "$pageview", day(0), "o'neil \"q\" ☃", 1, 0),
++            ]
++        );
++        assert!(ready(&db).await.unwrap());
++    }
++
++    #[tokio::test]
++    async fn a_fill_gives_the_writers_rows_in_steps_that_resume() {
++        let counted = crate::db::open("turso::memory:").await.unwrap();
++        store(&counted, mixed(), true).await;
++        let filled = crate::db::open("turso::memory:").await.unwrap();
++        store(&filled, mixed(), false).await;
++        assert!(rows(&filled).await.is_empty());
++        assert!(!ready(&filled).await.unwrap());
++        // Three events a step, and a new run each step, as after a restart: 10 stored events take four steps.
++        let mut steps = 0;
++        loop {
++            let mut run = None;
++            if fill_step_of(&mut filled.clone(), &mut run, 3).await.unwrap().is_some() {
++                break;
++            }
++            steps += 1;
++        }
++        assert_eq!(steps, 4);
++        assert_eq!(rows(&filled).await, rows(&counted).await);
++        assert!(ready(&filled).await.unwrap());
++    }
++
++    #[tokio::test]
++    async fn events_stored_during_a_fill_are_counted_once() {
++        let db = crate::db::open("turso::memory:").await.unwrap();
++        store(&db, mixed(), false).await;
++        let mut run = None;
++        assert_eq!(fill_step_of(&mut db.clone(), &mut run, 4).await.unwrap(), None);
++        // The fill is behind these: the writer leaves them to it.
++        store(&db, mixed(), false).await;
++        assert!(!ready(&db).await.unwrap());
++        assert_eq!(fill(&db, 4).await, 4);
++        // Caught up: the writer counts the next ones itself.
++        store(&db, mixed(), false).await;
++        let all = crate::db::open("turso::memory:").await.unwrap();
++        let (writer, task) = EventWriter::start(all.clone(), 10_000);
++        writer.fill_days().await.unwrap();
++        for _ in 0..3 {
++            writer.try_send_all(mixed()).unwrap();
++        }
++        drop(writer);
++        task.await.unwrap();
++        assert_eq!(rows(&db).await, rows(&all).await);
++        assert!(ready(&db).await.unwrap());
++    }
++
++    #[tokio::test]
++    async fn a_step_stops_at_its_bytes() {
++        let db = crate::db::open("turso::memory:").await.unwrap();
++        let big = "x".repeat(usize::try_from(FILL_BYTES).unwrap() / 2);
++        let events = (0..3)
++            .map(|n| event(project(1), "$pageview", "ann", T0 + n, json!({ "big": big })))
++            .collect();
++        store(&db, events, false).await;
++        let mut run = None;
++        fill_step_of(&mut db.clone(), &mut run, 10).await.unwrap();
++        assert_eq!(mark(&mut db.clone()).await.unwrap(), 1);
++        sql(&db, "UPDATE backfills SET mark = 0 WHERE name = 'event_days'").await;
++        sql(&db, "DELETE FROM event_days").await;
++        assert_eq!(fill(&db, 10).await, 3);
++        assert_eq!(rows(&db).await[1].4, 3);
++    }
++
++    #[tokio::test]
++    async fn an_empty_database_is_ready_once_its_fill_ran() {
++        let db = crate::db::open("turso::memory:").await.unwrap();
++        assert!(!ready(&db).await.unwrap());
++        assert_eq!(fill(&db, FILL_ROWS).await, 0);
++        assert!(ready(&db).await.unwrap());
++    }
++}
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/src/intake/writer.rs tree/src/intake/writer.rs
+--- base/src/intake/writer.rs	2026-12-05 01:18:23
++++ tree/src/intake/writer.rs	2026-12-05 01:36:41
+@@ -99,6 +99,8 @@
+     FillDefinitions,
+     /// The next events of the web analytics fill.
+     FillWeb(Option<crate::web::Run>),
++    /// The next events of the `event_days` fill.
++    FillDays(Option<crate::event_days::Run>),
+     /// Experience continuity: `hash_key` for each flag of `flag_keys` the persons have none for.
+     HashKeyOverrides {
+         project: uuid::Uuid,
+@@ -289,6 +291,12 @@
+         self.queued_job(Write::FillWeb(None)).await
+     }
+ 
++    /// Counts in `event_days` the events stored before it, as [`fill_definitions`](Self::fill_definitions) adds
++    /// definitions; until it is done, lifecycle and stickiness read events.
++    pub async fn fill_days(&self) -> Result<u64, QueueFull> {
++        self.queued_job(Write::FillDays(None)).await
++    }
++
+     /// Queues the hash key overrides a `/flags` request found missing and returns at once; a full queue drops
+     /// them, and the next request asks again.
+     pub fn store_hash_key_overrides(
+@@ -469,6 +477,7 @@
+     fn name(&self) -> &'static str {
+         match self.write {
+             Write::FillWeb(_) => "web analytics",
++            Write::FillDays(_) => "event days",
+             _ => "definitions",
+         }
+     }
+@@ -582,7 +591,10 @@
+             stored,
+             _budget,
+         } = job;
+-        if matches!(write, Write::FillDefinitions | Write::FillWeb(_)) {
++        if matches!(
++            write,
++            Write::FillDefinitions | Write::FillWeb(_) | Write::FillDays(_)
++        ) {
+             let kind = std::mem::discriminant(&write);
+             match self
+                 .fills
+@@ -782,6 +794,7 @@
+             .map(Some),
+             Write::FillDefinitions => crate::definitions::fill_step(db).await,
+             Write::FillWeb(run) => crate::web::fill_step(db, run, web).await,
++            Write::FillDays(run) => crate::event_days::fill_step(db, run).await,
+             Write::HashKeyOverrides {
+                 project,
+                 persons,
+@@ -980,6 +993,7 @@
+     let mut tx = db.transaction().await?;
+     let before = crate::web::last_rowid(&mut tx).await?;
+     let mut web = crate::web::Batch::default();
++    let mut days = crate::event_days::Batch::default();
+     let mut inserted = false;
+     let mut sightings = Sightings::default();
+     let mut types = crate::groups::Types::default();
+@@ -1087,6 +1101,7 @@
+         if stored.is_some() {
+             repeats.uuids.insert(event.uuid);
+             inserted = true;
++            days.add(event, &properties);
+             if event
+                 .exception
+                 .as_ref()
+@@ -1131,6 +1146,10 @@
+             tracing::error!(%error, "group update failed");
+             savepoint.rollback().await?;
+         }
++    }
++    if inserted {
++        // No savepoint: a stored event is always counted, or the batch fails and is written again.
++        crate::event_days::store_new(&mut tx, &days, before).await?;
+     }
+     let mut behind = None;
+     if inserted {
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/src/lib.rs tree/src/lib.rs
+--- base/src/lib.rs	2026-12-05 01:18:23
++++ tree/src/lib.rs	2026-12-05 01:36:24
+@@ -7,6 +7,7 @@
+ pub mod config;
+ pub mod db;
+ pub mod definitions;
++pub mod event_days;
+ pub mod errors;
+ pub mod flags;
+ pub mod geoip;
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/src/main.rs tree/src/main.rs
+--- base/src/main.rs	2026-12-05 01:18:23
++++ tree/src/main.rs	2026-12-05 01:36:47
+@@ -98,7 +98,11 @@
+     let fill = tokio::spawn({
+         let events = events.clone();
+         async move {
+-            let _ = tokio::join!(events.fill_web(), events.fill_definitions());
++            let _ = tokio::join!(
++                events.fill_web(),
++                events.fill_definitions(),
++                events.fill_days()
++            );
+         }
+     });
+     let retention = retention::start(db.clone(), events.clone());
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/src/models.rs tree/src/models.rs
+--- base/src/models.rs	2026-12-05 01:18:23
++++ tree/src/models.rs	2026-12-05 01:34:07
+@@ -721,6 +721,25 @@
+     pub mark: Option<i64>,
+ }
+ 
++/// How many events one distinct ID did of one event on one UTC day; `event` `""` counts every event
++/// ([`crate::event_days`]). Personless events are counted apart.
++#[derive(Debug, toasty::Model)]
++#[key(project_id, event, day, distinct_id)]
++pub struct EventDay {
++    pub project_id: uuid::Uuid,
++
++    pub event: String,
++
++    /// Days since 1970-01-01 (UTC): `timestamp_ms / 86_400_000`.
++    pub day: i64,
++
++    pub distinct_id: String,
++
++    /// Events that processed the person, and events sent with `$process_person_profile: false`.
++    pub events: i64,
++    pub personless: i64,
++}
++
+ /// A web session as its events describe it, kept by the writer as PostHog's `sessions` table is.
+ #[derive(Debug, toasty::Model)]
+ #[key(project_id, session_id)]
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/src/query/dates.rs tree/src/query/dates.rs
+--- base/src/query/dates.rs	2026-12-05 01:18:23
++++ tree/src/query/dates.rs	2026-12-05 01:48:48
+@@ -45,7 +45,7 @@
+     }
+ 
+     /// Hour and minute charts keep the time of day; the others work in whole days.
+-    fn is_sub_day(self) -> bool {
++    pub(super) fn is_sub_day(self) -> bool {
+         matches!(self, Self::Minute | Self::Hour)
+     }
+ }
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/src/query/lifecycle.rs tree/src/query/lifecycle.rs
+--- base/src/query/lifecycle.rs	2026-12-05 01:18:23
++++ tree/src/query/lifecycle.rs	2026-12-05 01:54:32
+@@ -10,6 +10,7 @@
+ use super::filters::{ACTOR, Sql, group_key, pattern_tests, within_pattern_tests};
+ use super::trends::earliest;
+ use super::{Answer, Failure, QueryError, within_cells, within_rows};
++use crate::event_days::{self, DAY_MS};
+ 
+ /// The most periods one lifecycle chart has, as trends' buckets.
+ const MAX_PERIODS: usize = 50_000;
+@@ -145,6 +146,40 @@
+     }
+ }
+ 
++/// [`period_sql`] of the day of an `event_days` row `e`, for day, week and month periods.
++pub(super) fn day_period_sql(interval: Interval) -> String {
++    match interval {
++        Interval::Day => "e.day".to_owned(),
++        Interval::Week => "((e.day + 4) / 7)".to_owned(),
++        _ => period_sql(interval, "(e.day * 86400000)"),
++    }
++}
++
++/// Whether `event_days` counts every stored event, asked at most once per query.
++#[derive(Default)]
++pub(super) struct Filled(Option<bool>);
++
++impl Filled {
++    /// `days` when it was built and the table is filled; otherwise the events statement `events` builds.
++    pub async fn pick(
++        &mut self,
++        db: &toasty::Db,
++        days: Result<(Sql, String), QueryError>,
++        events: impl FnOnce() -> Result<(Sql, String), QueryError>,
++    ) -> Result<(Sql, String), Failure> {
++        if let Ok(days) = days {
++            let filled = match self.0 {
++                Some(filled) => filled,
++                None => *self.0.insert(event_days::ready(db).await?),
++            };
++            if filled {
++                return Ok(days);
++            }
++        }
++        Ok(events()?)
++    }
++}
++
+ /// Whole seconds of `time` in milliseconds: PostHog compares with its range's ends at second precision.
+ pub(super) fn second_ms(time: &ZonedDateTime) -> i64 {
+     time.timestamp().as_second() * 1000
+@@ -232,7 +267,7 @@
+         if input.date_from.as_deref() != Some("all") {
+             within_cells(STATUSES.len() * periods.starts.len(), LESS)?;
+         }
+-        lifecycle.statement(uuid::Uuid::nil(), &periods)?;
++        lifecycle.statement(uuid::Uuid::nil(), &periods, false)?;
+         Ok(lifecycle)
+     }
+ 
+@@ -300,7 +335,11 @@
+             .collect();
+         let mut data = vec![vec![0.0; width]; STATUSES.len()];
+         if width > 0 {
+-            let (sql, statement) = self.statement(project, &periods)?;
++            let (sql, statement) = Filled::default()
++                .pick(db, self.statement(project, &periods, true), || {
++                    self.statement(project, &periods, false)
++                })
++                .await?;
+             let rows = (sql.binds)
+                 .query(
+                     db,
+@@ -372,43 +411,74 @@
+     }
+ 
+     /// Per shown period and status (0 new, 1 returning, 2 resurrecting, 3 dormant), its actors: `pairs, period,
+-    /// status, actors`; one row of `pairs` alone when there are none or they pass `most_pairs`.
++    /// status, actors`; one row of `pairs` alone when there are none or they pass `most_pairs`. With `days` it reads
++    /// `event_days`, and fails for a query that needs what only events hold.
+     fn statement(
+         &self,
+         project: uuid::Uuid,
+         periods: &Periods,
++        days: bool,
+     ) -> Result<(Sql, String), QueryError> {
+         let interval = self.interval;
+         let mut sql = Sql::new(project);
+-        let (lower, upper) = (
+-            sql.binds.int(periods.read.0.timestamp().as_millisecond()),
+-            sql.binds.int(periods.read.1.timestamp().as_millisecond()),
++        let (from_ms, to_ms) = (
++            periods.read.0.timestamp().as_millisecond(),
++            periods.read.1.timestamp().as_millisecond(),
+         );
++        if days {
++            sql.no_events = Some(event_days::NOT_HELD);
++            let whole = from_ms >= 0 && from_ms % DAY_MS == 0 && to_ms % DAY_MS == 0;
++            if interval.is_sub_day() || self.group.is_some() || !whole {
++                return Err(QueryError::new(event_days::NOT_HELD));
++            }
++        }
++        let (time, unit) = if days {
++            ("e.day", DAY_MS)
++        } else {
++            ("e.timestamp_ms", 1)
++        };
++        let (lower, upper) = (sql.binds.int(from_ms / unit), sql.binds.int(to_ms / unit));
+         let mut conditions = vec![
+             "e.project_id = ?1".to_owned(),
+-            format!("e.timestamp_ms >= {lower}"),
+-            format!("e.timestamp_ms < {upper}"),
++            format!("{time} >= {lower}"),
++            format!("{time} < {upper}"),
+         ];
+         // PostHog ANDs every series' event and filters, though it names the answer after the first.
+         for series in &self.series {
+             conditions.extend(series.condition(&mut sql));
+         }
+-        // Personless events don't count: the key is looked for before the JSON is read.
+-        let key = sql.binds.text("\"$process_person_profile\"");
+-        let flag = sql.property("event", "$process_person_profile")?.text();
+-        conditions.push(format!(
+-            "(instr(e.properties, {key}) = 0 OR COALESCE({flag}, '') <> 'false')"
+-        ));
++        if days {
++            if self.series.iter().all(|series| series.event.is_none()) {
++                conditions.push(format!("e.event = {}", sql.binds.text(event_days::ANY)));
++            }
++            conditions.push("e.events > 0".to_owned());
++        } else {
++            // Personless events don't count: the key is looked for before the JSON is read.
++            let key = sql.binds.text("\"$process_person_profile\"");
++            let flag = sql.property("event", "$process_person_profile")?.text();
++            conditions.push(format!(
++                "(instr(e.properties, {key}) = 0 OR COALESCE({flag}, '') <> 'false')"
++            ));
++        }
+         let filters = std::iter::once(self.query.properties.as_ref())
+             .chain(self.series.iter().map(|series| series.properties.as_ref()));
++        // From `event_days` the filters can only read persons: they test the pairs once joined.
++        let mut people = Vec::new();
+         for filters in filters.flatten() {
+-            conditions.extend(sql.condition(filters)?);
++            let condition = sql.condition(filters)?;
++            match days {
++                true => people.extend(condition),
++                false => conditions.extend(condition),
++            }
+         }
+         if let Some(index) = self.group {
+             conditions.push(format!("NULLIF({}, '') IS NOT NULL", group_key("e", index)));
+         }
+-        let bucket = period_sql(interval, "e.timestamp_ms");
+-        let persons = match sql.person {
++        let bucket = match days {
++            true => day_period_sql(interval),
++            false => period_sql(interval, "e.timestamp_ms"),
++        };
++        let persons = match sql.person && !days {
+             true => {
+                 " LEFT JOIN person_distinct_ids d ON d.project_id = e.project_id \
+                       AND d.distinct_id = e.distinct_id LEFT JOIN people p ON p.id = d.person_id"
+@@ -416,12 +486,17 @@
+             false => "",
+         };
+         let from = format!(
+-            "FROM events e{persons}{} WHERE {}",
++            "FROM {} e{persons}{} WHERE {}",
++            if days { "event_days" } else { "events" },
+             sql.group_joins("e"),
+             conditions.join(" AND ")
+         );
++        let people = match people.is_empty() {
++            true => String::new(),
++            false => format!(" WHERE {}", people.join(" AND ")),
++        };
+         let created = |ms: &str| period_sql(interval, ms);
+-        let pairs = match (self.group, sql.person) {
++        let pairs = match (self.group, sql.person && !days) {
+             (Some(index), _) => format!(
+                 "x AS MATERIALIZED (SELECT {} AS who, {bucket} AS b {from} GROUP BY 1, 2), \
+                  a AS MATERIALIZED (SELECT x.who AS who, {} AS cp, x.b AS b FROM x LEFT JOIN \"groups\" gc \
+@@ -437,7 +512,7 @@
+                 "x AS MATERIALIZED (SELECT e.distinct_id AS did, {bucket} AS b {from} GROUP BY 1, 2), \
+                  a AS MATERIALIZED (SELECT {PAIR_ACTOR} AS who, {} AS cp, x.b AS b FROM x \
+                  LEFT JOIN person_distinct_ids d ON d.project_id = ?1 AND d.distinct_id = x.did \
+-                 LEFT JOIN people p ON p.id = d.person_id GROUP BY 1, 3)",
++                 LEFT JOIN people p ON p.id = d.person_id{people} GROUP BY 1, 3)",
+                 created("min(p.created_at_ms)"),
+             ),
+         };
+@@ -486,16 +561,30 @@
+         project: uuid::Uuid,
+         views: &[(&str, i64)],
+     ) {
++        let events: Vec<_> = (views.iter())
++            .map(|(id, at)| ("$pageview", *id, *at, json!({})))
++            .collect();
++        store_events(db, project, &events).await;
++    }
++
++    /// Stores (event, distinct ID, ms, properties) in `project` through the writer, as intake prepares them.
++    pub(in crate::query) async fn store_events(
++        db: &toasty::Db,
++        project: uuid::Uuid,
++        events: &[(&str, &str, i64, Value)],
++    ) {
+         let (writer, task) = EventWriter::start(db.clone(), 10_000);
+-        let batch = views
++        let batch = events
+             .iter()
+-            .map(|(id, at)| {
+-                let mut properties = Map::new();
+-                let person = crate::persons::prepare("$pageview", &mut properties);
++            .map(|(name, id, at, properties)| {
++                let Value::Object(mut properties) = properties.clone() else {
++                    panic!("properties are an object")
++                };
++                let person = crate::persons::prepare(name, &mut properties);
+                 NewEvent {
+                     uuid: uuid::Uuid::now_v7(),
+                     project_id: project,
+-                    event: "$pageview".to_owned(),
++                    event: (*name).to_owned(),
+                     distinct_id: (*id).to_owned(),
+                     timestamp_ms: *at,
+                     received_at_ms: *at,
+@@ -511,6 +600,21 @@
+         task.await.unwrap();
+     }
+ 
++    /// Runs the `event_days` fill over the stored events, as the server does when it starts.
++    pub(in crate::query) async fn fill_days(db: &toasty::Db) {
++        let (writer, task) = EventWriter::start(db.clone(), 10);
++        writer.fill_days().await.unwrap();
++        drop(writer);
++        task.await.unwrap();
++    }
++
++    pub(in crate::query) async fn sql(db: &toasty::Db, statement: &str) {
++        toasty::sql::statement(statement)
++            .exec(&mut db.clone())
++            .await
++            .unwrap();
++    }
++
+     fn at(text: &str) -> ZonedDateTime {
+         text.parse::<jiff::Timestamp>()
+             .unwrap()
+@@ -604,7 +708,7 @@
+         }
+         // Past the bound the statement answers the count alone: the pairs are never walked.
+         let periods = lifecycle.periods(&now, None).unwrap();
+-        let (sql, statement) = lifecycle.statement(project, &periods).unwrap();
++        let (sql, statement) = lifecycle.statement(project, &periods, false).unwrap();
+         let types = [Type::I64, Type::I64, Type::I64, Type::I64];
+         let rows = sql.binds.query(&db, &statement, &types).await.unwrap();
+         assert_eq!(rows.len(), 1);
+@@ -633,11 +737,93 @@
+             .unwrap();
+             let lifecycle = Lifecycle::new(&query, &now).unwrap();
+             let periods = lifecycle.periods(&now, None).unwrap();
+-            let (sql, statement) = lifecycle.statement(uuid::Uuid::now_v7(), &periods).unwrap();
++            let (sql, statement) = lifecycle.statement(uuid::Uuid::now_v7(), &periods, false).unwrap();
+             let plan = sql.binds.plan(&db, &statement).await;
+             let seeks =
+                 (plan.iter()).any(|step| step.starts_with("SEARCH e ") && step.contains(index));
+             assert!(seeks, "{statement}\n{plan:#?}");
++        }
++    }
++
++    /// The primary key of `event_days`, which every statement that reads it seeks.
++    pub(in crate::query) const BY_DAY: &str = "sqlite_autoindex_event_days_1";
++
++    async fn answer(db: &toasty::Db, project: uuid::Uuid, query: &Value, now: &ZonedDateTime) -> Value {
++        let query: LifecycleQuery = serde_json::from_value(query.clone()).unwrap();
++        let lifecycle = Lifecycle::new(&query, now).unwrap();
++        lifecycle.run(db, project, now).await.ok().unwrap().results
++    }
++
++    /// Day, week and month lifecycles of an event or of all events, with or without person filters, read
++    /// `event_days` once it counts every stored event, and seek it; the others, and every query before, read events.
++    #[tokio::test]
++    async fn the_table_is_read_once_filled_where_it_holds_the_answer() {
++        let db = crate::db::open("turso::memory:").await.unwrap();
++        let (project, other) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
++        let noon = at("2026-01-01T12:00:00Z").timestamp().as_millisecond();
++        let views = [("a", noon), ("b", noon), ("b", noon + DAY_MS), ("c", noon + 2 * DAY_MS)];
++        store(&db, project, &views).await;
++        store(&db, other, &views).await;
++        let now = at("2026-01-04T00:00:00Z");
++        let person = json!([{ "key": "plan", "value": ["pro"], "operator": "is_not", "type": "person" }]);
++        let browser = json!([{ "key": "$browser", "value": ["Chrome"], "operator": "is_not" }]);
++        let query = |event: Value, interval: &str, properties: &Value| {
++            json!({
++                "series": [{ "kind": "EventsNode", "event": event }],
++                "dateRange": { "date_from": "2026-01-01", "date_to": "2026-01-03" },
++                "interval": interval,
++                "properties": properties,
++            })
++        };
++        let read = [
++            query(json!("$pageview"), "day", &Value::Null),
++            query(Value::Null, "day", &Value::Null),
++            query(json!("$pageview"), "week", &person),
++            query(Value::Null, "month", &Value::Null),
++        ];
++        let kept = [
++            query(json!("$pageview"), "day", &browser),
++            query(json!("$pageview"), "hour", &Value::Null),
++            json!({
++                "series": [{ "kind": "EventsNode", "event": "$pageview" }],
++                "dateRange": { "date_from": "2026-01-01", "date_to": "2026-01-03" },
++                "aggregation_group_type_index": 0,
++            }),
++        ];
++        let mut before = Vec::new();
++        for query in read.iter().chain(&kept) {
++            before.push(answer(&db, project, query, &now).await);
++        }
++        fill_days(&db).await;
++        // Without b's rows, the queries that read the table answer differently; the others don't.
++        let b = format!(
++            "DELETE FROM event_days WHERE project_id = unhex('{}') AND distinct_id = 'b'",
++            project.simple()
++        );
++        sql(&db, &b).await;
++        for (query, before) in read.iter().chain(&kept).zip(&before) {
++            let changed = answer(&db, project, query, &now).await != *before;
++            assert_eq!(changed, read.contains(query), "{query}");
++        }
++        // The other project's rows are its own.
++        for (query, before) in read.iter().zip(&before) {
++            assert_eq!(answer(&db, other, query, &now).await, *before, "{query}");
++        }
++        // Behind the last stored event, the table isn't read at all.
++        sql(&db, "UPDATE backfills SET mark = 3 WHERE name = 'event_days'").await;
++        for (query, before) in read.iter().chain(&kept).zip(&before) {
++            assert_eq!(answer(&db, project, query, &now).await, *before, "{query}");
++        }
++        for query in &read {
++            let query: LifecycleQuery = serde_json::from_value(query.clone()).unwrap();
++            let lifecycle = Lifecycle::new(&query, &now).unwrap();
++            let periods = lifecycle.periods(&now, None).unwrap();
++            let (sql, statement) = lifecycle.statement(project, &periods, true).unwrap();
++            let plan = sql.binds.plan(&db, &statement).await;
++            let seeks =
++                (plan.iter()).any(|step| step.starts_with("SEARCH e ") && step.contains(BY_DAY));
++            assert!(seeks, "{statement}\n{plan:#?}");
++            assert!(!statement.contains("FROM events"), "{statement}");
+         }
+     }
+ }
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/src/query/stickiness.rs tree/src/query/stickiness.rs
+--- base/src/query/stickiness.rs	2026-12-05 01:18:23
++++ tree/src/query/stickiness.rs	2026-12-05 01:57:09
+@@ -9,11 +9,12 @@
+ use super::dates::{self, DateRangeInput, Interval, Range};
+ use super::filters::{ACTOR, Sql, group_key, pattern_tests, within_pattern_tests};
+ use super::lifecycle::{
+-    Entity, MAX_PAIRS, MAX_SERIES, PAIR_ACTOR, entity, no_sampling, period_sql, second_ms,
+-    within_pairs,
++    Entity, Filled, MAX_PAIRS, MAX_SERIES, PAIR_ACTOR, day_period_sql, entity, no_sampling, period_sql,
++    second_ms, within_pairs,
+ };
+ use super::trends::{CompareFilter, earliest};
+ use super::{Answer, Failure, QueryError, within_cells, within_rows};
++use crate::event_days::{self, DAY_MS};
+ 
+ /// The most intervals one stickiness chart counts, as trends' buckets.
+ const MAX_INTERVALS: usize = 50_000;
+@@ -194,7 +195,7 @@
+         }
+         let range = Range::new(&input, stickiness.interval, now, None);
+         for series in &stickiness.series {
+-            stickiness.statement(uuid::Uuid::nil(), series, &range)?;
++            stickiness.statement(uuid::Uuid::nil(), series, &range, false)?;
+         }
+         Ok(stickiness)
+     }
+@@ -258,9 +259,14 @@
+         within_rows(ranges.len() * self.series.len(), LESS)?;
+         let compared = ranges.len() == 2;
+         let mut results = Vec::new();
++        let mut filled = Filled::default();
+         for (order, series) in self.series.iter().enumerate() {
+             for (at, (range, width)) in ranges.iter().zip(&widths).enumerate() {
+-                let (sql, statement) = self.statement(project, series, range)?;
++                let (sql, statement) = filled
++                    .pick(db, self.statement(project, series, range, true), || {
++                        self.statement(project, series, range, false)
++                    })
++                    .await?;
+                 let rows = (sql.binds)
+                     .query(db, &statement, &[Type::I64, Type::I64, Type::I64])
+                     .await?;
+@@ -328,37 +334,62 @@
+     }
+ 
+     /// Per number of intervals, the actors active in that many: `pairs, intervals, actors`; one row of `pairs`
+-    /// alone when there are none or they pass `most_pairs`.
++    /// alone when there are none or they pass `most_pairs`. With `days` it reads `event_days`, and fails for a query
++    /// that needs what only events hold.
+     fn statement(
+         &self,
+         project: uuid::Uuid,
+         series: &Entity,
+         range: &Range,
++        days: bool,
+     ) -> Result<(Sql, String), QueryError> {
+         let interval = self.interval;
+         let mut sql = Sql::new(project);
+-        let (lower, _) = range.millis();
++        let (from_ms, _) = range.millis();
+         // PostHog compares with `date_to` at whole seconds, and counts intervals back from it.
+         let to = second_ms(&range.to);
+-        let (lower, upper) = (sql.binds.int(lower), sql.binds.int(to));
+-        let mut conditions = vec![
+-            "e.project_id = ?1".to_owned(),
+-            format!("e.timestamp_ms >= {lower}"),
+-            format!("e.timestamp_ms <= {upper}"),
+-        ];
+-        if let Some(days) = &self.days {
++        if days {
++            sql.no_events = Some(event_days::NOT_HELD);
++            // Whole days but the last second of the last, which the range leaves out and the table doesn't.
++            let whole = from_ms >= 0 && from_ms % DAY_MS == 0 && (to + 1000) % DAY_MS == 0;
++            let named = series.event.is_some() && !NAMED_FROM_DAYS;
++            if interval.is_sub_day()
++                || self.query.interval_count.is_some()
++                || group_of(series).is_some()
++                || !whole
++                || named
++            {
++                return Err(QueryError::new(event_days::NOT_HELD));
++            }
++        }
++        let upper = sql.binds.int(to);
++        let week_days = self.days.as_ref().map(|days| {
+             let days: Vec<String> = days.iter().map(|day| sql.binds.int(*day)).collect();
+-            conditions.push(format!(
+-                "((e.timestamp_ms / 86400000 + 3) % 7 + 1) IN ({})",
+-                days.join(", ")
+-            ));
++            days.join(", ")
++        });
++        let weekday = |day: &str| {
++            (week_days.as_ref()).map(|week_days| format!("(({day} + 3) % 7 + 1) IN ({week_days})"))
++        };
++        let mut conditions = vec!["e.project_id = ?1".to_owned()];
++        // The table's rows start at their first day.
++        if !days {
++            conditions.push(format!("e.timestamp_ms >= {}", sql.binds.int(from_ms)));
+         }
+-        conditions.extend(series.condition(&mut sql));
++        conditions.push(format!("e.timestamp_ms <= {upper}"));
++        conditions.extend(weekday("e.timestamp_ms / 86400000"));
++        let event = series.condition(&mut sql);
++        conditions.extend(event.clone());
++        // From `event_days` the filters can only read persons: they test the pairs once joined.
++        let mut people = Vec::new();
+         for filters in [self.query.properties.as_ref(), series.properties.as_ref()]
+             .into_iter()
+             .flatten()
+         {
+-            conditions.extend(sql.condition(filters)?);
++            let condition = sql.condition(filters)?;
++            match days {
++                true => people.extend(condition),
++                false => conditions.extend(condition),
++            }
+         }
+         let group = group_of(series);
+         if let Some(index) = group {
+@@ -388,6 +419,51 @@
+         );
+         let (operator, value) = self.criteria;
+         let value = sql.binds.int(value);
++        if days {
++            let (first, last) = (
++                sql.binds.int(from_ms / DAY_MS),
++                sql.binds.int(to / DAY_MS),
++            );
++            let mut rows = vec![
++                "e.project_id = ?1".to_owned(),
++                format!("e.day >= {first}"),
++                format!("e.day <= {last}"),
++            ];
++            rows.extend(weekday("e.day"));
++            rows.push(match &event {
++                Some(event) => event.clone(),
++                None => format!("e.event = {}", sql.binds.text(event_days::ANY)),
++            });
++            let end = sql.binds.int(to + 1000);
++            let mut tail = vec![
++                "e.project_id = ?1".to_owned(),
++                format!("e.timestamp_ms > {upper}"),
++                format!("e.timestamp_ms < {end}"),
++            ];
++            tail.extend(weekday("e.timestamp_ms / 86400000"));
++            tail.extend(event);
++            let people = match people.is_empty() {
++                true => String::new(),
++                false => format!(
++                    " LEFT JOIN people p ON p.id = d.person_id WHERE {}",
++                    people.join(" AND ")
++                ),
++            };
++            // The table's days, less the events of the last second it holds and the range doesn't.
++            let pairs = format!(
++                "x AS MATERIALIZED (SELECT t.did AS did, t.b AS b, sum(t.k) AS k FROM (\
++                 SELECT e.distinct_id AS did, {} AS b, e.events + e.personless AS k FROM event_days e WHERE {} \
++                 UNION ALL SELECT e.distinct_id AS did, {bucket} AS b, -1 AS k FROM events e WHERE {}) t \
++                 GROUP BY 1, 2 HAVING sum(t.k) > 0), \
++                 a AS MATERIALIZED (SELECT {PAIR_ACTOR} AS who, x.b AS b FROM x \
++                 LEFT JOIN person_distinct_ids d ON d.project_id = ?1 AND d.distinct_id = x.did{people} \
++                 GROUP BY 1, 2 HAVING sum(x.k) {operator} {value})",
++                day_period_sql(interval),
++                rows.join(" AND "),
++                tail.join(" AND "),
++            );
++            return Ok(self.counted(sql, &pairs));
++        }
+         let pairs = match (group, sql.person) {
+             (Some(index), _) => format!(
+                 "a AS MATERIALIZED (SELECT {} AS who, {bucket} AS b {from} GROUP BY 1, 2 \
+@@ -405,6 +481,11 @@
+                  GROUP BY 1, 2 HAVING sum(x.k) {operator} {value})"
+             ),
+         };
++        Ok(self.counted(sql, &pairs))
++    }
++
++    /// The statement that counts the (actor `who`, interval `b`) pairs `a` that `pairs` defines.
++    fn counted(&self, mut sql: Sql, pairs: &str) -> (Sql, String) {
+         let most = sql.binds.int(self.most_pairs);
+         let statement = format!(
+             "WITH {pairs}, v AS MATERIALIZED (SELECT count(*) AS n FROM a), \
+@@ -412,10 +493,13 @@
+              ON v.n <= {most} GROUP BY a.who) t GROUP BY 1) \
+              SELECT CAST(v.n AS INTEGER), CAST(c.m AS INTEGER), CAST(c.k AS INTEGER) FROM v LEFT JOIN c ON 1 = 1"
+         );
+-        Ok((sql, statement))
++        (sql, statement)
+     }
+ }
+ 
++/// Whether a named event's stickiness reads `event_days`; all events' always does when it can.
++const NAMED_FROM_DAYS: bool = true;
++
+ /// The group a series counts (`math: unique_group` with an index), as PostHog reads it.
+ fn group_of(series: &Entity) -> Option<i64> {
+     match series.math.as_deref() {
+@@ -452,7 +536,9 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    use crate::query::lifecycle::tests::{BY_EVENT, BY_TIME, store};
++    use crate::query::lifecycle::tests::{
++        BY_DAY, BY_EVENT, BY_TIME, fill_days, sql, store, store_events,
++    };
+ 
+     /// A statement holding exactly the bound's pairs answers; one past it is refused, naming both numbers.
+     #[tokio::test]
+@@ -488,7 +574,7 @@
+         // Past the bound the statement answers the count alone: the pairs are never counted per actor.
+         let range = Range::new(&stickiness.input(), stickiness.interval, &now, None);
+         let series = &stickiness.series[0];
+-        let (sql, statement) = stickiness.statement(project, series, &range).unwrap();
++        let (sql, statement) = stickiness.statement(project, series, &range, false).unwrap();
+         let types = [Type::I64, Type::I64, Type::I64];
+         let rows = sql.binds.query(&db, &statement, &types).await.unwrap();
+         assert_eq!(rows.len(), 1);
+@@ -522,7 +608,7 @@
+             let range = Range::new(&stickiness.input(), stickiness.interval, &now, None);
+             let series = &stickiness.series[0];
+             let (sql, statement) =
+-                (stickiness.statement(uuid::Uuid::now_v7(), series, &range)).unwrap();
++                (stickiness.statement(uuid::Uuid::now_v7(), series, &range, false)).unwrap();
+             let plan = sql.binds.plan(&db, &statement).await;
+             let seeks =
+                 (plan.iter()).any(|step| step.starts_with("SEARCH e ") && step.contains(index));
+@@ -561,6 +647,122 @@
+                 .await
+                 .unwrap();
+             assert_eq!(rows[0].int(0), months, "{event}");
++        }
++    }
++
++    async fn counts(db: &toasty::Db, sql: Sql, statement: &str) -> Vec<(i64, Option<i64>, i64)> {
++        let types = [Type::I64, Type::I64, Type::I64];
++        let rows = sql.binds.query(db, statement, &types).await.unwrap();
++        (rows.iter())
++            .map(|row| (row.int(0), row.optional_int(1), row.int(2)))
++            .collect()
++    }
++
++    /// From `event_days`, less the range's last second, stickiness counts as from events: by day, week and month, of
++    /// an event or all, personless events, person filters, days of the week and criteria. Ranges that don't cover
++    /// whole days, intervalCount, hours, groups and event filters read events; a query reads the table once filled.
++    #[tokio::test]
++    async fn the_table_answers_as_events_do_where_it_holds_the_answer() {
++        let db = crate::db::open("turso::memory:").await.unwrap();
++        let project = uuid::Uuid::now_v7();
++        // Thursday 2026-01-01.
++        let day = |n: i64, ms: i64| 1_767_225_600_000 + n * DAY_MS + ms;
++        let last = DAY_MS - 1000;
++        let personless = json!({ "$process_person_profile": false });
++        let events = [
++            ("$pageview", "a", day(0, 36_000_000), json!({ "$set": { "plan": "pro" } })),
++            ("$pageview", "a", day(1, 0), json!({})),
++            ("$pageview", "a", day(2, last + 500), json!({})),
++            ("signed up", "a", day(1, 5), json!({})),
++            ("$pageview", "b", day(2, last), json!({})),
++            ("$pageview", "c", day(2, DAY_MS - 1), json!({})),
++            ("$pageview", "p", day(0, 1), personless.clone()),
++            ("$pageview", "p", day(1, 7), personless.clone()),
++            ("$pageview", "p", day(2, last + 600), personless.clone()),
++            ("$pageview", "a", day(3, 0), json!({})),
++            ("$pageview", "a", day(-1, DAY_MS - 1), json!({})),
++        ];
++        store_events(&db, project, &events).await;
++        fill_days(&db).await;
++        let now: ZonedDateTime = "2026-01-06T00:00:00Z"
++            .parse::<jiff::Timestamp>()
++            .unwrap()
++            .to_zoned_datetime(jiff::tz::TimeZone::UTC);
++        let query = |event: Value, interval: &str, extra: Value| {
++            let mut query = json!({
++                "series": [{ "kind": "EventsNode", "event": event }],
++                "dateRange": { "date_from": "2026-01-01", "date_to": "2026-01-03" },
++                "interval": interval,
++            });
++            for (key, value) in extra.as_object().unwrap() {
++                query[key] = value.clone();
++            }
++            query
++        };
++        let exact = |from: &str, to: &str| {
++            json!({ "dateRange": { "date_from": from, "date_to": to, "explicitDate": true } })
++        };
++        let pro = json!([{ "key": "plan", "value": ["pro"], "operator": "exact", "type": "person" }]);
++        let mut read = Vec::new();
++        for event in [json!("$pageview"), Value::Null] {
++            for interval in ["day", "week", "month"] {
++                read.push(query(event.clone(), interval, json!({})));
++            }
++            read.push(query(event.clone(), "day", json!({ "properties": pro })));
++            read.push(query(event.clone(), "day", json!({ "dateRange": {
++                "date_from": "2026-01-01", "date_to": "2026-01-03", "daysOfWeek": [5, 6] } })));
++            read.push(query(event.clone(), "day", json!({ "stickinessFilter": {
++                "stickinessCriteria": { "operator": "gte", "value": 2 } } })));
++            read.push(query(event.clone(), "day", exact("2026-01-01T00:00:00", "2026-01-03T23:59:59")));
++        }
++        let browser = json!([{ "key": "$browser", "value": ["Chrome"], "operator": "is_not" }]);
++        let kept = [
++            query(Value::Null, "day", exact("2026-01-01", "2026-01-03")),
++            query(Value::Null, "day", exact("2026-01-01T05:00:00", "2026-01-03T23:59:59")),
++            query(Value::Null, "day", json!({ "intervalCount": 2 })),
++            query(Value::Null, "hour", exact("2026-01-03T00:00:00", "2026-01-03T23:59:59")),
++            query(Value::Null, "day", json!({ "properties": browser })),
++            json!({
++                "series": [{ "kind": "EventsNode", "math": "unique_group", "math_group_type_index": 0 }],
++                "dateRange": { "date_from": "2026-01-01", "date_to": "2026-01-03" },
++            }),
++        ];
++        let mut answers = Vec::new();
++        for (query, held) in (read.iter().map(|query| (query, true))).chain(kept.iter().map(|query| (query, false))) {
++            let query: StickinessQuery = serde_json::from_value(query.clone()).unwrap();
++            let stickiness = Stickiness::new(&query, &now).unwrap();
++            let range = Range::new(&stickiness.input(), stickiness.interval, &now, None);
++            let series = &stickiness.series[0];
++            let (sql, events) = stickiness.statement(project, series, &range, false).unwrap();
++            let events = counts(&db, sql, &events).await;
++            match stickiness.statement(project, series, &range, true) {
++                Ok((sql, days)) => {
++                    assert!(held, "{query:?} reads event_days");
++                    let plan = sql.binds.plan(&db, &days).await;
++                    let index = if series.event.is_some() { BY_EVENT } else { BY_TIME };
++                    for index in [BY_DAY, index] {
++                        let seeks = (plan.iter()).any(|step| step.starts_with("SEARCH e ") && step.contains(index));
++                        assert!(seeks, "{days}\n{plan:#?}");
++                    }
++                    let (sql, days) = stickiness.statement(project, series, &range, true).unwrap();
++                    assert_eq!(counts(&db, sql, &days).await, events, "{query:?}");
++                }
++                Err(_) => assert!(!held, "{query:?} reads events"),
++            }
++            answers.push(stickiness.run(&db, project, &now).await.ok().unwrap().results);
++        }
++        // Without p's rows the queries that read the table answer differently, and only those with p in them.
++        sql(&db, "DELETE FROM event_days WHERE distinct_id = 'p'").await;
++        let all_days = &read[7];
++        for (query, before) in read.iter().chain(&kept).zip(&answers) {
++            let parsed: StickinessQuery = serde_json::from_value(query.clone()).unwrap();
++            let stickiness = Stickiness::new(&parsed, &now).unwrap();
++            let after = stickiness.run(&db, project, &now).await.ok().unwrap().results;
++            if query == all_days {
++                assert_ne!(after, *before, "{query}");
++            } else if kept.contains(query) {
++                assert_eq!(after, *before, "{query}");
++            }
+         }
+     }
+ }
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/tests/lifecycle.rs tree/tests/lifecycle.rs
+--- base/tests/lifecycle.rs	2026-12-05 01:18:23
++++ tree/tests/lifecycle.rs	2026-12-05 01:50:38
+@@ -14,6 +14,7 @@
+ use tower::ServiceExt;
+ 
+ struct Setup {
++    path: Path,
+     app: Router,
+     db: toasty::Db,
+     cookie: String,
+@@ -22,9 +23,12 @@
+ }
+ 
+ impl Setup {
+-    async fn new() -> Self {
++    async fn new(path: Path) -> Self {
+         let db = oxtrail::db::open("turso::memory:").await.unwrap();
+         let (events, _writer) = EventWriter::start(db.clone(), 1_000);
++        if path == Path::Days {
++            events.fill_days().await.unwrap();
++        }
+         let mut state = AppState::new(db.clone(), events);
+         state.allow_registration = true;
+         let app = router(state);
+@@ -38,6 +42,7 @@
+         let response = app.clone().oneshot(request).await.unwrap();
+         let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
+         let mut setup = Self {
++            path,
+             app,
+             db,
+             cookie: cookie.split(';').next().unwrap().to_owned(),
+@@ -94,6 +99,8 @@
+         assert_eq!(status, StatusCode::OK, "{answer}");
+         for _ in 0..1_000 {
+             if Event::all().exec(&mut self.db.clone()).await.unwrap().len() >= before + count {
++                let filled = oxtrail::event_days::ready(&self.db).await.unwrap();
++                assert_eq!(filled, self.path == Path::Days, "event_days is filled on that path only");
+                 return;
+             }
+             tokio::time::sleep(Duration::from_millis(20)).await;
+@@ -236,9 +243,8 @@
+ }
+ 
+ /// `test_lifecycle_query_whole_range`: every field of the answer, statuses in PostHog's order, dormant below zero.
+-#[tokio::test]
+-async fn whole_range_answers_as_posthog() {
+-    let setup = Setup::new().await;
++async fn whole_range_answers_as_posthog(path: Path) {
++    let setup = Setup::new(path).await;
+     setup.send(test_events()).await;
+     let answer = setup
+         .answer(lifecycle("2020-01-09", "2020-01-19", "day"))
+@@ -272,9 +278,8 @@
+ }
+ 
+ /// `test_lifecycle_trend` and `test_lifecycle_trend_all_events`: a series without an event reads every event.
+-#[tokio::test]
+-async fn a_trend_of_one_event_and_of_all_events() {
+-    let setup = Setup::new().await;
++async fn a_trend_of_one_event_and_of_all_events(path: Path) {
++    let setup = Setup::new(path).await;
+     setup.send(test_events()).await;
+     let expected = [
+         &[1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0][..],
+@@ -291,7 +296,7 @@
+     );
+ 
+     // p3 and p4 also send `$other`; counting every event changes nothing but the label.
+-    let setup = Setup::new().await;
++    let setup = Setup::new(path).await;
+     let mut events = test_events();
+     events.push(event("$other", "p3", "2020-01-12T12:00:00Z", json!({})));
+     events.push(event("$other", "p4", "2020-01-15T12:00:00Z", json!({})));
+@@ -307,9 +312,8 @@
+ 
+ /// `test_lifecycle_trend_prop_filtering` and `test_lifecycle_trend_person_prop_filtering`: filters on the query,
+ /// on the series, and on the person all keep p1 alone.
+-#[tokio::test]
+-async fn event_and_person_filters() {
+-    let setup = Setup::new().await;
++async fn event_and_person_filters(path: Path) {
++    let setup = Setup::new(path).await;
+     let mut events = Vec::new();
+     for day in [11, 12, 13, 15, 17, 19] {
+         events.push(event(
+@@ -354,9 +358,8 @@
+ }
+ 
+ /// `test_lifecycle_trends_distinct_id_repeat`: two distinct IDs of one person are one actor.
+-#[tokio::test]
+-async fn distinct_ids_of_one_person_are_one_actor() {
+-    let setup = Setup::new().await;
++async fn distinct_ids_of_one_person_are_one_actor(path: Path) {
++    let setup = Setup::new(path).await;
+     setup
+         .send(vec![
+             event("$pageview", "p1", "2020-01-12T12:00:00Z", json!({})),
+@@ -391,9 +394,8 @@
+ }
+ 
+ /// `test_lifecycle_trend_all_time`, ending on the 17th as PostHog's frozen clock does: `all` starts at the first event.
+-#[tokio::test]
+-async fn all_time_starts_at_the_first_event() {
+-    let setup = Setup::new().await;
++async fn all_time_starts_at_the_first_event(path: Path) {
++    let setup = Setup::new(path).await;
+     setup.send(test_events()).await;
+     let answer = setup.answer(lifecycle("all", "2020-01-17", "day")).await;
+     let (days, labels) = january(9, 17);
+@@ -419,9 +421,8 @@
+ }
+ 
+ /// `test_lifecycle_trend_weeks_sunday`: weeks start on Sunday, and their labels keep within the range.
+-#[tokio::test]
+-async fn weeks_start_on_sunday() {
+-    let setup = Setup::new().await;
++async fn weeks_start_on_sunday(path: Path) {
++    let setup = Setup::new(path).await;
+     setup
+         .send(pageviews(&[
+             (
+@@ -482,9 +483,8 @@
+ }
+ 
+ /// `test_lifecycle_trend_months`: a month after a month of activity returns, a later one resurrects.
+-#[tokio::test]
+-async fn months() {
+-    let setup = Setup::new().await;
++async fn months(path: Path) {
++    let setup = Setup::new(path).await;
+     setup
+         .send(pageviews(&[
+             (
+@@ -530,9 +530,8 @@
+ }
+ 
+ /// `test_days_of_week_is_ignored`: lifecycle reads every day whatever `daysOfWeek` says.
+-#[tokio::test]
+-async fn days_of_week_are_ignored() {
+-    let setup = Setup::new().await;
++async fn days_of_week_are_ignored(path: Path) {
++    let setup = Setup::new(path).await;
+     setup
+         .send(pageviews(&[(
+             "p1",
+@@ -553,9 +552,8 @@
+ }
+ 
+ /// `test_excludes_personless_events`: events sent with `$process_person_profile: false` count for no one.
+-#[tokio::test]
+-async fn personless_events_dont_count() {
+-    let setup = Setup::new().await;
++async fn personless_events_dont_count(path: Path) {
++    let setup = Setup::new(path).await;
+     let mut events = pageviews(&[
+         (
+             "p1",
+@@ -596,9 +594,8 @@
+ }
+ 
+ /// `test_lifecycle_interval_boundary_filtering`: a range inside a week or month reads from the interval before.
+-#[tokio::test]
+-async fn a_range_inside_one_interval_reads_the_one_before() {
+-    let setup = Setup::new().await;
++async fn a_range_inside_one_interval_reads_the_one_before(path: Path) {
++    let setup = Setup::new(path).await;
+     setup.send(test_events()).await;
+     let week = setup
+         .answer(lifecycle("2020-01-14", "2020-01-19", "week"))
+@@ -635,9 +632,8 @@
+ }
+ 
+ /// With `explicitDate` PostHog shows only the periods that start inside the range, hours with their time of day.
+-#[tokio::test]
+-async fn exact_dates_keep_the_periods_that_start_inside() {
+-    let setup = Setup::new().await;
++async fn exact_dates_keep_the_periods_that_start_inside(path: Path) {
++    let setup = Setup::new(path).await;
+     setup.send(test_events()).await;
+     let mut query = lifecycle("2020-01-12T10:30:00Z", "2020-01-12T13:00:00Z", "hour");
+     query["dateRange"]["explicitDate"] = json!(true);
+@@ -662,9 +658,8 @@
+ 
+ /// `test_lifecycle_query_group_0` and `test_lifecycle_query_group_with_different_created_at`: groups are actors,
+ /// new in the period their group was created.
+-#[tokio::test]
+-async fn groups_are_actors_created_with_their_group() {
+-    let setup = Setup::new().await;
++async fn groups_are_actors_created_with_their_group(path: Path) {
++    let setup = Setup::new(path).await;
+     let identify = |key: &str, at: &str| {
+         event(
+             "$groupidentify",
+@@ -722,7 +717,7 @@
+     );
+ 
+     // org:early was created before the range and org:new during it: only org:new is new.
+-    let setup = Setup::new().await;
++    let setup = Setup::new(path).await;
+     setup
+         .send(vec![
+             identify("org:early", "2020-01-05T12:00:00Z"),
+@@ -763,9 +758,8 @@
+ }
+ 
+ /// PostHog ANDs every series' event and filters, and names the answer after the first.
+-#[tokio::test]
+-async fn every_series_must_match() {
+-    let setup = Setup::new().await;
++async fn every_series_must_match(path: Path) {
++    let setup = Setup::new(path).await;
+     setup.send(test_events()).await;
+     let mut query = lifecycle("2020-01-09", "2020-01-19", "day");
+     query["series"] = json!([
+@@ -786,9 +780,8 @@
+ }
+ 
+ /// A project's lifecycle reads its own events only.
+-#[tokio::test]
+-async fn one_project_cant_read_anothers_events() {
+-    let setup = Setup::new().await;
++async fn one_project_cant_read_anothers_events(path: Path) {
++    let setup = Setup::new(path).await;
+     setup.send(test_events()).await;
+     let (other, _) = setup.another_project("Blog").await;
+     let (status, answer) = setup
+@@ -805,9 +798,8 @@
+ }
+ 
+ /// Saved as an insight and shown on a dashboard, a lifecycle query answers as it does on `/query/`.
+-#[tokio::test]
+-async fn saved_insights_and_dashboard_tiles() {
+-    let setup = Setup::new().await;
++async fn saved_insights_and_dashboard_tiles(path: Path) {
++    let setup = Setup::new(path).await;
+     setup.send(test_events()).await;
+     let base = format!("/api/projects/{}", setup.project);
+     let query = lifecycle("2020-01-09", "2020-01-19", "day");
+@@ -857,9 +849,8 @@
+ }
+ 
+ /// What Oxtrail can't answer is refused by name, never ignored; each bound at its value and one past.
+-#[tokio::test]
+-async fn refusals_and_bounds() {
+-    let setup = Setup::new().await;
++async fn refusals_and_bounds(path: Path) {
++    let setup = Setup::new(path).await;
+     let base = lifecycle("2020-01-09", "2020-01-19", "day");
+     let with = |change: &dyn Fn(&mut Value)| {
+         let mut query = base.clone();
+@@ -949,3 +940,30 @@
+         "This range has more than 50000 hours: pick a longer interval or a shorter range."
+     );
+ }
++
++/// Where a test's queries count from: `event_days` wherever they can, or events alone.
++#[derive(Clone, Copy, PartialEq)]
++enum Path {
++    Days,
++    Events,
++}
++
++/// Runs each test twice: with `event_days` filled from the first event on, and never filled.
++macro_rules! both_paths {
++    ($($test:ident),* $(,)?) => {
++        mod through_days {
++            $(#[tokio::test]
++            async fn $test() {
++                super::$test(super::Path::Days).await
++            })*
++        }
++        mod through_events {
++            $(#[tokio::test]
++            async fn $test() {
++                super::$test(super::Path::Events).await
++            })*
++        }
++    };
++}
++
++both_paths!(whole_range_answers_as_posthog, a_trend_of_one_event_and_of_all_events, event_and_person_filters, distinct_ids_of_one_person_are_one_actor, all_time_starts_at_the_first_event, weeks_start_on_sunday, months, days_of_week_are_ignored, personless_events_dont_count, a_range_inside_one_interval_reads_the_one_before, exact_dates_keep_the_periods_that_start_inside, groups_are_actors_created_with_their_group, every_series_must_match, one_project_cant_read_anothers_events, saved_insights_and_dashboard_tiles, refusals_and_bounds);
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/tests/stickiness.rs tree/tests/stickiness.rs
+--- base/tests/stickiness.rs	2026-12-05 01:18:23
++++ tree/tests/stickiness.rs	2026-12-05 01:50:38
+@@ -14,6 +14,7 @@
+ use tower::ServiceExt;
+ 
+ struct Setup {
++    path: Path,
+     app: Router,
+     db: toasty::Db,
+     cookie: String,
+@@ -22,9 +23,12 @@
+ }
+ 
+ impl Setup {
+-    async fn new() -> Self {
++    async fn new(path: Path) -> Self {
+         let db = oxtrail::db::open("turso::memory:").await.unwrap();
+         let (events, _writer) = EventWriter::start(db.clone(), 1_000);
++        if path == Path::Days {
++            events.fill_days().await.unwrap();
++        }
+         let mut state = AppState::new(db.clone(), events);
+         state.allow_registration = true;
+         let app = router(state);
+@@ -38,6 +42,7 @@
+         let response = app.clone().oneshot(request).await.unwrap();
+         let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
+         let mut setup = Self {
++            path,
+             app,
+             db,
+             cookie: cookie.split(';').next().unwrap().to_owned(),
+@@ -94,6 +99,8 @@
+         assert_eq!(status, StatusCode::OK, "{answer}");
+         for _ in 0..1_000 {
+             if Event::all().exec(&mut self.db.clone()).await.unwrap().len() >= before + count {
++                let filled = oxtrail::event_days::ready(&self.db).await.unwrap();
++                assert_eq!(filled, self.path == Path::Days, "event_days is filled on that path only");
+                 return;
+             }
+             tokio::time::sleep(Duration::from_millis(20)).await;
+@@ -204,9 +211,8 @@
+ }
+ 
+ /// `test_days`, `test_count`, `test_labels` and `test_interval_day`: the whole answer of the default query.
+-#[tokio::test]
+-async fn by_day_answers_as_posthog() {
+-    let setup = Setup::new().await;
++async fn by_day_answers_as_posthog(path: Path) {
++    let setup = Setup::new(path).await;
+     setup.send(test_events()).await;
+     let answer = setup.answer(stickiness(|_| {})).await;
+     assert_eq!(
+@@ -231,9 +237,8 @@
+ 
+ /// `test_interval_hour`, `test_interval_week`, `test_interval_month`, and `test_interval_full_weeks` with its
+ /// frozen clock's dates: the answer has one number per interval the range spans.
+-#[tokio::test]
+-async fn hours_weeks_and_months() {
+-    let setup = Setup::new().await;
++async fn hours_weeks_and_months(path: Path) {
++    let setup = Setup::new(path).await;
+     setup.send(test_events()).await;
+     let answer = setup
+         .answer(stickiness(|query| {
+@@ -278,9 +283,8 @@
+ }
+ 
+ /// `test_interval_2_day` and `test_interval_2_day_filtering`: `intervalCount` groups days counted back from the end.
+-#[tokio::test]
+-async fn interval_count_groups_intervals_back_from_the_end() {
+-    let setup = Setup::new().await;
++async fn interval_count_groups_intervals_back_from_the_end(path: Path) {
++    let setup = Setup::new(path).await;
+     setup.send(test_events()).await;
+     let answer = setup
+         .answer(stickiness(|query| query["intervalCount"] = json!(2)))
+@@ -289,7 +293,7 @@
+     assert_eq!(answer["results"][0]["labels"], json!(labels("day", 5, "")));
+     assert_eq!(answer["results"][0]["days"], json!([1, 2, 3, 4, 5]));
+ 
+-    let setup = Setup::new().await;
++    let setup = Setup::new(path).await;
+     setup
+         .send(pageviews(&[
+             (
+@@ -307,9 +311,8 @@
+ }
+ 
+ /// `intervalCount` by month counts whole months back from `date_to`, as ClickHouse's `age` does.
+-#[tokio::test]
+-async fn interval_count_by_month_counts_whole_months() {
+-    let setup = Setup::new().await;
++async fn interval_count_by_month_counts_whole_months(path: Path) {
++    let setup = Setup::new(path).await;
+     setup
+         .send(pageviews(&[
+             // 2020-03-20T12:00 is less than a month before 2020-04-20T10:00; 2020-03-20T09:00 is more.
+@@ -341,9 +344,8 @@
+ }
+ 
+ /// `test_property_filtering`, `test_event_filtering` and `test_any_event`.
+-#[tokio::test]
+-async fn filters_and_all_events() {
+-    let setup = Setup::new().await;
++async fn filters_and_all_events(path: Path) {
++    let setup = Setup::new(path).await;
+     setup.send(test_events()).await;
+     let chrome =
+         json!([{ "type": "event", "key": "$browser", "value": "Chrome", "operator": "exact" }]);
+@@ -388,9 +390,8 @@
+ }
+ 
+ /// `test_compare` and `test_compare_to`: the current period, then the previous one, for each series.
+-#[tokio::test]
+-async fn compare_with_the_previous_period() {
+-    let setup = Setup::new().await;
++async fn compare_with_the_previous_period(path: Path) {
++    let setup = Setup::new(path).await;
+     setup.send(test_events()).await;
+     let answer = setup
+         .answer(stickiness(|query| {
+@@ -423,9 +424,8 @@
+ }
+ 
+ /// `test_days_of_week_restricts_days_active` and `test_days_of_week_filters_compare_previous_period`.
+-#[tokio::test]
+-async fn days_of_the_week() {
+-    let setup = Setup::new().await;
++async fn days_of_the_week(path: Path) {
++    let setup = Setup::new(path).await;
+     setup
+         .send(pageviews(&[(
+             "p1",
+@@ -475,9 +475,8 @@
+ }
+ 
+ /// `test_criteria`: which (actor, interval) pairs count, by their number of events.
+-#[tokio::test]
+-async fn criteria_on_events_per_interval() {
+-    let setup = Setup::new().await;
++async fn criteria_on_events_per_interval(path: Path) {
++    let setup = Setup::new(path).await;
+     let times = |days: &[u32]| noons(days);
+     setup
+         .send(pageviews(&[
+@@ -506,9 +505,8 @@
+ }
+ 
+ /// `test_group_aggregations` and `test_hogql_aggregations`: groups are actors; HogQL is refused.
+-#[tokio::test]
+-async fn groups_count_as_actors() {
+-    let setup = Setup::new().await;
++async fn groups_count_as_actors(path: Path) {
++    let setup = Setup::new(path).await;
+     setup.send(test_events()).await;
+     let answer = setup
+         .answer(stickiness(|query| {
+@@ -535,15 +533,14 @@
+ }
+ 
+ /// The cumulative tests: each number counts the actors active in at least that many intervals.
+-#[tokio::test]
+-async fn cumulative() {
++async fn cumulative(path: Path) {
+     let cumulative = |from: &str, to: &str| {
+         stickiness(|query| {
+             range(query, from, to);
+             query["stickinessFilter"] = json!({ "computedAs": "cumulative" });
+         })
+     };
+-    let setup = Setup::new().await;
++    let setup = Setup::new(path).await;
+     let answer = setup.answer(cumulative("2020-01-11", "2020-01-13")).await;
+     assert_eq!(
+         data(&answer, 0),
+@@ -579,7 +576,7 @@
+         json!([{ "type": "event", "key": "browser", "value": "Chrome", "operator": "exact" }]);
+     assert_eq!(data(&setup.answer(chrome).await, 0), [1, 1, 1]);
+ 
+-    let setup = Setup::new().await;
++    let setup = Setup::new(path).await;
+     setup
+         .send(pageviews(&[
+             (
+@@ -607,7 +604,7 @@
+         json!(labels("hour", 3, " or more"))
+     );
+ 
+-    let setup = Setup::new().await;
++    let setup = Setup::new(path).await;
+     setup
+         .send(pageviews(&[
+             ("p1", &strs(&noons(&[11, 11, 12, 12, 13])), json!({})),
+@@ -621,9 +618,8 @@
+ }
+ 
+ /// A project's stickiness reads its own events only.
+-#[tokio::test]
+-async fn one_project_cant_read_anothers_events() {
+-    let setup = Setup::new().await;
++async fn one_project_cant_read_anothers_events(path: Path) {
++    let setup = Setup::new(path).await;
+     setup.send(test_events()).await;
+     let (other, _) = setup.another_project("Blog").await;
+     let (status, answer) = setup.query_in(&other, stickiness(|_| {})).await;
+@@ -636,9 +632,8 @@
+ }
+ 
+ /// Saved as an insight and shown on a dashboard, a stickiness query answers as it does on `/query/`.
+-#[tokio::test]
+-async fn saved_insights_and_dashboard_tiles() {
+-    let setup = Setup::new().await;
++async fn saved_insights_and_dashboard_tiles(path: Path) {
++    let setup = Setup::new(path).await;
+     setup.send(test_events()).await;
+     let base = format!("/api/projects/{}", setup.project);
+     let query = stickiness(|_| {});
+@@ -686,9 +681,8 @@
+ }
+ 
+ /// What Oxtrail can't answer is refused by name, never ignored; each bound at its value and one past.
+-#[tokio::test]
+-async fn refusals_and_bounds() {
+-    let setup = Setup::new().await;
++async fn refusals_and_bounds(path: Path) {
++    let setup = Setup::new(path).await;
+     assert_eq!(
+         setup
+             .refused(stickiness(|query| query["series"] = json!([])))
+@@ -809,3 +803,30 @@
+         "This range has more than 50000 hours: pick a longer interval or a shorter range."
+     );
+ }
++
++/// Where a test's queries count from: `event_days` wherever they can, or events alone.
++#[derive(Clone, Copy, PartialEq)]
++enum Path {
++    Days,
++    Events,
++}
++
++/// Runs each test twice: with `event_days` filled from the first event on, and never filled.
++macro_rules! both_paths {
++    ($($test:ident),* $(,)?) => {
++        mod through_days {
++            $(#[tokio::test]
++            async fn $test() {
++                super::$test(super::Path::Days).await
++            })*
++        }
++        mod through_events {
++            $(#[tokio::test]
++            async fn $test() {
++                super::$test(super::Path::Events).await
++            })*
++        }
++    };
++}
++
++both_paths!(by_day_answers_as_posthog, hours_weeks_and_months, interval_count_groups_intervals_back_from_the_end, interval_count_by_month_counts_whole_months, filters_and_all_events, compare_with_the_previous_period, days_of_the_week, criteria_on_events_per_interval, groups_count_as_actors, cumulative, one_project_cant_read_anothers_events, saved_insights_and_dashboard_tiles, refusals_and_bounds);
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/toasty/history.toml tree/toasty/history.toml
+--- base/toasty/history.toml	2026-12-05 01:18:23
++++ tree/toasty/history.toml	2026-12-05 01:35:39
+@@ -124,3 +124,8 @@
+ id = 4625398702176294002
+ name = "0024_annotations.sql"
+ snapshot_name = "0024_snapshot.toml"
++
++[[migrations]]
++id = 6814522343682548845
++name = "0025_event_days.sql"
++snapshot_name = "0025_snapshot.toml"
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/toasty/migrations/0025_event_days.sql tree/toasty/migrations/0025_event_days.sql
+--- base/toasty/migrations/0025_event_days.sql	1970-01-01 01:00:00
++++ tree/toasty/migrations/0025_event_days.sql	2026-12-05 01:35:39
+@@ -0,0 +1,9 @@
++CREATE TABLE "event_days" (
++    "project_id" BLOB NOT NULL,
++    "event" TEXT NOT NULL,
++    "day" INTEGER NOT NULL,
++    "distinct_id" TEXT NOT NULL,
++    "events" INTEGER NOT NULL,
++    "personless" INTEGER NOT NULL,
++    PRIMARY KEY ("project_id", "event", "day", "distinct_id")
++);
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/toasty/snapshots/0025_snapshot.toml tree/toasty/snapshots/0025_snapshot.toml
+--- base/toasty/snapshots/0025_snapshot.toml	1970-01-01 01:00:00
++++ tree/toasty/snapshots/0025_snapshot.toml	2026-12-05 01:35:39
+@@ -0,0 +1,3013 @@
++version = 1
++
++[schema]
++
++[[schema.tables]]
++id = 0
++name = "annotations"
++primary_key = { columns = [{ table = 0, index = 0 }], index = { table = 0, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 0, index = 0 }
++name = "id"
++ty = "I64"
++storage_ty = { Integer = 8 }
++auto_increment = true
++
++[[schema.tables.columns]]
++id = { table = 0, index = 1 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 0, index = 2 }
++name = "organization_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 0, index = 3 }
++name = "content"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 0, index = 4 }
++name = "date_marker_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 0, index = 5 }
++name = "scope"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 0, index = 6 }
++name = "insight_id"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 0, index = 7 }
++name = "dashboard_id"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 0, index = 8 }
++name = "emoji"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 0, index = 9 }
++name = "creation_type"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 0, index = 10 }
++name = "hidden_in_user_interface"
++ty = "Bool"
++storage_ty = "Boolean"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 0, index = 11 }
++name = "deleted"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 0, index = 12 }
++name = "created_by"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 0, index = 13 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 0, index = 14 }
++name = "updated_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.indices]]
++id = { table = 0, index = 0 }
++name = "index_annotations_by_id"
++on = 0
++columns = [{ column = { table = 0, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 0, index = 1 }
++name = "index_annotations_by_project_id_and_deleted_and_date_marker_ms_and_id"
++on = 0
++columns = [{ column = { table = 0, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 0, index = 11 }, op = "Eq", scope = "Local" }, { column = { table = 0, index = 4 }, op = "Eq", scope = "Local" }, { column = { table = 0, index = 0 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables.indices]]
++id = { table = 0, index = 2 }
++name = "index_annotations_by_project_id_and_scope_and_deleted_and_date_marker_ms_and_id"
++on = 0
++columns = [{ column = { table = 0, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 0, index = 5 }, op = "Eq", scope = "Local" }, { column = { table = 0, index = 11 }, op = "Eq", scope = "Local" }, { column = { table = 0, index = 4 }, op = "Eq", scope = "Local" }, { column = { table = 0, index = 0 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables]]
++id = 1
++name = "backfills"
++primary_key = { columns = [{ table = 1, index = 0 }], index = { table = 1, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 1, index = 0 }
++name = "name"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 1, index = 1 }
++name = "after"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 1, index = 2 }
++name = "done"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 1, index = 3 }
++name = "mark"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 1, index = 0 }
++name = "index_backfills_by_name"
++on = 1
++columns = [{ column = { table = 1, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables]]
++id = 2
++name = "dashboards"
++primary_key = { columns = [{ table = 2, index = 0 }], index = { table = 2, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 2, index = 0 }
++name = "id"
++ty = "I64"
++storage_ty = { Integer = 8 }
++auto_increment = true
++
++[[schema.tables.columns]]
++id = { table = 2, index = 1 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 2, index = 2 }
++name = "name"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 2, index = 3 }
++name = "description"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 2, index = 4 }
++name = "pinned"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 2, index = 5 }
++name = "tags"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 2, index = 6 }
++name = "filters"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 2, index = 7 }
++name = "deleted"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 2, index = 8 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 2, index = 9 }
++name = "created_by"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 2, index = 0 }
++name = "index_dashboards_by_id"
++on = 2
++columns = [{ column = { table = 2, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 2, index = 1 }
++name = "index_dashboards_by_project_id"
++on = 2
++columns = [{ column = { table = 2, index = 1 }, op = "Eq", scope = "Partition" }]
++
++[[schema.tables]]
++id = 3
++name = "dashboard_tiles"
++primary_key = { columns = [{ table = 3, index = 0 }], index = { table = 3, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 3, index = 0 }
++name = "id"
++ty = "I64"
++storage_ty = { Integer = 8 }
++auto_increment = true
++
++[[schema.tables.columns]]
++id = { table = 3, index = 1 }
++name = "dashboard_id"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 3, index = 2 }
++name = "insight_id"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 3, index = 3 }
++name = "text"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 3, index = 4 }
++name = "layouts"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 3, index = 5 }
++name = "color"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 3, index = 6 }
++name = "deleted"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.indices]]
++id = { table = 3, index = 0 }
++name = "index_dashboard_tiles_by_id"
++on = 3
++columns = [{ column = { table = 3, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 3, index = 1 }
++name = "index_dashboard_tiles_by_dashboard_id"
++on = 3
++columns = [{ column = { table = 3, index = 1 }, op = "Eq", scope = "Partition" }]
++
++[[schema.tables.indices]]
++id = { table = 3, index = 2 }
++name = "index_dashboard_tiles_by_insight_id"
++on = 3
++columns = [{ column = { table = 3, index = 2 }, op = "Eq", scope = "Partition" }]
++
++[[schema.tables]]
++id = 4
++name = "error_fingerprints"
++primary_key = { columns = [{ table = 4, index = 0 }, { table = 4, index = 1 }], index = { table = 4, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 4, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 4, index = 1 }
++name = "fingerprint"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 4, index = 2 }
++name = "issue_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 4, index = 3 }
++name = "first_seen_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 4, index = 4 }
++name = "id"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 4, index = 0 }
++name = "index_error_fingerprints_by_project_id_and_fingerprint"
++on = 4
++columns = [{ column = { table = 4, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 4, index = 1 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 4, index = 1 }
++name = "index_error_fingerprints_by_project_id_and_issue_id"
++on = 4
++columns = [{ column = { table = 4, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 4, index = 2 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables.indices]]
++id = { table = 4, index = 2 }
++name = "index_error_fingerprints_by_project_id_and_first_seen_ms"
++on = 4
++columns = [{ column = { table = 4, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 4, index = 3 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables.indices]]
++id = { table = 4, index = 3 }
++name = "index_error_fingerprints_by_project_id_and_id"
++on = 4
++columns = [{ column = { table = 4, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 4, index = 4 }, op = "Eq", scope = "Local" }]
++unique = true
++
++[[schema.tables]]
++id = 5
++name = "error_issues"
++primary_key = { columns = [{ table = 5, index = 0 }], index = { table = 5, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 5, index = 0 }
++name = "id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 5, index = 1 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 5, index = 2 }
++name = "name"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 5, index = 3 }
++name = "description"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 5, index = 4 }
++name = "status"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 5, index = 5 }
++name = "severity"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 5, index = 6 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 5, index = 7 }
++name = "resolved_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 5, index = 8 }
++name = "resolved_until"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 5, index = 9 }
++name = "latest_release_id"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 5, index = 10 }
++name = "latest_release_created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 5, index = 11 }
++name = "first_seen_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 5, index = 0 }
++name = "index_error_issues_by_id"
++on = 5
++columns = [{ column = { table = 5, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 5, index = 1 }
++name = "index_error_issues_by_project_id_and_created_at_ms_and_id"
++on = 5
++columns = [{ column = { table = 5, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 5, index = 6 }, op = "Eq", scope = "Local" }, { column = { table = 5, index = 0 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables]]
++id = 6
++name = "error_issue_assignments"
++primary_key = { columns = [{ table = 6, index = 0 }, { table = 6, index = 1 }], index = { table = 6, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 6, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 6, index = 1 }
++name = "issue_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 6, index = 2 }
++name = "user_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 6, index = 3 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.indices]]
++id = { table = 6, index = 0 }
++name = "index_error_issue_assignments_by_project_id_and_issue_id"
++on = 6
++columns = [{ column = { table = 6, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 6, index = 1 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 6, index = 1 }
++name = "index_error_issue_assignments_by_project_id_and_user_id"
++on = 6
++columns = [{ column = { table = 6, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 6, index = 2 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables]]
++id = 7
++name = "error_releases"
++primary_key = { columns = [{ table = 7, index = 0 }], index = { table = 7, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 7, index = 0 }
++name = "id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 7, index = 1 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 7, index = 2 }
++name = "hash_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 7, index = 3 }
++name = "version"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 7, index = 4 }
++name = "name"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 7, index = 5 }
++name = "metadata"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 7, index = 6 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.indices]]
++id = { table = 7, index = 0 }
++name = "index_error_releases_by_id"
++on = 7
++columns = [{ column = { table = 7, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 7, index = 1 }
++name = "index_error_releases_by_project_id_and_hash_id"
++on = 7
++columns = [{ column = { table = 7, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 7, index = 2 }, op = "Eq", scope = "Local" }]
++unique = true
++
++[[schema.tables]]
++id = 8
++name = "error_stack_frames"
++primary_key = { columns = [{ table = 8, index = 0 }, { table = 8, index = 1 }], index = { table = 8, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 8, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 8, index = 1 }
++name = "raw_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 8, index = 2 }
++name = "symbol_set_id"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 8, index = 3 }
++name = "contents"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 8, index = 4 }
++name = "resolved"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 8, index = 5 }
++name = "context"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 8, index = 6 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.indices]]
++id = { table = 8, index = 0 }
++name = "index_error_stack_frames_by_project_id_and_raw_id"
++on = 8
++columns = [{ column = { table = 8, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 8, index = 1 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 8, index = 1 }
++name = "index_error_stack_frames_by_symbol_set_id"
++on = 8
++columns = [{ column = { table = 8, index = 2 }, op = "Eq", scope = "Partition" }]
++
++[[schema.tables]]
++id = 9
++name = "error_symbol_sets"
++primary_key = { columns = [{ table = 9, index = 0 }], index = { table = 9, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 9, index = 0 }
++name = "id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 9, index = 1 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 9, index = 2 }
++name = "reference"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 9, index = 3 }
++name = "release_id"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 9, index = 4 }
++name = "content_hash"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 9, index = 5 }
++name = "size"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 9, index = 6 }
++name = "uploaded_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 9, index = 7 }
++name = "upload_length"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 9, index = 8 }
++name = "upload_token_hash"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 9, index = 9 }
++name = "upload_expires_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 9, index = 10 }
++name = "failure_reason"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 9, index = 11 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 9, index = 12 }
++name = "last_used_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 9, index = 13 }
++name = "index_size"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 9, index = 0 }
++name = "index_error_symbol_sets_by_id"
++on = 9
++columns = [{ column = { table = 9, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 9, index = 1 }
++name = "index_error_symbol_sets_by_project_id_and_reference"
++on = 9
++columns = [{ column = { table = 9, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 9, index = 2 }, op = "Eq", scope = "Local" }]
++unique = true
++
++[[schema.tables.indices]]
++id = { table = 9, index = 2 }
++name = "index_error_symbol_sets_by_release_id"
++on = 9
++columns = [{ column = { table = 9, index = 3 }, op = "Eq", scope = "Partition" }]
++
++[[schema.tables]]
++id = 10
++name = "events"
++primary_key = { columns = [{ table = 10, index = 0 }], index = { table = 10, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 10, index = 0 }
++name = "uuid"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 10, index = 1 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 10, index = 2 }
++name = "event"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 10, index = 3 }
++name = "distinct_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 10, index = 4 }
++name = "timestamp_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 10, index = 5 }
++name = "received_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 10, index = 6 }
++name = "properties"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 10, index = 7 }
++name = "ip"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 10, index = 0 }
++name = "index_events_by_uuid"
++on = 10
++columns = [{ column = { table = 10, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 10, index = 1 }
++name = "index_events_by_project_id_and_timestamp_ms_and_uuid"
++on = 10
++columns = [{ column = { table = 10, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 10, index = 4 }, op = "Eq", scope = "Local" }, { column = { table = 10, index = 0 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables.indices]]
++id = { table = 10, index = 2 }
++name = "index_events_by_project_id_and_event_and_timestamp_ms_and_uuid_and_distinct_id"
++on = 10
++columns = [{ column = { table = 10, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 10, index = 2 }, op = "Eq", scope = "Local" }, { column = { table = 10, index = 4 }, op = "Eq", scope = "Local" }, { column = { table = 10, index = 0 }, op = "Eq", scope = "Local" }, { column = { table = 10, index = 3 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables.indices]]
++id = { table = 10, index = 3 }
++name = "index_events_by_project_id_and_distinct_id_and_timestamp_ms_and_uuid"
++on = 10
++columns = [{ column = { table = 10, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 10, index = 3 }, op = "Eq", scope = "Local" }, { column = { table = 10, index = 4 }, op = "Eq", scope = "Local" }, { column = { table = 10, index = 0 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables]]
++id = 11
++name = "event_days"
++primary_key = { columns = [{ table = 11, index = 0 }, { table = 11, index = 1 }, { table = 11, index = 2 }, { table = 11, index = 3 }], index = { table = 11, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 11, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 11, index = 1 }
++name = "event"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 11, index = 2 }
++name = "day"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 11, index = 3 }
++name = "distinct_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 11, index = 4 }
++name = "events"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 11, index = 5 }
++name = "personless"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.indices]]
++id = { table = 11, index = 0 }
++name = "index_event_days_by_project_id_and_event_and_day_and_distinct_id"
++on = 11
++columns = [{ column = { table = 11, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 11, index = 1 }, op = "Eq", scope = "Local" }, { column = { table = 11, index = 2 }, op = "Eq", scope = "Local" }, { column = { table = 11, index = 3 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables]]
++id = 12
++name = "event_definitions"
++primary_key = { columns = [{ table = 12, index = 0 }], index = { table = 12, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 12, index = 0 }
++name = "id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 12, index = 1 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 12, index = 2 }
++name = "name"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 12, index = 3 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 12, index = 4 }
++name = "last_seen_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 12, index = 5 }
++name = "description"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 12, index = 6 }
++name = "tags"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 12, index = 7 }
++name = "verified"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 12, index = 8 }
++name = "verified_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 12, index = 9 }
++name = "verified_by"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 12, index = 10 }
++name = "hidden"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 12, index = 11 }
++name = "updated_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 12, index = 12 }
++name = "updated_by"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 12, index = 0 }
++name = "index_event_definitions_by_id"
++on = 12
++columns = [{ column = { table = 12, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 12, index = 1 }
++name = "index_event_definitions_by_project_id"
++on = 12
++columns = [{ column = { table = 12, index = 1 }, op = "Eq", scope = "Partition" }]
++
++[[schema.tables]]
++id = 13
++name = "event_properties"
++primary_key = { columns = [{ table = 13, index = 0 }, { table = 13, index = 1 }, { table = 13, index = 2 }], index = { table = 13, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 13, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 13, index = 1 }
++name = "event"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 13, index = 2 }
++name = "property"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.indices]]
++id = { table = 13, index = 0 }
++name = "index_event_properties_by_project_id_and_event_and_property"
++on = 13
++columns = [{ column = { table = 13, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 13, index = 1 }, op = "Eq", scope = "Local" }, { column = { table = 13, index = 2 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables]]
++id = 14
++name = "feature_flags"
++primary_key = { columns = [{ table = 14, index = 0 }], index = { table = 14, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 14, index = 0 }
++name = "id"
++ty = "I64"
++storage_ty = { Integer = 8 }
++auto_increment = true
++
++[[schema.tables.columns]]
++id = { table = 14, index = 1 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 14, index = 2 }
++name = "key"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 14, index = 3 }
++name = "name"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 14, index = 4 }
++name = "filters"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 14, index = 5 }
++name = "active"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 14, index = 6 }
++name = "deleted"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 14, index = 7 }
++name = "archived"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 14, index = 8 }
++name = "version"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 14, index = 9 }
++name = "ensure_experience_continuity"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 14, index = 10 }
++name = "is_remote_configuration"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 14, index = 11 }
++name = "evaluation_runtime"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 14, index = 12 }
++name = "bucketing_identifier"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 14, index = 13 }
++name = "tags"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 14, index = 14 }
++name = "evaluation_contexts"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 14, index = 15 }
++name = "creation_context"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 14, index = 16 }
++name = "created_by"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 14, index = 17 }
++name = "last_modified_by"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 14, index = 18 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 14, index = 19 }
++name = "updated_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 14, index = 20 }
++name = "weight"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 14, index = 0 }
++name = "index_feature_flags_by_id"
++on = 14
++columns = [{ column = { table = 14, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 14, index = 1 }
++name = "index_feature_flags_by_project_id_and_key"
++on = 14
++columns = [{ column = { table = 14, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 14, index = 2 }, op = "Eq", scope = "Local" }]
++unique = true
++
++[[schema.tables]]
++id = 15
++name = "flag_hash_key_overrides"
++primary_key = { columns = [{ table = 15, index = 0 }, { table = 15, index = 1 }, { table = 15, index = 2 }], index = { table = 15, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 15, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 15, index = 1 }
++name = "person_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 15, index = 2 }
++name = "feature_flag_key"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 15, index = 3 }
++name = "hash_key"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.indices]]
++id = { table = 15, index = 0 }
++name = "index_flag_hash_key_overrides_by_project_id_and_person_id_and_feature_flag_key"
++on = 15
++columns = [{ column = { table = 15, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 15, index = 1 }, op = "Eq", scope = "Local" }, { column = { table = 15, index = 2 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables]]
++id = 16
++name = "groups"
++primary_key = { columns = [{ table = 16, index = 0 }, { table = 16, index = 1 }, { table = 16, index = 2 }], index = { table = 16, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 16, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 16, index = 1 }
++name = "group_type_index"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 16, index = 2 }
++name = "group_key"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 16, index = 3 }
++name = "properties"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 16, index = 4 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.indices]]
++id = { table = 16, index = 0 }
++name = "index_groups_by_project_id_and_group_type_index_and_group_key"
++on = 16
++columns = [{ column = { table = 16, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 16, index = 1 }, op = "Eq", scope = "Local" }, { column = { table = 16, index = 2 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 16, index = 1 }
++name = "index_groups_by_project_id_and_group_type_index_and_created_at_ms"
++on = 16
++columns = [{ column = { table = 16, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 16, index = 1 }, op = "Eq", scope = "Local" }, { column = { table = 16, index = 4 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables]]
++id = 17
++name = "group_types"
++primary_key = { columns = [{ table = 17, index = 0 }, { table = 17, index = 1 }], index = { table = 17, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 17, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 17, index = 1 }
++name = "group_type_index"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 17, index = 2 }
++name = "group_type"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 17, index = 3 }
++name = "name_singular"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 17, index = 4 }
++name = "name_plural"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 17, index = 5 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.indices]]
++id = { table = 17, index = 0 }
++name = "index_group_types_by_project_id_and_group_type_index"
++on = 17
++columns = [{ column = { table = 17, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 17, index = 1 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables]]
++id = 18
++name = "insights"
++primary_key = { columns = [{ table = 18, index = 0 }], index = { table = 18, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 18, index = 0 }
++name = "id"
++ty = "I64"
++storage_ty = { Integer = 8 }
++auto_increment = true
++
++[[schema.tables.columns]]
++id = { table = 18, index = 1 }
++name = "short_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 18, index = 2 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 18, index = 3 }
++name = "name"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 18, index = 4 }
++name = "derived_name"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 18, index = 5 }
++name = "description"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 18, index = 6 }
++name = "query"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 18, index = 7 }
++name = "tags"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 18, index = 8 }
++name = "favorited"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 18, index = 9 }
++name = "saved"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 18, index = 10 }
++name = "deleted"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 18, index = 11 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 18, index = 12 }
++name = "created_by"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 18, index = 13 }
++name = "last_modified_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 18, index = 14 }
++name = "last_modified_by"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 18, index = 0 }
++name = "index_insights_by_id"
++on = 18
++columns = [{ column = { table = 18, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 18, index = 1 }
++name = "index_insights_by_project_id_and_last_modified_at_ms"
++on = 18
++columns = [{ column = { table = 18, index = 2 }, op = "Eq", scope = "Partition" }, { column = { table = 18, index = 13 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables.indices]]
++id = { table = 18, index = 2 }
++name = "index_insights_by_short_id"
++on = 18
++columns = [{ column = { table = 18, index = 1 }, op = "Eq", scope = "Partition" }]
++unique = true
++
++[[schema.tables]]
++id = 19
++name = "invitations"
++primary_key = { columns = [{ table = 19, index = 0 }], index = { table = 19, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 19, index = 0 }
++name = "id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 19, index = 1 }
++name = "token_hash"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 19, index = 2 }
++name = "email"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 19, index = 3 }
++name = "invited_by"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 19, index = 4 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 19, index = 5 }
++name = "expires_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.indices]]
++id = { table = 19, index = 0 }
++name = "index_invitations_by_id"
++on = 19
++columns = [{ column = { table = 19, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 19, index = 1 }
++name = "index_invitations_by_token_hash"
++on = 19
++columns = [{ column = { table = 19, index = 1 }, op = "Eq", scope = "Partition" }]
++unique = true
++
++[[schema.tables]]
++id = 20
++name = "log_records"
++primary_key = { columns = [{ table = 20, index = 0 }], index = { table = 20, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 20, index = 0 }
++name = "uuid"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 20, index = 1 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 20, index = 2 }
++name = "timestamp_us"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 20, index = 3 }
++name = "observed_us"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 20, index = 4 }
++name = "body"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 20, index = 5 }
++name = "severity_text"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 20, index = 6 }
++name = "severity_number"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 20, index = 7 }
++name = "service_name"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 20, index = 8 }
++name = "attributes"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 20, index = 9 }
++name = "resource_attributes"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 20, index = 10 }
++name = "resource_fingerprint"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 20, index = 11 }
++name = "instrumentation_scope"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 20, index = 12 }
++name = "event_name"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 20, index = 13 }
++name = "trace_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 20, index = 14 }
++name = "span_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.indices]]
++id = { table = 20, index = 0 }
++name = "index_log_records_by_uuid"
++on = 20
++columns = [{ column = { table = 20, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 20, index = 1 }
++name = "index_log_records_by_project_id_and_timestamp_us_and_uuid_and_severity_text_and_service_name"
++on = 20
++columns = [{ column = { table = 20, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 20, index = 2 }, op = "Eq", scope = "Local" }, { column = { table = 20, index = 0 }, op = "Eq", scope = "Local" }, { column = { table = 20, index = 5 }, op = "Eq", scope = "Local" }, { column = { table = 20, index = 7 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables]]
++id = 21
++name = "log_resources"
++primary_key = { columns = [{ table = 21, index = 0 }, { table = 21, index = 1 }], index = { table = 21, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 21, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 21, index = 1 }
++name = "fingerprint"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 21, index = 2 }
++name = "attributes"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 21, index = 3 }
++name = "last_seen_us"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.indices]]
++id = { table = 21, index = 0 }
++name = "index_log_resources_by_project_id_and_fingerprint"
++on = 21
++columns = [{ column = { table = 21, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 21, index = 1 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables]]
++id = 22
++name = "people"
++primary_key = { columns = [{ table = 22, index = 0 }], index = { table = 22, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 22, index = 0 }
++name = "id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 22, index = 1 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 22, index = 2 }
++name = "properties"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 22, index = 3 }
++name = "is_identified"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 22, index = 4 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.indices]]
++id = { table = 22, index = 0 }
++name = "index_people_by_id"
++on = 22
++columns = [{ column = { table = 22, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 22, index = 1 }
++name = "index_people_by_project_id_and_created_at_ms"
++on = 22
++columns = [{ column = { table = 22, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 22, index = 4 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables]]
++id = 23
++name = "person_distinct_ids"
++primary_key = { columns = [{ table = 23, index = 0 }, { table = 23, index = 1 }], index = { table = 23, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 23, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 23, index = 1 }
++name = "distinct_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 23, index = 2 }
++name = "person_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.indices]]
++id = { table = 23, index = 0 }
++name = "index_person_distinct_ids_by_project_id_and_distinct_id"
++on = 23
++columns = [{ column = { table = 23, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 23, index = 1 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 23, index = 1 }
++name = "index_person_distinct_ids_by_person_id"
++on = 23
++columns = [{ column = { table = 23, index = 2 }, op = "Eq", scope = "Partition" }]
++
++[[schema.tables]]
++id = 24
++name = "personal_api_keys"
++primary_key = { columns = [{ table = 24, index = 0 }], index = { table = 24, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 24, index = 0 }
++name = "id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 24, index = 1 }
++name = "user_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 24, index = 2 }
++name = "label"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 24, index = 3 }
++name = "key_hash"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 24, index = 4 }
++name = "last_four"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 24, index = 5 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 24, index = 6 }
++name = "last_used_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 24, index = 0 }
++name = "index_personal_api_keys_by_id"
++on = 24
++columns = [{ column = { table = 24, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 24, index = 1 }
++name = "index_personal_api_keys_by_user_id"
++on = 24
++columns = [{ column = { table = 24, index = 1 }, op = "Eq", scope = "Partition" }]
++
++[[schema.tables.indices]]
++id = { table = 24, index = 2 }
++name = "index_personal_api_keys_by_key_hash"
++on = 24
++columns = [{ column = { table = 24, index = 3 }, op = "Eq", scope = "Partition" }]
++unique = true
++
++[[schema.tables]]
++id = 25
++name = "projects"
++primary_key = { columns = [{ table = 25, index = 0 }], index = { table = 25, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 25, index = 0 }
++name = "id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 25, index = 1 }
++name = "name"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 25, index = 2 }
++name = "api_token"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 25, index = 3 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 25, index = 4 }
++name = "sentry_number"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 25, index = 5 }
++name = "session_recording_opt_in"
++ty = "Bool"
++storage_ty = "Boolean"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 25, index = 6 }
++name = "capture_console_log_opt_in"
++ty = "Bool"
++storage_ty = "Boolean"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 25, index = 7 }
++name = "session_recording_retention_period"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 25, index = 8 }
++name = "logs_retention_days"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 25, index = 9 }
++name = "autocapture_web_vitals_opt_in"
++ty = "Bool"
++storage_ty = "Boolean"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 25, index = 10 }
++name = "autocapture_web_vitals_allowed_metrics"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 25, index = 11 }
++name = "surveys_opt_in"
++ty = "Bool"
++storage_ty = "Boolean"
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 25, index = 0 }
++name = "index_projects_by_id"
++on = 25
++columns = [{ column = { table = 25, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 25, index = 1 }
++name = "index_projects_by_api_token"
++on = 25
++columns = [{ column = { table = 25, index = 2 }, op = "Eq", scope = "Partition" }]
++unique = true
++
++[[schema.tables.indices]]
++id = { table = 25, index = 2 }
++name = "index_projects_by_sentry_number"
++on = 25
++columns = [{ column = { table = 25, index = 4 }, op = "Eq", scope = "Partition" }]
++unique = true
++
++[[schema.tables]]
++id = 26
++name = "property_definitions"
++primary_key = { columns = [{ table = 26, index = 0 }], index = { table = 26, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 26, index = 0 }
++name = "id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 26, index = 1 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 26, index = 2 }
++name = "kind"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 26, index = 3 }
++name = "name"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 26, index = 4 }
++name = "property_type"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 26, index = 5 }
++name = "description"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 26, index = 6 }
++name = "tags"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 26, index = 7 }
++name = "verified"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 26, index = 8 }
++name = "verified_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 26, index = 9 }
++name = "verified_by"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 26, index = 10 }
++name = "hidden"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 26, index = 11 }
++name = "updated_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 26, index = 12 }
++name = "updated_by"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 26, index = 13 }
++name = "group_type_index"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 26, index = 0 }
++name = "index_property_definitions_by_id"
++on = 26
++columns = [{ column = { table = 26, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 26, index = 1 }
++name = "index_property_definitions_by_project_id_and_kind"
++on = 26
++columns = [{ column = { table = 26, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 26, index = 2 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables]]
++id = 27
++name = "recordings"
++primary_key = { columns = [{ table = 27, index = 0 }, { table = 27, index = 1 }], index = { table = 27, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 27, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 27, index = 1 }
++name = "session_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 27, index = 2 }
++name = "distinct_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 27, index = 3 }
++name = "start_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 27, index = 4 }
++name = "end_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 27, index = 5 }
++name = "first_url"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 27, index = 6 }
++name = "click_count"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 27, index = 7 }
++name = "keypress_count"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 27, index = 8 }
++name = "mouse_activity_count"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 27, index = 9 }
++name = "active_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 27, index = 10 }
++name = "console_log_count"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 27, index = 11 }
++name = "console_warn_count"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 27, index = 12 }
++name = "console_error_count"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 27, index = 13 }
++name = "size"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 27, index = 14 }
++name = "event_count"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 27, index = 15 }
++name = "message_count"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 27, index = 16 }
++name = "snapshot_source"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 27, index = 17 }
++name = "snapshot_library"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 27, index = 18 }
++name = "received_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 27, index = 19 }
++name = "retention_period_days"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 27, index = 0 }
++name = "index_recordings_by_project_id_and_session_id"
++on = 27
++columns = [{ column = { table = 27, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 27, index = 1 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 27, index = 1 }
++name = "index_recordings_by_project_id_and_start_ms"
++on = 27
++columns = [{ column = { table = 27, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 27, index = 3 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables]]
++id = 28
++name = "recording_blocks"
++primary_key = { columns = [{ table = 28, index = 0 }], index = { table = 28, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 28, index = 0 }
++name = "id"
++ty = "I64"
++storage_ty = { Integer = 8 }
++auto_increment = true
++
++[[schema.tables.columns]]
++id = { table = 28, index = 1 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 28, index = 2 }
++name = "session_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 28, index = 3 }
++name = "first_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 28, index = 4 }
++name = "last_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 28, index = 5 }
++name = "data"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.indices]]
++id = { table = 28, index = 0 }
++name = "index_recording_blocks_by_id"
++on = 28
++columns = [{ column = { table = 28, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 28, index = 1 }
++name = "index_recording_blocks_by_project_id_and_session_id"
++on = 28
++columns = [{ column = { table = 28, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 28, index = 2 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables]]
++id = 29
++name = "recording_console_logs"
++primary_key = { columns = [{ table = 29, index = 0 }], index = { table = 29, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 29, index = 0 }
++name = "id"
++ty = "I64"
++storage_ty = { Integer = 8 }
++auto_increment = true
++
++[[schema.tables.columns]]
++id = { table = 29, index = 1 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 29, index = 2 }
++name = "session_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 29, index = 3 }
++name = "timestamp_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 29, index = 4 }
++name = "level"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 29, index = 5 }
++name = "message"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.indices]]
++id = { table = 29, index = 0 }
++name = "index_recording_console_logs_by_id"
++on = 29
++columns = [{ column = { table = 29, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 29, index = 1 }
++name = "index_recording_console_logs_by_project_id_and_session_id"
++on = 29
++columns = [{ column = { table = 29, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 29, index = 2 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables.indices]]
++id = { table = 29, index = 2 }
++name = "index_recording_console_logs_by_project_id_and_timestamp_ms"
++on = 29
++columns = [{ column = { table = 29, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 29, index = 3 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables]]
++id = 30
++name = "recording_views"
++primary_key = { columns = [{ table = 30, index = 0 }, { table = 30, index = 1 }, { table = 30, index = 2 }], index = { table = 30, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 30, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 30, index = 1 }
++name = "session_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 30, index = 2 }
++name = "user_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.indices]]
++id = { table = 30, index = 0 }
++name = "index_recording_views_by_project_id_and_session_id_and_user_id"
++on = 30
++columns = [{ column = { table = 30, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 30, index = 1 }, op = "Eq", scope = "Local" }, { column = { table = 30, index = 2 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables]]
++id = 31
++name = "sessions"
++primary_key = { columns = [{ table = 31, index = 0 }], index = { table = 31, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 31, index = 0 }
++name = "token_hash"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 31, index = 1 }
++name = "user_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 31, index = 2 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 31, index = 3 }
++name = "last_seen_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.indices]]
++id = { table = 31, index = 0 }
++name = "index_sessions_by_token_hash"
++on = 31
++columns = [{ column = { table = 31, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 31, index = 1 }
++name = "index_sessions_by_user_id"
++on = 31
++columns = [{ column = { table = 31, index = 1 }, op = "Eq", scope = "Partition" }]
++
++[[schema.tables]]
++id = 32
++name = "surveys"
++primary_key = { columns = [{ table = 32, index = 0 }, { table = 32, index = 1 }], index = { table = 32, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 32, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 32, index = 1 }
++name = "id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 32, index = 2 }
++name = "name"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 32, index = 3 }
++name = "description"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 32, index = 4 }
++name = "type"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 32, index = 5 }
++name = "questions"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 32, index = 6 }
++name = "conditions"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 32, index = 7 }
++name = "appearance"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 32, index = 8 }
++name = "schedule"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 32, index = 9 }
++name = "start_date_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 32, index = 10 }
++name = "end_date_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 32, index = 11 }
++name = "archived"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 32, index = 12 }
++name = "responses_limit"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 32, index = 13 }
++name = "enable_partial_responses"
++ty = "Bool"
++storage_ty = "Boolean"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 32, index = 14 }
++name = "translations"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 32, index = 15 }
++name = "base_language"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 32, index = 16 }
++name = "created_by"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 32, index = 17 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 32, index = 18 }
++name = "updated_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 32, index = 19 }
++name = "submissions"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 32, index = 0 }
++name = "index_surveys_by_project_id_and_id"
++on = 32
++columns = [{ column = { table = 32, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 32, index = 1 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 32, index = 1 }
++name = "index_surveys_by_project_id_and_name"
++on = 32
++columns = [{ column = { table = 32, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 32, index = 2 }, op = "Eq", scope = "Local" }]
++unique = true
++
++[[schema.tables.indices]]
++id = { table = 32, index = 2 }
++name = "index_surveys_by_project_id_and_created_at_ms"
++on = 32
++columns = [{ column = { table = 32, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 32, index = 17 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables]]
++id = 33
++name = "survey_archived_responses"
++primary_key = { columns = [{ table = 33, index = 0 }, { table = 33, index = 1 }, { table = 33, index = 2 }], index = { table = 33, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 33, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 33, index = 1 }
++name = "survey_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 33, index = 2 }
++name = "response_uuid"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 33, index = 3 }
++name = "archived_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.indices]]
++id = { table = 33, index = 0 }
++name = "index_survey_archived_responses_by_project_id_and_survey_id_and_response_uuid"
++on = 33
++columns = [{ column = { table = 33, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 33, index = 1 }, op = "Eq", scope = "Local" }, { column = { table = 33, index = 2 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables]]
++id = 34
++name = "survey_events"
++primary_key = { columns = [{ table = 34, index = 0 }, { table = 34, index = 1 }], index = { table = 34, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 34, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 34, index = 1 }
++name = "uuid"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 34, index = 2 }
++name = "survey_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 34, index = 3 }
++name = "kind"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 34, index = 4 }
++name = "timestamp_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 34, index = 5 }
++name = "distinct_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 34, index = 6 }
++name = "submission"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 34, index = 7 }
++name = "iteration"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 34, index = 8 }
++name = "completed"
++ty = "Bool"
++storage_ty = "Boolean"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 34, index = 9 }
++name = "partially_completed"
++ty = "Bool"
++storage_ty = "Boolean"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 34, index = 10 }
++name = "answers"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 34, index = 0 }
++name = "index_survey_events_by_project_id_and_uuid"
++on = 34
++columns = [{ column = { table = 34, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 34, index = 1 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 34, index = 1 }
++name = "index_survey_events_by_project_id_and_survey_id_and_kind_and_timestamp_ms"
++on = 34
++columns = [{ column = { table = 34, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 34, index = 2 }, op = "Eq", scope = "Local" }, { column = { table = 34, index = 3 }, op = "Eq", scope = "Local" }, { column = { table = 34, index = 4 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables]]
++id = 35
++name = "survey_submissions"
++primary_key = { columns = [{ table = 35, index = 0 }, { table = 35, index = 1 }, { table = 35, index = 2 }], index = { table = 35, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 35, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 35, index = 1 }
++name = "survey_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 35, index = 2 }
++name = "submission"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 35, index = 3 }
++name = "latest_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 35, index = 4 }
++name = "latest_uuid"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 35, index = 5 }
++name = "sent"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.indices]]
++id = { table = 35, index = 0 }
++name = "index_survey_submissions_by_project_id_and_survey_id_and_submission"
++on = 35
++columns = [{ column = { table = 35, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 35, index = 1 }, op = "Eq", scope = "Local" }, { column = { table = 35, index = 2 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables]]
++id = 36
++name = "users"
++primary_key = { columns = [{ table = 36, index = 0 }], index = { table = 36, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 36, index = 0 }
++name = "id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 36, index = 1 }
++name = "email"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 36, index = 2 }
++name = "name"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 36, index = 3 }
++name = "password_hash"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 36, index = 4 }
++name = "is_admin"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 36, index = 5 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.indices]]
++id = { table = 36, index = 0 }
++name = "index_users_by_id"
++on = 36
++columns = [{ column = { table = 36, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 36, index = 1 }
++name = "index_users_by_email"
++on = 36
++columns = [{ column = { table = 36, index = 1 }, op = "Eq", scope = "Partition" }]
++unique = true
++
++[[schema.tables]]
++id = 37
++name = "web_sessions"
++primary_key = { columns = [{ table = 37, index = 0 }, { table = 37, index = 1 }], index = { table = 37, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 37, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 37, index = 1 }
++name = "session_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 37, index = 2 }
++name = "start_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 37, index = 3 }
++name = "end_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 37, index = 4 }
++name = "entry_uuid"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 37, index = 5 }
++name = "exit_uuid"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 37, index = 6 }
++name = "pageviews"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 37, index = 7 }
++name = "autocaptures"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 37, index = 8 }
++name = "entry_path"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 37, index = 9 }
++name = "exit_path"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 37, index = 10 }
++name = "entry_referring_domain"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 37, index = 11 }
++name = "entry_utm_source"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 37, index = 12 }
++name = "entry_utm_medium"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 37, index = 13 }
++name = "entry_utm_campaign"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 37, index = 14 }
++name = "entry_utm_term"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 37, index = 15 }
++name = "entry_utm_content"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 37, index = 0 }
++name = "index_web_sessions_by_project_id_and_session_id"
++on = 37
++columns = [{ column = { table = 37, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 37, index = 1 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 37, index = 1 }
++name = "index_web_sessions_by_project_id_and_start_ms"
++on = 37
++columns = [{ column = { table = 37, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 37, index = 2 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables]]
++id = 38
++name = "web_views"
++primary_key = { columns = [{ table = 38, index = 0 }], index = { table = 38, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 38, index = 0 }
++name = "uuid"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 38, index = 1 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 38, index = 2 }
++name = "timestamp_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 38, index = 3 }
++name = "session_id"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 38, index = 4 }
++name = "distinct_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 38, index = 5 }
++name = "screen"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 38, index = 6 }
++name = "path"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 38, index = 7 }
++name = "path_from_url"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 38, index = 8 }
++name = "host"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 38, index = 9 }
++name = "referring_domain"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 38, index = 10 }
++name = "utm_source"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 38, index = 11 }
++name = "utm_medium"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 38, index = 12 }
++name = "utm_campaign"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 38, index = 13 }
++name = "browser"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 38, index = 14 }
++name = "os"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 38, index = 15 }
++name = "device_type"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 38, index = 16 }
++name = "country"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 38, index = 17 }
++name = "language"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 38, index = 18 }
++name = "screen_name"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 38, index = 0 }
++name = "index_web_views_by_uuid"
++on = 38
++columns = [{ column = { table = 38, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 38, index = 1 }
++name = "index_web_views_by_project_id_and_timestamp_ms"
++on = 38
++columns = [{ column = { table = 38, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 38, index = 2 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables.indices]]
++id = { table = 38, index = 2 }
++name = "index_web_views_by_project_id_and_screen_and_timestamp_ms"
++on = 38
++columns = [{ column = { table = 38, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 38, index = 5 }, op = "Eq", scope = "Local" }, { column = { table = 38, index = 2 }, op = "Eq", scope = "Local" }]

@@ -1,0 +1,5665 @@
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/docs/compat/errors.md tree/docs/compat/errors.md
+--- base/docs/compat/errors.md	2026-12-04 22:41:25
++++ tree/docs/compat/errors.md	2026-12-05 00:10:10
+@@ -193,9 +193,16 @@
+ words; Oxtrail filters on them as the contract of the MCP tool says. Only issues with events in the range are
+ listed; an issue's `last_seen`, `library`, `function` and `source` come from its newest event (its newest matching
+ event when filtered), and `aggregations` gives `occurrences`, `users`, `sessions` and, with `volumeResolution`,
+-`volumeRange` and `volume_buckets`. One statement reads the range's `$exception` events once, filters, counts
+-occurrences, users and sessions, orders and pages in SQL; volume and the newest event are read for the page's issues
+-alone. An event's fingerprint is in its properties, so a list costs one pass over the range's `$exception` events.
++`volumeRange` and `volume_buckets`.
++
++The issue queries read `error_occurrences`: one row per stored `$exception` event with a fingerprint (its time,
++fingerprint, distinct ID and session), written in the event's transaction. Events stored before the table get theirs
++from a fill that runs between intake batches, a project at a time; until it has passed a project, that project's
++queries read its `$exception` events as before and answer the same. Unfiltered, or filtered on issues and
++fingerprints only, a list counts the range's occurrences per fingerprint, then per issue, orders and pages, and counts
++users and sessions for the page's issues alone; ordered by users or sessions, or filtered on events or people, it
++reads the range's occurrences once, with each one's event only for a filter on its properties. One issue, the page's
++volume and an issue's events are read through the issue's fingerprints, and the events page reads its own events alone.
+ 
+ `query/issue/` gives `first_release` from the issue's first event (looked for from a day before `first_seen`) and
+ `latest_release` from its newest event in the range, in PostHog's `extract_release` shape `{version, project,
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/src/errors/api.rs tree/src/errors/api.rs
+--- base/src/errors/api.rs	2026-12-04 22:41:25
++++ tree/src/errors/api.rs	2026-12-05 02:43:30
+@@ -11,9 +11,10 @@
+ use toasty::stmt::Type;
+ 
+ use super::issues::{
+-    ISSUE_COLUMNS, ISSUE_SELECT, Refusal, choice, issue_json, issue_not_found, python_type, text,
+-    within_fingerprint,
++    BY_ISSUE, ISSUE_COLUMNS, ISSUE_SELECT, Refusal, choice, issue_json, issue_not_found,
++    python_type, text, within_fingerprint,
+ };
++use super::occurrences::{BY_FINGERPRINT, BY_TIME};
+ use super::store::FINGERPRINT_KEY;
+ use crate::api::rows::{Binds, Row, iso};
+ use crate::api::{find_project, unavailable};
+@@ -79,10 +80,71 @@
+ ];
+ const DIRECTIONS: &[&str] = &["ASC", "DESC"];
+ const SESSION: &str = "NULLIF(json_extract(e.properties, '$.\"$session_id\"'), '')";
++/// [`ACTOR`] of an occurrence `o`.
++const OCCURRENCE_ACTOR: &str =
++    "(CASE WHEN d.person_id IS NULL THEN 'd:' || o.distinct_id ELSE hex(d.person_id) END)";
++const SEVERITY_RANK: &str = "min(CASE i.severity WHEN 'low' THEN 1 WHEN 'medium' THEN 2 WHEN 'high' THEN 3 \
++                             WHEN 'critical' THEN 4 ELSE 0 END)";
+ /// The event index the issue queries read `$exception` events in range through.
+ const BY_EVENT: &str =
+     "index_events_by_project_id_and_event_and_timestamp_ms_and_uuid_and_distinct_id";
+ 
++/// Where a project's issue queries read its exceptions.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum Source {
++    /// Every `$exception` event's JSON, until the occurrences fill has passed the project.
++    Events,
++    /// `error_occurrences o`, joined to its event `e` only for a filter that reads one.
++    Occurrences,
++}
++
++impl Source {
++    fn of(state: &AppState, project: uuid::Uuid) -> Self {
++        match state.events.occurrences().ready(project) {
++            true => Self::Occurrences,
++            false => Self::Events,
++        }
++    }
++
++    /// The table alias whose `project_id`, `timestamp_ms` and `distinct_id` are the exception's.
++    fn row(self) -> &'static str {
++        match self {
++            Self::Events => "e",
++            Self::Occurrences => "o",
++        }
++    }
++
++    fn actor(self) -> &'static str {
++        match self {
++            Self::Events => ACTOR,
++            Self::Occurrences => OCCURRENCE_ACTOR,
++        }
++    }
++
++    fn session(self) -> &'static str {
++        match self {
++            Self::Events => SESSION,
++            Self::Occurrences => "o.session_id",
++        }
++    }
++}
++
++/// The project an issue query reads, and where it reads it.
++#[derive(Debug, Clone, Copy)]
++struct Scope {
++    project: uuid::Uuid,
++    source: Source,
++}
++
++impl Scope {
++    fn of(state: &AppState, project: uuid::Uuid) -> Self {
++        Self {
++            project,
++            source: Source::of(state, project),
++        }
++    }
++}
++
+ /// A field of the body; null reads as left out.
+ fn field<'a>(body: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
+     body.get(key).filter(|value| !value.is_null())
+@@ -449,23 +511,90 @@
+         Ok(narrowing)
+     }
+ 
+-    /// `FROM` and `WHERE` of the `$exception` events of project `?1` in `bounds`, joined to their fingerprint `f`
+-    /// and issue `i`; `actors` joins `d` for [`ACTOR`].
++    /// Whether it reads more of an occurrence than its fingerprint and issue: then the list counts in one pass.
++    fn per_occurrence(&self) -> bool {
++        !(self.words.is_empty() && self.library.is_empty() && self.events.is_empty())
++            || self.release.is_some()
++            || self.user.is_some()
++            || self.person.is_some()
++            || self.url.is_some()
++            || self.file_path.is_some()
++    }
++
++    /// Adds the terms on issues: the severity filters and the side's issues, a page's unless `source` holds
++    /// occurrences; the `JOIN` an assignee needs.
++    fn issue_terms(
++        &self,
++        sql: &mut Sql,
++        source: Source,
++        issues: &IssueSide,
++        terms: &mut Vec<String>,
++    ) -> String {
++        for IssueFilter::Severity { operator, values } in &self.issue {
++            terms.push(match operator.as_str() {
++                "is_set" => "i.severity IS NOT NULL".to_owned(),
++                "is_not_set" => "i.severity IS NULL".to_owned(),
++                _ if values.is_empty() => "0".to_owned(),
++                _ => {
++                    let values: Vec<String> =
++                        values.iter().map(|value| sql.binds.text(value)).collect();
++                    format!("i.severity IN ({})", values.join(", "))
++                }
++            });
++        }
++        let mut joins = String::new();
++        match issues {
++            IssueSide::One(id) => terms.push(format!("f.issue_id = {}", sql.binds.uuid(*id))),
++            IssueSide::Page(_) if source == Source::Occurrences => {}
++            IssueSide::Page(ids) => {
++                let ids: Vec<String> = ids.iter().map(|id| sql.binds.uuid(*id)).collect();
++                terms.push(format!("f.issue_id IN ({})", ids.join(", ")));
++            }
++            IssueSide::Listed(list) => {
++                if let Some(status) = list.status.as_deref() {
++                    terms.push(format!("i.status = {}", sql.binds.text(status)));
++                }
++                if let Some(after) = list.first_seen_after {
++                    terms.push(format!("i.first_seen_ms > {}", sql.binds.int(after)));
++                }
++                match list.assignee {
++                    None => {}
++                    Some(None) => terms.push("0".to_owned()),
++                    Some(Some(user)) => {
++                        joins += " CROSS JOIN error_issue_assignments a INDEXED BY sqlite_autoindex_error_issue_assignments_1 ON a.project_id = f.project_id \
++                                  AND a.issue_id = f.issue_id";
++                        terms.push(format!("a.user_id = {}", sql.binds.uuid(user)));
++                    }
++                }
++            }
++        }
++        joins
++    }
++
++    /// `FROM` and `WHERE` of the exceptions of project `?1` in `bounds`, as `source` holds them, joined to their
++    /// fingerprint `f` and issue `i`; `actors` joins `d` for the source's actor. One issue or a page is read
++    /// through its fingerprints, the list through the range.
+     fn from(
+         &self,
+         sql: &mut Sql,
++        source: Source,
+         bounds: (i64, i64),
+         issues: &IssueSide,
+         actors: bool,
+     ) -> Result<String, QueryError> {
++        let row = source.row();
+         let lower = sql.binds.int(bounds.0);
+         let upper = sql.binds.int(bounds.1);
+-        let mut terms = vec![
+-            "e.project_id = ?1".to_owned(),
+-            "e.event = '$exception'".to_owned(),
+-            format!("e.timestamp_ms >= {lower}"),
+-            format!("e.timestamp_ms <= {upper}"),
+-        ];
++        let mut terms = match (source, issues) {
++            (Source::Events, _) => vec![
++                "e.project_id = ?1".to_owned(),
++                "e.event = '$exception'".to_owned(),
++            ],
++            (Source::Occurrences, IssueSide::Listed(_)) => vec!["o.project_id = ?1".to_owned()],
++            (Source::Occurrences, _) => vec!["f.project_id = ?1".to_owned()],
++        };
++        terms.push(format!("{row}.timestamp_ms >= {lower}"));
++        terms.push(format!("{row}.timestamp_ms <= {upper}"));
+         let mut person = false;
+         let mut distinct = actors;
+         if let Some(condition) = sql.condition(&Value::Array(self.events.clone()))? {
+@@ -517,7 +646,7 @@
+             terms.push(format!(
+                 "({} OR {})",
+                 contains("json_extract(p.properties, '$.email')".to_owned(), &user),
+-                contains("e.distinct_id".to_owned(), &user)
++                contains(format!("{row}.distinct_id"), &user)
+             ));
+             person = true;
+         }
+@@ -533,59 +662,81 @@
+             let path = sql.binds.text(&path.to_lowercase());
+             terms.push(contains(event("$exception_sources"), &path));
+         }
+-        for IssueFilter::Severity { operator, values } in &self.issue {
+-            terms.push(match operator.as_str() {
+-                "is_set" => "i.severity IS NOT NULL".to_owned(),
+-                "is_not_set" => "i.severity IS NULL".to_owned(),
+-                _ if values.is_empty() => "0".to_owned(),
+-                _ => {
+-                    let values: Vec<String> =
+-                        values.iter().map(|value| sql.binds.text(value)).collect();
+-                    format!("i.severity IN ({})", values.join(", "))
+-                }
+-            });
+-        }
+-        let mut joins = String::new();
+-        match issues {
+-            IssueSide::One(id) => terms.push(format!("f.issue_id = {}", sql.binds.uuid(*id))),
+-            IssueSide::Page(ids) => {
+-                let ids: Vec<String> = ids.iter().map(|id| sql.binds.uuid(*id)).collect();
+-                terms.push(format!("f.issue_id IN ({})", ids.join(", ")));
+-            }
+-            IssueSide::Listed(list) => {
+-                if let Some(status) = list.status.as_deref() {
+-                    terms.push(format!("i.status = {}", sql.binds.text(status)));
+-                }
+-                if let Some(after) = list.first_seen_after {
+-                    terms.push(format!("i.first_seen_ms > {}", sql.binds.int(after)));
+-                }
+-                match list.assignee {
+-                    None => {}
+-                    Some(None) => terms.push("0".to_owned()),
+-                    Some(Some(user)) => {
+-                        joins += " CROSS JOIN error_issue_assignments a INDEXED BY sqlite_autoindex_error_issue_assignments_1 ON a.project_id = f.project_id \
+-                                  AND a.issue_id = f.issue_id";
+-                        terms.push(format!("a.user_id = {}", sql.binds.uuid(user)));
+-                    }
+-                }
+-            }
+-        }
++        let mut joins = self.issue_terms(sql, source, issues, &mut terms);
+         person |= sql.person;
+         if distinct || person {
+-            joins += " LEFT JOIN person_distinct_ids d ON d.project_id = e.project_id AND d.distinct_id = e.distinct_id";
++            joins += &format!(
++                " LEFT JOIN person_distinct_ids d ON d.project_id = {row}.project_id AND d.distinct_id = {row}.distinct_id"
++            );
+         }
+         if person {
+             joins += " LEFT JOIN people p ON p.id = d.person_id";
+         }
+         joins += &sql.group_joins("e");
+-        Ok(format!(
+-            "FROM events e INDEXED BY {BY_EVENT} \
+-             CROSS JOIN error_fingerprints f INDEXED BY {FINGERPRINT_KEY} ON f.project_id = e.project_id \
+-             AND f.fingerprint = json_extract(e.properties, '$.\"$exception_fingerprint\"') \
+-             CROSS JOIN error_issues i ON i.id = f.issue_id{joins} WHERE {}",
+-            terms.join(" AND ")
+-        ))
++        let head = match (source, issues) {
++            (Source::Events, _) => format!(
++                "events e INDEXED BY {BY_EVENT} \
++                 CROSS JOIN error_fingerprints f INDEXED BY {FINGERPRINT_KEY} ON f.project_id = e.project_id \
++                 AND f.fingerprint = json_extract(e.properties, '$.\"$exception_fingerprint\"') \
++                 CROSS JOIN error_issues i ON i.id = f.issue_id"
++            ),
++            (Source::Occurrences, IssueSide::Listed(_)) => format!(
++                "error_occurrences o INDEXED BY {BY_TIME} \
++                 CROSS JOIN error_fingerprints f INDEXED BY {FINGERPRINT_KEY} ON f.project_id = o.project_id \
++                 AND f.fingerprint = o.fingerprint CROSS JOIN error_issues i ON i.id = f.issue_id{}",
++                self.event_join(sql)
++            ),
++            (Source::Occurrences, _) => format!(
++                "{}error_fingerprints f INDEXED BY {BY_ISSUE} \
++                 CROSS JOIN error_occurrences o INDEXED BY {BY_FINGERPRINT} ON o.project_id = f.project_id \
++                 AND o.fingerprint = f.fingerprint{}{}",
++                match issues {
++                    // Turso seeks an `IN` list on the index's second column by `project_id` alone.
++                    IssueSide::Page(ids) => {
++                        let ids: Vec<String> = ids
++                            .iter()
++                            .map(|id| format!("({})", sql.binds.uuid(*id)))
++                            .collect();
++                        terms.push("f.issue_id = ids.column1".to_owned());
++                        format!("(VALUES {}) ids CROSS JOIN ", ids.join(", "))
++                    }
++                    _ => String::new(),
++                },
++                match self.issue.is_empty() {
++                    true => "",
++                    false => " CROSS JOIN error_issues i ON i.id = f.issue_id",
++                },
++                self.event_join(sql)
++            ),
++        };
++        Ok(format!("FROM {head}{joins} WHERE {}", terms.join(" AND ")))
+     }
++
++    /// The occurrence's event `e`, by its key, when a filter reads it.
++    fn event_join(&self, sql: &Sql) -> &'static str {
++        let reads = sql.events
++            || !sql.groups.is_empty()
++            || !self.words.is_empty()
++            || !self.library.is_empty()
++            || self.release.is_some()
++            || self.url.is_some()
++            || self.file_path.is_some();
++        match reads {
++            true => " CROSS JOIN events e ON e.uuid = o.uuid AND e.project_id = o.project_id",
++            false => "",
++        }
++    }
++
++    /// Where a list counts: a filter on event properties reads the range's events in time order, which costs less
++    /// than seeking each occurrence's event by its key.
++    fn counted_in(&self, source: Source, project: uuid::Uuid) -> Result<Source, QueryError> {
++        let mut probe = Sql::new(project);
++        probe.condition(&Value::Array(self.events.clone()))?;
++        Ok(match self.event_join(&probe).is_empty() {
++            true => source,
++            false => Source::Events,
++        })
++    }
+ }
+ 
+ /// Which issues a statement counts the events of.
+@@ -639,21 +790,24 @@
+         })
+     }
+ 
+-    /// The aggregate the list is ordered by.
+-    fn key(&self) -> String {
++    /// The aggregate the list is ordered by, over the exceptions of `source`.
++    fn key(&self, source: Source) -> String {
+         match self.order.as_str() {
+-            "last_seen" => "max(e.timestamp_ms)".to_owned(),
++            "last_seen" => format!("max({}.timestamp_ms)", source.row()),
+             "first_seen" => "min(i.first_seen_ms)".to_owned(),
+-            "users" => format!("count(DISTINCT {ACTOR})"),
+-            "sessions" => format!("count(DISTINCT {SESSION})"),
+-            "severity" => {
+-                "min(CASE i.severity WHEN 'low' THEN 1 WHEN 'medium' THEN 2 WHEN 'high' THEN 3 \
+-                 WHEN 'critical' THEN 4 ELSE 0 END)"
+-                    .to_owned()
+-            }
++            "users" => format!("count(DISTINCT {})", source.actor()),
++            "sessions" => format!("count(DISTINCT {})", source.session()),
++            "severity" => SEVERITY_RANK.to_owned(),
+             _ => "count(*)".to_owned(),
+         }
+     }
++
++    /// Whether the page is picked from counts per fingerprint, and its users and sessions read for it alone.
++    fn by_fingerprint(&self, source: Source, narrowing: &Narrowing) -> bool {
++        source == Source::Occurrences
++            && !matches!(self.order.as_str(), "users" | "sessions")
++            && !narrowing.per_occurrence()
++    }
+ }
+ 
+ /// PostHog's assignee filter `{id, type}`: a user by Oxtrail's user UUID (D1); a role matches nothing (D2).
+@@ -714,24 +868,37 @@
+     last_seen: i64,
+ }
+ 
++/// Occurrences of each of `issues` per slice of `bounds` `width` long.
++fn volume_statement(
++    sql: &mut Sql,
++    source: Source,
++    narrowing: &Narrowing,
++    bounds: (i64, i64),
++    issues: &IssueSide<'_>,
++    width: i64,
++) -> Result<String, QueryError> {
++    let from = narrowing.from(sql, source, bounds, issues, false)?;
++    let lower = sql.binds.int(bounds.0);
++    let width = sql.binds.int(width);
++    Ok(format!(
++        "SELECT f.issue_id, CAST(({}.timestamp_ms - {lower}) / {width} AS INTEGER), CAST(count(*) AS INTEGER) \
++         {from} GROUP BY 1, 2",
++        source.row()
++    ))
++}
++
+ /// Occurrences of each of `issues` per equal slice of `bounds`, `resolution` slices.
+ async fn volume(
+     db: &toasty::Db,
+-    project: uuid::Uuid,
++    scope: Scope,
+     narrowing: &Narrowing,
+     bounds: (i64, i64),
+     issues: &IssueSide<'_>,
+     resolution: usize,
+ ) -> Result<HashMap<uuid::Uuid, Vec<i64>>, crate::query::Failure> {
+     let width = ((bounds.1 - bounds.0 + 1) / resolution as i64).max(1);
+-    let mut sql = Sql::new(project);
+-    let from = narrowing.from(&mut sql, bounds, issues, false)?;
+-    let lower = sql.binds.int(bounds.0);
+-    let width = sql.binds.int(width);
+-    let statement = format!(
+-        "SELECT f.issue_id, CAST((e.timestamp_ms - {lower}) / {width} AS INTEGER), CAST(count(*) AS INTEGER) \
+-         {from} GROUP BY 1, 2"
+-    );
++    let mut sql = Sql::new(scope.project);
++    let statement = volume_statement(&mut sql, scope.source, narrowing, bounds, issues, width)?;
+     let rows = sql
+         .binds
+         .query(db, &statement, &[Type::Bytes, Type::I64, Type::I64])
+@@ -758,23 +925,36 @@
+     (json!(counts), json!(buckets))
+ }
+ 
+-/// The issue's event at `at`, its newest, by one seek of the event index; at the same millisecond the lowest uuid.
++/// The properties of the issue's event at `at`; at the same millisecond the lowest uuid.
++fn newest_statement(binds: &mut Binds, source: Source, issue: uuid::Uuid, at: i64) -> String {
++    let (at, issue) = (binds.int(at), binds.uuid(issue));
++    match source {
++        Source::Events => format!(
++            "SELECT e.properties FROM events e INDEXED BY {BY_EVENT} \
++             CROSS JOIN error_fingerprints f INDEXED BY {FINGERPRINT_KEY} ON f.project_id = e.project_id \
++             AND f.fingerprint = json_extract(e.properties, '$.\"$exception_fingerprint\"') \
++             WHERE e.project_id = ?1 AND e.event = '$exception' AND e.timestamp_ms = {at} AND f.issue_id = {issue} \
++             ORDER BY e.uuid LIMIT 1"
++        ),
++        Source::Occurrences => format!(
++            "SELECT e.properties FROM error_fingerprints f INDEXED BY {BY_ISSUE} \
++             CROSS JOIN error_occurrences o INDEXED BY {BY_FINGERPRINT} ON o.project_id = f.project_id \
++             AND o.fingerprint = f.fingerprint \
++             CROSS JOIN events e ON e.uuid = o.uuid AND e.project_id = o.project_id \
++             WHERE f.project_id = ?1 AND f.issue_id = {issue} AND o.timestamp_ms = {at} ORDER BY o.uuid LIMIT 1"
++        ),
++    }
++}
++
++/// The issue's event at `at`, its newest, by one seek per fingerprint; at the same millisecond the lowest uuid.
+ async fn newest_at(
+     db: &toasty::Db,
+-    project: uuid::Uuid,
++    scope: Scope,
+     issue: uuid::Uuid,
+     at: i64,
+ ) -> toasty::Result<Value> {
+-    let mut binds = Binds::new(project);
+-    let statement = format!(
+-        "SELECT e.properties FROM events e INDEXED BY {BY_EVENT} \
+-         CROSS JOIN error_fingerprints f INDEXED BY {FINGERPRINT_KEY} ON f.project_id = e.project_id \
+-         AND f.fingerprint = json_extract(e.properties, '$.\"$exception_fingerprint\"') \
+-         WHERE e.project_id = ?1 AND e.event = '$exception' AND e.timestamp_ms = {} AND f.issue_id = {} \
+-         ORDER BY e.uuid LIMIT 1",
+-        binds.int(at),
+-        binds.uuid(issue)
+-    );
++    let mut binds = Binds::new(scope.project);
++    let statement = newest_statement(&mut binds, scope.source, issue, at);
+     let rows = binds.query(db, &statement, &[Type::String]).await?;
+     Ok(rows
+         .first()
+@@ -837,83 +1017,182 @@
+         Ok(narrowing) => narrowing,
+         Err(response) => return *response,
+     };
+-    match list(&state.db, project.id, &listing, &narrowing, range.millis()).await {
++    let scope = Scope::of(&state, project.id);
++    match list(&state.db, scope, &listing, &narrowing, range.millis()).await {
+         Ok(answer) => Json(answer).into_response(),
+         Err(failure) => failure.into_response(),
+     }
+ }
+ 
+-/// The page's issues with occurrences, last sighting, users and sessions: one pass over the range's events.
++/// The page's issues with occurrences and last sighting, and users and sessions unless
++/// [`Listing::by_fingerprint`]: one pass over the range's exceptions.
+ fn list_statement(
+     sql: &mut Sql,
++    source: Source,
+     listing: &Listing,
+     narrowing: &Narrowing,
+     bounds: (i64, i64),
+ ) -> Result<String, crate::query::Failure> {
+-    let key = listing.key();
+-    let from = narrowing.from(sql, bounds, &IssueSide::Listed(listing), true)?;
++    let direction = if listing.ascending { "ASC" } else { "DESC" };
++    if listing.by_fingerprint(source, narrowing) {
++        return Ok(grouped_statement(
++            sql, listing, narrowing, bounds, direction,
++        ));
++    }
++    let key = listing.key(source);
++    let from = narrowing.from(sql, source, bounds, &IssueSide::Listed(listing), true)?;
++    let at = format!("{}.timestamp_ms", source.row());
+     let people = format!(
+-        ", CAST(count(DISTINCT {ACTOR}) AS INTEGER), CAST(count(DISTINCT {SESSION}) AS INTEGER)"
++        ", CAST(count(DISTINCT {}) AS INTEGER), CAST(count(DISTINCT {}) AS INTEGER)",
++        source.actor(),
++        source.session()
+     );
+     let tiebreak = match listing.order.as_str() {
+-        "last_seen" => "",
+-        _ => ", max(e.timestamp_ms) DESC",
++        "last_seen" => String::new(),
++        _ => format!(", max({at}) DESC"),
+     };
+     let limit = sql.binds.int(listing.limit as i64 + 1);
+     let offset = sql.binds.int(listing.offset.min(i64::MAX as usize) as i64);
+     Ok(format!(
+-        "SELECT f.issue_id, CAST(count(*) AS INTEGER), CAST(max(e.timestamp_ms) AS INTEGER){people} {from} \
+-         GROUP BY f.issue_id ORDER BY {key} {}{tiebreak}, f.issue_id DESC LIMIT {limit} OFFSET {offset}",
+-        if listing.ascending { "ASC" } else { "DESC" },
++        "SELECT f.issue_id, CAST(count(*) AS INTEGER), CAST(max({at}) AS INTEGER){people} {from} \
++         GROUP BY f.issue_id ORDER BY {key} {direction}{tiebreak}, f.issue_id DESC LIMIT {limit} OFFSET {offset}"
+     ))
+ }
+ 
++/// The page's issues with occurrences and last sighting, from the range's occurrences counted per fingerprint.
++fn grouped_statement(
++    sql: &mut Sql,
++    listing: &Listing,
++    narrowing: &Narrowing,
++    bounds: (i64, i64),
++    direction: &str,
++) -> String {
++    let lower = sql.binds.int(bounds.0);
++    let upper = sql.binds.int(bounds.1);
++    let fingerprints = match narrowing.fingerprints.is_empty() {
++        true => String::new(),
++        false => {
++            let values: Vec<String> = narrowing
++                .fingerprints
++                .iter()
++                .map(|value| sql.binds.text(value))
++                .collect();
++            format!(" AND o.fingerprint IN ({})", values.join(", "))
++        }
++    };
++    let mut terms = Vec::new();
++    let joins = narrowing.issue_terms(
++        sql,
++        Source::Occurrences,
++        &IssueSide::Listed(listing),
++        &mut terms,
++    );
++    let filter = match terms.is_empty() {
++        true => String::new(),
++        false => format!(" WHERE {}", terms.join(" AND ")),
++    };
++    let (key, tiebreak) = match listing.order.as_str() {
++        "last_seen" => ("max(g.last)", ""),
++        "first_seen" => ("min(i.first_seen_ms)", ", max(g.last) DESC"),
++        "severity" => (SEVERITY_RANK, ", max(g.last) DESC"),
++        _ => ("sum(g.n)", ", max(g.last) DESC"),
++    };
++    let limit = sql.binds.int(listing.limit as i64 + 1);
++    let offset = sql.binds.int(listing.offset.min(i64::MAX as usize) as i64);
++    format!(
++        "SELECT f.issue_id, CAST(sum(g.n) AS INTEGER), CAST(max(g.last) AS INTEGER) \
++         FROM (SELECT o.fingerprint AS fingerprint, count(*) AS n, max(o.timestamp_ms) AS last \
++         FROM error_occurrences o INDEXED BY {BY_TIME} WHERE o.project_id = ?1 AND o.timestamp_ms >= {lower} \
++         AND o.timestamp_ms <= {upper}{fingerprints} GROUP BY o.fingerprint) g \
++         CROSS JOIN error_fingerprints f INDEXED BY {FINGERPRINT_KEY} ON f.project_id = ?1 \
++         AND f.fingerprint = g.fingerprint CROSS JOIN error_issues i ON i.id = f.issue_id{joins}{filter} \
++         GROUP BY f.issue_id ORDER BY {key} {direction}{tiebreak}, f.issue_id DESC LIMIT {limit} OFFSET {offset}"
++    )
++}
++
++/// Users and sessions of each of the page's issues in `bounds`, from their own occurrences.
++fn people_statement(
++    sql: &mut Sql,
++    source: Source,
++    narrowing: &Narrowing,
++    bounds: (i64, i64),
++    ids: &[uuid::Uuid],
++) -> Result<String, QueryError> {
++    let from = narrowing.from(sql, source, bounds, &IssueSide::Page(ids), true)?;
++    Ok(format!(
++        "SELECT f.issue_id, CAST(count(DISTINCT {}) AS INTEGER), CAST(count(DISTINCT {}) AS INTEGER) {from} \
++         GROUP BY f.issue_id",
++        source.actor(),
++        source.session()
++    ))
++}
++
+ async fn list(
+     db: &toasty::Db,
+-    project: uuid::Uuid,
++    scope: Scope,
+     listing: &Listing,
+     narrowing: &Narrowing,
+     bounds: (i64, i64),
+ ) -> Result<Value, crate::query::Failure> {
+-    let mut sql = Sql::new(project);
+-    let statement = list_statement(&mut sql, listing, narrowing, bounds)?;
++    let mut sql = Sql::new(scope.project);
++    let source = scope.source;
++    let statement = list_statement(&mut sql, source, listing, narrowing, bounds)?;
++    let grouped = listing.by_fingerprint(source, narrowing);
++    let columns: &[Type] = match grouped {
++        true => &[Type::Bytes, Type::I64, Type::I64],
++        false => &[Type::Bytes, Type::I64, Type::I64, Type::I64, Type::I64],
++    };
+     let rows = sql
+         .binds
+-        .query(
+-            db,
+-            &statement,
+-            &[Type::Bytes, Type::I64, Type::I64, Type::I64, Type::I64],
+-        )
++        .query(db, &statement, columns)
+         .await
+         .map_err(crate::query::Failure::Database)?;
+     let has_more = rows.len() > listing.limit;
+-    let page: Vec<(uuid::Uuid, Counts)> = rows
++    let mut page: Vec<(uuid::Uuid, Counts)> = rows
+         .iter()
+         .take(listing.limit)
+         .map(|row| {
+             let counts = Counts {
+                 occurrences: row.int(1),
+                 last_seen: row.int(2),
+-                users: row.int(3),
+-                sessions: row.int(4),
++                users: if grouped { 0 } else { row.int(3) },
++                sessions: if grouped { 0 } else { row.int(4) },
+             };
+             (row.uuid(0), counts)
+         })
+         .collect();
++    if grouped && !page.is_empty() {
++        let ids: Vec<uuid::Uuid> = page.iter().map(|(id, _)| *id).collect();
++        let mut sql = Sql::new(scope.project);
++        let statement = people_statement(&mut sql, scope.source, narrowing, bounds, &ids)?;
++        let rows = sql
++            .binds
++            .query(db, &statement, &[Type::Bytes, Type::I64, Type::I64])
++            .await
++            .map_err(crate::query::Failure::Database)?;
++        let people: HashMap<uuid::Uuid, (i64, i64)> = rows
++            .iter()
++            .map(|row| (row.uuid(0), (row.int(1), row.int(2))))
++            .collect();
++        for (id, counts) in &mut page {
++            (counts.users, counts.sessions) = people.get(id).copied().unwrap_or_default();
++        }
++    }
+     let ids: Vec<uuid::Uuid> = page.iter().map(|(id, _)| *id).collect();
+     let volumes = match listing.resolution {
++        _ if ids.is_empty() => HashMap::new(),
+         0 => HashMap::new(),
+         resolution => {
+             let side = IssueSide::Page(&ids);
+-            volume(db, project, narrowing, bounds, &side, resolution).await?
++            volume(db, scope, narrowing, bounds, &side, resolution).await?
+         }
+     };
+-    let issues = issues_by_id(db, project, &ids)
++    let issues = issues_by_id(db, scope.project, &ids)
+         .await
+         .map_err(crate::query::Failure::Database)?;
+     let mut results = Vec::new();
+     for (id, counts) in page {
+-        let properties = newest_at(db, project, id, counts.last_seen)
++        let properties = newest_at(db, scope, id, counts.last_seen)
+             .await
+             .map_err(crate::query::Failure::Database)?;
+         let issue = issues.get(&id).cloned().unwrap_or(Value::Null);
+@@ -961,19 +1240,32 @@
+     }))
+ }
+ 
+-/// An issue's counts in `bounds`, from all its events.
++/// An issue's occurrences, users, sessions and last sighting in `bounds`.
++fn counts_statement(
++    sql: &mut Sql,
++    source: Source,
++    bounds: (i64, i64),
++    issue: uuid::Uuid,
++) -> Result<String, QueryError> {
++    let from = Narrowing::default().from(sql, source, bounds, &IssueSide::One(issue), true)?;
++    Ok(format!(
++        "SELECT CAST(count(*) AS INTEGER), CAST(count(DISTINCT {}) AS INTEGER), \
++         CAST(count(DISTINCT {}) AS INTEGER), CAST(max({}.timestamp_ms) AS INTEGER) {from}",
++        source.actor(),
++        source.session(),
++        source.row()
++    ))
++}
++
++/// An issue's counts in `bounds`, from all its exceptions.
+ async fn counts_of(
+     db: &toasty::Db,
+-    project: uuid::Uuid,
++    scope: Scope,
+     bounds: (i64, i64),
+     issue: uuid::Uuid,
+ ) -> Result<Option<Counts>, crate::query::Failure> {
+-    let mut sql = Sql::new(project);
+-    let from = Narrowing::default().from(&mut sql, bounds, &IssueSide::One(issue), true)?;
+-    let statement = format!(
+-        "SELECT CAST(count(*) AS INTEGER), CAST(count(DISTINCT {ACTOR}) AS INTEGER), \
+-         CAST(count(DISTINCT {SESSION}) AS INTEGER), CAST(max(e.timestamp_ms) AS INTEGER) {from}"
+-    );
++    let mut sql = Sql::new(scope.project);
++    let statement = counts_statement(&mut sql, scope.source, bounds, issue)?;
+     let rows = sql
+         .binds
+         .query(
+@@ -994,13 +1286,13 @@
+ /// The properties of the issue's earliest event in `bounds`, `Null` without one.
+ async fn earliest(
+     db: &toasty::Db,
+-    project: uuid::Uuid,
++    scope: Scope,
+     bounds: (i64, i64),
+     issue: uuid::Uuid,
+ ) -> Result<Value, crate::query::Failure> {
+     let events = events_of(
+         db,
+-        project,
++        scope,
+         &Narrowing::default(),
+         bounds,
+         issue,
+@@ -1077,7 +1369,8 @@
+         Ok(None) => return issue_not_found(),
+         Err(error) => return unavailable(error),
+     };
+-    match issue_answer(&state.db, project.id, issue, &range, sparkline).await {
++    let scope = Scope::of(&state, project.id);
++    match issue_answer(&state.db, scope, issue, &range, sparkline).await {
+         Ok(answer) => Json(answer).into_response(),
+         Err(failure) => failure.into_response(),
+     }
+@@ -1085,7 +1378,7 @@
+ 
+ async fn issue_answer(
+     db: &toasty::Db,
+-    project: uuid::Uuid,
++    scope: Scope,
+     mut issue: Value,
+     range: &Range,
+     sparkline: Option<usize>,
+@@ -1096,12 +1389,12 @@
+         .and_then(|id| uuid::Uuid::parse_str(id).ok())
+         .unwrap_or_default();
+     let bounds = range.millis();
+-    let now = counts_of(db, project, bounds, id).await?;
+-    let before = counts_of(db, project, range.previous().millis(), id).await?;
++    let now = counts_of(db, scope, bounds, id).await?;
++    let before = counts_of(db, scope, range.previous().millis(), id).await?;
+     let occurrences = now.map_or(0, |counts| counts.occurrences);
+     let earlier = before.map_or(0, |counts| counts.occurrences);
+     let properties = match now {
+-        Some(counts) => newest_at(db, project, id, counts.last_seen)
++        Some(counts) => newest_at(db, scope, id, counts.last_seen)
+             .await
+             .map_err(crate::query::Failure::Database)?,
+         None => Value::Null,
+@@ -1117,7 +1410,7 @@
+                 first.saturating_sub(FIRST_EVENT_LOOKBACK_MS),
+                 first.saturating_add(1_000),
+             );
+-            earliest(db, project, window, id).await?
++            earliest(db, scope, window, id).await?
+         }
+         _ => Value::Null,
+     };
+@@ -1172,15 +1465,8 @@
+         let counts = match now {
+             Some(_) => {
+                 let side = IssueSide::One(id);
+-                let volumes = volume(
+-                    db,
+-                    project,
+-                    &Narrowing::default(),
+-                    bounds,
+-                    &side,
+-                    resolution,
+-                )
+-                .await?;
++                let volumes =
++                    volume(db, scope, &Narrowing::default(), bounds, &side, resolution).await?;
+                 volumes
+                     .get(&id)
+                     .cloned()
+@@ -1229,25 +1515,56 @@
+         .unwrap_or(Value::Null)
+ }
+ 
+-/// The issue's events in `bounds` that `narrowing` keeps: `(uuid, timestamp, distinct_id, properties)`.
+-async fn events_of(
+-    db: &toasty::Db,
+-    project: uuid::Uuid,
++/// The issue's events in `bounds` that `narrowing` keeps, a page of them in time order; occurrences are paged
++/// before their events are read.
++fn events_statement(
++    sql: &mut Sql,
++    source: Source,
+     narrowing: &Narrowing,
+     bounds: (i64, i64),
+     issue: uuid::Uuid,
+     (offset, limit): (usize, usize),
+     ascending: bool,
+-) -> Result<Vec<(uuid::Uuid, i64, String, Value)>, crate::query::Failure> {
+-    let mut sql = Sql::new(project);
+-    let from = narrowing.from(&mut sql, bounds, &IssueSide::One(issue), false)?;
++) -> Result<String, QueryError> {
++    let from = narrowing.from(sql, source, bounds, &IssueSide::One(issue), false)?;
+     let limit = sql.binds.int(limit as i64);
+     let offset = sql.binds.int(offset.min(i64::MAX as usize) as i64);
+     let direction = if ascending { "ASC" } else { "DESC" };
+-    let statement = format!(
+-        "SELECT e.uuid, CAST(e.timestamp_ms AS INTEGER), e.distinct_id, e.properties {from} \
+-         ORDER BY e.timestamp_ms {direction}, e.uuid LIMIT {limit} OFFSET {offset}"
+-    );
++    Ok(match source {
++        Source::Events => format!(
++            "SELECT e.uuid, CAST(e.timestamp_ms AS INTEGER), e.distinct_id, e.properties {from} \
++             ORDER BY e.timestamp_ms {direction}, e.uuid LIMIT {limit} OFFSET {offset}"
++        ),
++        Source::Occurrences => format!(
++            "SELECT v.uuid, CAST(page.at AS INTEGER), v.distinct_id, v.properties \
++             FROM (SELECT o.uuid AS uuid, o.timestamp_ms AS at {from} \
++             ORDER BY o.timestamp_ms {direction}, o.uuid LIMIT {limit} OFFSET {offset}) page \
++             CROSS JOIN events v ON v.uuid = page.uuid AND v.project_id = ?1 \
++             ORDER BY page.at {direction}, page.uuid"
++        ),
++    })
++}
++
++/// The issue's events in `bounds` that `narrowing` keeps: `(uuid, timestamp, distinct_id, properties)`.
++async fn events_of(
++    db: &toasty::Db,
++    scope: Scope,
++    narrowing: &Narrowing,
++    bounds: (i64, i64),
++    issue: uuid::Uuid,
++    page: (usize, usize),
++    ascending: bool,
++) -> Result<Vec<(uuid::Uuid, i64, String, Value)>, crate::query::Failure> {
++    let mut sql = Sql::new(scope.project);
++    let statement = events_statement(
++        &mut sql,
++        scope.source,
++        narrowing,
++        bounds,
++        issue,
++        page,
++        ascending,
++    )?;
+     let rows = sql
+         .binds
+         .query(
+@@ -1322,7 +1639,7 @@
+     }
+     let events = events_of(
+         &state.db,
+-        project.id,
++        Scope::of(&state, project.id),
+         &narrowing,
+         range.millis(),
+         id,
+@@ -1385,12 +1702,217 @@
+     }
+ 
+     async fn list_plan(body: Value) -> Vec<String> {
++        source_plan(Source::Events, body).await
++    }
++
++    async fn source_plan(source: Source, body: Value) -> Vec<String> {
+         let db = crate::db::open("turso::memory:").await.unwrap();
+-        let listing = Listing::read(body.as_object().unwrap()).unwrap();
++        let body = body.as_object().unwrap();
++        let listing = Listing::read(body).unwrap();
++        let narrowing = Narrowing::read(body).unwrap();
+         let mut sql = Sql::new(uuid::Uuid::nil());
+-        let statement = list_statement(&mut sql, &listing, &Narrowing::default(), (0, 1))
+-            .unwrap_or_else(|_| panic!("{body}"));
++        let source = narrowing.counted_in(source, uuid::Uuid::nil()).unwrap();
++        let statement = list_statement(&mut sql, source, &listing, &narrowing, (0, 1))
++            .unwrap_or_else(|_| panic!("{body:?}"));
+         sql.binds.plan(&db, &statement).await
++    }
++
++    /// Whether `plan` seeks `table` through `index` by a key that starts with `key`.
++    fn seeks(plan: &[String], table: &str, index: &str, key: &str) -> bool {
++        plan.iter().any(|step| {
++            step.starts_with(&format!("SEARCH {table} "))
++                && step.contains(index)
++                && step.contains(&format!("({key}"))
++        })
++    }
++
++    /// Whether `plan` reads `table` at all.
++    fn reads(plan: &[String], table: &str) -> bool {
++        plan.iter().any(|step| {
++            step.starts_with(&format!("SEARCH {table} "))
++                || step.starts_with(&format!("SCAN {table} "))
++                || step == &format!("SCAN {table}")
++        })
++    }
++
++    /// Steps that scan a table, not a subquery's rows.
++    fn scans(plan: &[String]) -> Vec<&String> {
++        plan.iter()
++            .filter(|step| {
++                step.starts_with("SCAN")
++                    && !matches!(step.as_str(), "SCAN g" | "SCAN page" | "SCAN ids")
++            })
++            .collect()
++    }
++
++    /// The list reads a project's occurrences by time and seeks each fingerprint by its key; orders without a person
++    /// or session count per fingerprint first, and a filter on event properties counts the range's events instead.
++    #[tokio::test]
++    async fn the_list_reads_occurrences_by_time() {
++        let user = uuid::Uuid::now_v7().to_string();
++        let person =
++            json!([{"type": "person", "key": "email", "operator": "icontains", "value": "a"}]);
++        let event =
++            json!([{"type": "event", "key": "$browser", "operator": "exact", "value": "Chrome"}]);
++        for (body, grouped, people, events) in [
++            (json!({}), true, false, false),
++            (
++                json!({"orderBy": "last_seen", "fingerprint": ["fp"]}),
++                true,
++                false,
++                false,
++            ),
++            (
++                json!({"orderBy": "severity", "assignee": {"type": "user", "id": user}}),
++                true,
++                false,
++                false,
++            ),
++            (json!({"orderBy": "users"}), false, true, false),
++            (
++                json!({"orderBy": "sessions", "status": "all"}),
++                false,
++                true,
++                false,
++            ),
++            (json!({"filterGroup": person}), false, true, false),
++            (json!({"personId": user}), false, true, false),
++            (json!({"searchQuery": "cart"}), false, true, true),
++            (json!({"url": "checkout"}), false, true, true),
++            (
++                json!({"filterGroup": event, "orderBy": "first_seen"}),
++                false,
++                true,
++                true,
++            ),
++        ] {
++            let plan = source_plan(Source::Occurrences, body.clone()).await;
++            assert!(scans(&plan).is_empty(), "{body} {plan:?}");
++            if events {
++                let kind = "project_id=? AND event=?";
++                assert!(seeks(&plan, "e", BY_EVENT, kind), "{body} {plan:?}");
++                assert!(!reads(&plan, "o"), "{body} {plan:?}");
++                continue;
++            }
++            let time = "project_id=? AND timestamp_ms>";
++            assert!(seeks(&plan, "o", BY_TIME, time), "{body} {plan:?}");
++            assert!(
++                seeks(
++                    &plan,
++                    "f",
++                    FINGERPRINT_KEY,
++                    "project_id=? AND fingerprint=?"
++                ),
++                "{body} {plan:?}"
++            );
++            assert_eq!(
++                plan.iter().any(|step| step == "SCAN g"),
++                grouped,
++                "{body} {plan:?}"
++            );
++            assert_eq!(
++                seeks(
++                    &plan,
++                    "d",
++                    "person_distinct_ids",
++                    "project_id=? AND distinct_id=?"
++                ),
++                people,
++                "{body} {plan:?}"
++            );
++            assert!(!reads(&plan, "e"), "{body} {plan:?}");
++            if body.get("assignee").is_some() {
++                let assignment = "sqlite_autoindex_error_issue_assignments_1";
++                assert!(
++                    seeks(&plan, "a", assignment, "project_id=? AND issue_id=?"),
++                    "{plan:?}"
++                );
++            }
++        }
++    }
++
++    /// One issue and the page's issues are read through their fingerprints, each fingerprint's occurrences in
++    /// range by one seek; the events page reads the events of its own page by key.
++    #[tokio::test]
++    async fn an_issue_is_read_through_its_fingerprints() {
++        let db = crate::db::open("turso::memory:").await.unwrap();
++        let issue = uuid::Uuid::now_v7();
++        let page = [issue, uuid::Uuid::now_v7()];
++        let event = json!({"filterGroup": [{"type": "event", "key": "$browser", "operator": "exact", "value": "x"}]});
++        let filtered = Narrowing::read(event.as_object().unwrap()).unwrap();
++        let none = Narrowing::default();
++        let source = Source::Occurrences;
++        let mut statements: Vec<(&str, Sql, String, bool)> = Vec::new();
++        let mut add = |name, build: &dyn Fn(&mut Sql) -> String, events| {
++            let mut sql = Sql::new(uuid::Uuid::nil());
++            let statement = build(&mut sql);
++            statements.push((name, sql, statement, events));
++        };
++        add(
++            "counts",
++            &|sql| counts_statement(sql, source, (0, 1), issue).unwrap(),
++            false,
++        );
++        add(
++            "people",
++            &|sql| people_statement(sql, source, &none, (0, 1), &page).unwrap(),
++            false,
++        );
++        add(
++            "volume",
++            &|sql| {
++                volume_statement(sql, source, &none, (0, 1), &IssueSide::Page(&page), 10).unwrap()
++            },
++            false,
++        );
++        add(
++            "sparkline",
++            &|sql| {
++                volume_statement(sql, source, &none, (0, 1), &IssueSide::One(issue), 10).unwrap()
++            },
++            false,
++        );
++        add(
++            "events",
++            &|sql| events_statement(sql, source, &none, (0, 1), issue, (0, 21), false).unwrap(),
++            true,
++        );
++        add(
++            "filtered events",
++            &|sql| events_statement(sql, source, &filtered, (0, 1), issue, (0, 21), true).unwrap(),
++            true,
++        );
++        add(
++            "newest",
++            &|sql| newest_statement(&mut sql.binds, source, issue, 1),
++            true,
++        );
++        for (name, sql, statement, events) in statements {
++            let plan = sql.binds.plan(&db, &statement).await;
++            assert!(
++                seeks(&plan, "f", BY_ISSUE, "project_id=? AND issue_id"),
++                "{name} {plan:?}"
++            );
++            assert!(
++                seeks(
++                    &plan,
++                    "o",
++                    BY_FINGERPRINT,
++                    "project_id=? AND fingerprint=? AND timestamp_ms"
++                ),
++                "{name} {plan:?}"
++            );
++            assert!(!reads(&plan, "i"), "{name} {plan:?}");
++            if events {
++                assert!(
++                    seeks(&plan, "e", "", "uuid=?") || seeks(&plan, "v", "", "uuid=?"),
++                    "{name} {plan:?}"
++                );
++            } else {
++                assert!(!reads(&plan, "e"), "{name} {plan:?}");
++            }
++            assert!(scans(&plan).is_empty(), "{name} {plan:?}");
++        }
+     }
+ 
+     /// The list reads `$exception` events by time and seeks each one's fingerprint, person and assignment by key.
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/src/errors/issues.rs tree/src/errors/issues.rs
+--- base/src/errors/issues.rs	2026-12-04 22:41:25
++++ tree/src/errors/issues.rs	2026-12-04 23:53:42
+@@ -41,7 +41,7 @@
+ /// Indexes Turso 0.8.4 is told to use: unprompted it seeks another index of the table by `project_id` alone.
+ const ISSUE_KEY: (&str, &str) = ("sqlite_autoindex_error_issues_1", "id");
+ const BY_CREATED: &str = "index_error_issues_by_project_id_and_created_at_ms_and_id";
+-const BY_ISSUE: &str = "index_error_fingerprints_by_project_id_and_issue_id";
++pub(crate) const BY_ISSUE: &str = "index_error_fingerprints_by_project_id_and_issue_id";
+ const BY_FINGERPRINT_ID: &str = "index_error_fingerprints_by_project_id_and_id";
+ const BY_FIRST_SEEN: &str = "index_error_fingerprints_by_project_id_and_first_seen_ms";
+ const ASSIGNMENT_KEY: &str = "sqlite_autoindex_error_issue_assignments_1";
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/src/errors/mod.rs tree/src/errors/mod.rs
+--- base/src/errors/mod.rs	2026-12-04 22:41:25
++++ tree/src/errors/mod.rs	2026-12-04 23:03:07
+@@ -12,6 +12,7 @@
+ mod ids;
+ pub mod issues;
+ pub mod native;
++pub mod occurrences;
+ pub mod releases;
+ pub mod sentry;
+ pub mod store;
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/src/errors/occurrences.rs tree/src/errors/occurrences.rs
+--- base/src/errors/occurrences.rs	1970-01-01 01:00:00
++++ tree/src/errors/occurrences.rs	2026-12-04 23:53:42
+@@ -0,0 +1,777 @@
++//! `error_occurrences`: one row per stored `$exception` event with a fingerprint, written with the event, and a fill
++//! for the events stored before the table.
++
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Mutex, PoisonError};
++use std::time::{Duration, Instant};
++
++use serde::Deserialize;
++use serde_json::value::RawValue;
++use toasty::stmt::{Type, Value};
++use toasty_core::schema::db;
++
++use crate::models::Backfill;
++
++/// The events index the fill reads a project's `$exception` events through, in time order.
++pub(crate) const BY_EVENT: &str =
++    "index_events_by_project_id_and_event_and_timestamp_ms_and_uuid_and_distinct_id";
++/// A project's occurrences in time order, with every column the issue list's pass reads.
++pub(crate) const BY_TIME: &str = "index_error_occurrences_by_project_id_and_timestamp_ms_and_fingerprint_and_distinct_id_and_session_id_and_uuid";
++/// A fingerprint's occurrences in time order, with every column an issue's counts read.
++pub(crate) const BY_FINGERPRINT: &str = "index_error_occurrences_by_project_id_and_fingerprint_and_timestamp_ms_and_uuid_and_distinct_id_and_session_id";
++/// The fill's progress row.
++const FILL: &str = "occurrences";
++/// What one fill step reads at most: events, and bytes of their properties.
++const FILL_BUDGET: Budget = Budget {
++    events: 2_000,
++    bytes: 8 * 1024 * 1024,
++};
++/// Projects without exceptions one fill step passes before it saves where it is.
++const PROJECTS_PER_STEP: usize = 100;
++const ROWS_PER_STATEMENT: usize = 100;
++
++/// The properties an occurrence keeps, as raw JSON.
++#[derive(Default, Deserialize)]
++#[serde(default)]
++struct Properties<'a> {
++    #[serde(rename = "$exception_fingerprint", borrow)]
++    fingerprint: Option<&'a RawValue>,
++    #[serde(rename = "$session_id", borrow)]
++    session_id: Option<&'a RawValue>,
++}
++
++/// One row of `error_occurrences`; the fingerprint and session are raw JSON, read in SQL as the issue queries read them.
++pub(crate) struct Occurrence<'a> {
++    project: uuid::Uuid,
++    uuid: uuid::Uuid,
++    at: i64,
++    distinct_id: &'a str,
++    fingerprint: &'a str,
++    session: Option<&'a str>,
++}
++
++impl<'a> Occurrence<'a> {
++    /// The occurrence of a stored `$exception` event; `None` when its `$exception_fingerprint` is missing or null.
++    pub(crate) fn read(
++        project: uuid::Uuid,
++        uuid: uuid::Uuid,
++        at: i64,
++        distinct_id: &'a str,
++        properties: &'a str,
++    ) -> Option<Self> {
++        let raw: Properties = serde_json::from_str(properties).ok()?;
++        Some(Self {
++            project,
++            uuid,
++            at,
++            distinct_id,
++            fingerprint: raw.fingerprint?.get(),
++            session: raw.session_id.map(RawValue::get),
++        })
++    }
++}
++
++/// Stores `occurrences`; one already stored is left as it is.
++pub(crate) async fn store(
++    executor: &mut dyn toasty::Executor,
++    occurrences: &[Occurrence<'_>],
++) -> toasty::Result<()> {
++    for chunk in occurrences.chunks(ROWS_PER_STATEMENT) {
++        let rows: Vec<String> = (0..chunk.len())
++            .map(|row| {
++                let mark = |column: usize| row * 6 + column;
++                format!(
++                    "(?{}, ?{}, ?{}, json_extract(?{}, '$'), ?{}, NULLIF(json_extract(?{}, '$'), ''))",
++                    mark(1),
++                    mark(2),
++                    mark(3),
++                    mark(4),
++                    mark(5),
++                    mark(6)
++                )
++            })
++            .collect();
++        let mut statement = toasty::sql::statement(format!(
++            "INSERT OR IGNORE INTO error_occurrences \
++             (project_id, uuid, timestamp_ms, fingerprint, distinct_id, session_id) VALUES {}",
++            rows.join(", ")
++        ));
++        for occurrence in chunk {
++            statement = statement
++                .bind(occurrence.project.as_bytes().to_vec())
++                .bind(occurrence.uuid.as_bytes().to_vec())
++                .bind(occurrence.at)
++                .bind(occurrence.fingerprint.to_owned())
++                .bind(occurrence.distinct_id.to_owned());
++            statement = match occurrence.session {
++                Some(session) => statement.bind(session.to_owned()),
++                None => statement.bind_typed(Value::Null, db::Type::Text),
++            };
++        }
++        statement.exec(executor).await?;
++    }
++    Ok(())
++}
++
++fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
++    mutex.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++/// How far the fill is; the issue queries read a project's occurrences once [`Fill::ready`] says so.
++#[derive(Default)]
++pub struct Fill {
++    behind: AtomicBool,
++    /// The project the fill is in; those before it in key order are done.
++    at: Mutex<Option<uuid::Uuid>>,
++}
++
++impl Fill {
++    /// Every stored `$exception` event of `project` has its occurrence.
++    pub fn ready(&self, project: uuid::Uuid) -> bool {
++        !self.behind.load(Ordering::Acquire) || lock(&self.at).is_some_and(|at| project < at)
++    }
++
++    fn begin(&self, at: Option<uuid::Uuid>) {
++        *lock(&self.at) = at;
++        self.behind.store(true, Ordering::Release);
++    }
++
++    fn reach(&self, at: uuid::Uuid) {
++        let mut current = lock(&self.at);
++        if current.is_none_or(|current| current < at) {
++            *current = Some(at);
++        }
++    }
++
++    fn finish(&self) {
++        self.behind.store(false, Ordering::Release);
++    }
++}
++
++/// Before serving: marks `fill` behind until the fill is done.
++pub async fn check(db: &mut toasty::Db, fill: &Fill) -> toasty::Result<()> {
++    match Backfill::filter_by_name(FILL).first().exec(db).await? {
++        Some(progress) if progress.done => fill.finish(),
++        progress => fill.begin(progress.and_then(|progress| progress.project_id)),
++    }
++    Ok(())
++}
++
++/// Where the fill is: past the event at (`at`, `after`) of `project`.
++#[derive(Clone, Copy)]
++struct Position {
++    project: uuid::Uuid,
++    at: i64,
++    after: uuid::Uuid,
++}
++
++impl Position {
++    fn start(project: uuid::Uuid) -> Self {
++        Self {
++            project,
++            at: i64::MIN,
++            after: uuid::Uuid::nil(),
++        }
++    }
++}
++
++/// What one fill step reads at most; it reads one event past `bytes` when that event is its first.
++#[derive(Clone, Copy)]
++struct Budget {
++    events: i64,
++    bytes: i64,
++}
++
++/// A fill from its first step on.
++pub struct Run {
++    began: Instant,
++    read: u64,
++    /// The events read when it last logged.
++    logged: u64,
++    /// The longest step so far.
++    longest: Duration,
++}
++
++/// Adds the occurrences of the next stored `$exception` events past the mark, a project at a time in key order and
++/// each in time order, and moves the mark, in one transaction; only the writer calls it. `Some(events read)` once done.
++pub async fn fill_step(
++    db: &mut toasty::Db,
++    run: &mut Option<Run>,
++    fill: &Fill,
++) -> toasty::Result<Option<u64>> {
++    step(db, run, fill, FILL_BUDGET).await
++}
++
++async fn step(
++    db: &mut toasty::Db,
++    run: &mut Option<Run>,
++    fill: &Fill,
++    budget: Budget,
++) -> toasty::Result<Option<u64>> {
++    let started = Instant::now();
++    let progress = Backfill::filter_by_name(FILL).first().exec(db).await?;
++    if progress.as_ref().is_some_and(|progress| progress.done) {
++        fill.finish();
++        return Ok(Some(run.as_ref().map_or(0, |run| run.read)));
++    }
++    let saved = progress.and_then(|progress| {
++        progress.project_id.map(|project| Position {
++            project,
++            at: progress.mark.unwrap_or(i64::MIN),
++            after: progress.after.unwrap_or_default(),
++        })
++    });
++    if run.is_none() {
++        fill.begin(saved.map(|position| position.project));
++        tracing::info!("error tracking: filling its occurrences from stored exceptions");
++        *run = Some(Run {
++            began: Instant::now(),
++            read: 0,
++            logged: 0,
++            longest: Duration::ZERO,
++        });
++    }
++    let Some(run) = run.as_mut() else {
++        return Ok(Some(0));
++    };
++    let mut position = match saved {
++        Some(position) => position,
++        None => match next_project(db, None).await? {
++            Some(project) => Position::start(project),
++            None => return finish(db, run, fill, started).await,
++        },
++    };
++    for _ in 0..PROJECTS_PER_STEP {
++        let (count, last) = next_events(db, position, budget).await?;
++        let Some(last) = last else {
++            match next_project(db, Some(position.project)).await? {
++                Some(project) => {
++                    position = Position::start(project);
++                    continue;
++                }
++                None => return finish(db, run, fill, started).await,
++            }
++        };
++        let rows = toasty::sql::query(format!(
++            "SELECT uuid, CAST(timestamp_ms AS INTEGER), CAST(distinct_id AS TEXT), CAST(properties AS TEXT) \
++             FROM events INDEXED BY {BY_EVENT} WHERE project_id = ?1 AND event = '$exception' \
++             AND timestamp_ms >= ?2 AND NOT (timestamp_ms = ?2 AND uuid <= ?3) ORDER BY timestamp_ms, uuid LIMIT ?4"
++        ))
++        .column_types([Type::Bytes, Type::I64, Type::String, Type::String])
++        .bind(position.project.as_bytes().to_vec())
++        .bind(position.at)
++        .bind(position.after.as_bytes().to_vec())
++        .bind(count as i64)
++        .exec(db)
++        .await?;
++        let mut occurrences = Vec::with_capacity(rows.len());
++        for row in &rows {
++            let Value::Record(record) = row else { continue };
++            if let [
++                Value::Bytes(id),
++                Value::I64(at),
++                Value::String(distinct_id),
++                Value::String(properties),
++            ] = record.fields.as_slice()
++                && let Ok(id) = uuid::Uuid::from_slice(id)
++                && let Some(occurrence) =
++                    Occurrence::read(position.project, id, *at, distinct_id, properties)
++            {
++                occurrences.push(occurrence);
++            }
++        }
++        position = Position {
++            project: position.project,
++            at: last.0,
++            after: last.1,
++        };
++        let mut tx = db.transaction().await?;
++        store(&mut tx, &occurrences).await?;
++        save(&mut tx, Some(position), false).await?;
++        tx.commit().await?;
++        drop(occurrences);
++        fill.reach(position.project);
++        run.read += count as u64;
++        run.longest = run.longest.max(started.elapsed());
++        if run.read - run.logged >= 100_000 {
++            run.logged = run.read;
++            tracing::info!(
++                events = run.read,
++                seconds = run.began.elapsed().as_secs(),
++                "error tracking: filling its occurrences"
++            );
++        }
++        return Ok(None);
++    }
++    save(db, Some(position), false).await?;
++    fill.reach(position.project);
++    run.longest = run.longest.max(started.elapsed());
++    Ok(None)
++}
++
++/// How many of the project's `$exception` events past `position` the next step reads, within its budget, and the
++/// time and uuid of the last; `None` when there are none.
++async fn next_events(
++    db: &mut toasty::Db,
++    position: Position,
++    budget: Budget,
++) -> toasty::Result<(usize, Option<(i64, uuid::Uuid)>)> {
++    let sizes = toasty::sql::query(format!(
++        "SELECT uuid, CAST(timestamp_ms AS INTEGER), CAST(octet_length(properties) AS INTEGER) \
++         FROM events INDEXED BY {BY_EVENT} WHERE project_id = ?1 AND event = '$exception' \
++         AND timestamp_ms >= ?2 AND NOT (timestamp_ms = ?2 AND uuid <= ?3) ORDER BY timestamp_ms, uuid LIMIT ?4"
++    ))
++    .column_types([Type::Bytes, Type::I64, Type::I64])
++    .bind(position.project.as_bytes().to_vec())
++    .bind(position.at)
++    .bind(position.after.as_bytes().to_vec())
++    .bind(budget.events)
++    .exec(db)
++    .await?;
++    let (mut count, mut total, mut last) = (0, 0, None);
++    for row in sizes {
++        let Value::Record(record) = row else { continue };
++        let [Value::Bytes(id), Value::I64(at), Value::I64(bytes)] = record.fields.as_slice() else {
++            continue;
++        };
++        let Ok(id) = uuid::Uuid::from_slice(id) else {
++            continue;
++        };
++        if last.is_some() && total + bytes > budget.bytes {
++            break;
++        }
++        total += bytes;
++        count += 1;
++        last = Some((*at, id));
++    }
++    Ok((count, last))
++}
++
++/// The first project after `after` in key order, or the first of all.
++async fn next_project(
++    db: &mut toasty::Db,
++    after: Option<uuid::Uuid>,
++) -> toasty::Result<Option<uuid::Uuid>> {
++    let rows = match after {
++        Some(after) => {
++            toasty::sql::query("SELECT id FROM projects WHERE id > ?1 ORDER BY id LIMIT 1")
++                .bind(after.as_bytes().to_vec())
++        }
++        None => toasty::sql::query("SELECT id FROM projects ORDER BY id LIMIT 1"),
++    }
++    .column_types([Type::Bytes])
++    .exec(db)
++    .await?;
++    Ok(rows.first().and_then(|row| match row {
++        Value::Record(record) => match record.fields.first() {
++            Some(Value::Bytes(id)) => uuid::Uuid::from_slice(id).ok(),
++            _ => None,
++        },
++        _ => None,
++    }))
++}
++
++async fn finish(
++    db: &mut toasty::Db,
++    run: &Run,
++    fill: &Fill,
++    started: Instant,
++) -> toasty::Result<Option<u64>> {
++    save(db, None, true).await?;
++    fill.finish();
++    tracing::info!(
++        events = run.read,
++        seconds = run.began.elapsed().as_secs(),
++        longest_step_ms = run.longest.max(started.elapsed()).as_millis() as u64,
++        "error tracking: its occurrences are filled"
++    );
++    Ok(Some(run.read))
++}
++
++async fn save(
++    executor: &mut dyn toasty::Executor,
++    position: Option<Position>,
++    done: bool,
++) -> toasty::Result<()> {
++    let statement = toasty::sql::statement(format!(
++        "INSERT INTO backfills (name, after, done, mark, project_id) VALUES ('{FILL}', ?1, ?2, ?3, ?4) \
++         ON CONFLICT (name) DO UPDATE SET after = excluded.after, done = excluded.done, mark = excluded.mark, \
++         project_id = excluded.project_id"
++    ));
++    let statement = match position {
++        Some(position) => statement
++            .bind(position.after.as_bytes().to_vec())
++            .bind(done)
++            .bind(position.at)
++            .bind(position.project.as_bytes().to_vec()),
++        None => statement
++            .bind_typed(Value::Null, db::Type::Blob)
++            .bind(done)
++            .bind_typed(Value::Null, db::Type::Integer(8))
++            .bind_typed(Value::Null, db::Type::Blob),
++    };
++    statement.exec(executor).await.map(drop)
++}
++
++#[cfg(test)]
++mod tests {
++    use serde_json::json;
++
++    use super::*;
++
++    type Row = (uuid::Uuid, uuid::Uuid, i64, String, String, Option<String>);
++
++    async fn sql(db: &toasty::Db, statement: toasty::sql::Statement) {
++        statement.exec(&mut db.clone()).await.unwrap();
++    }
++
++    async fn project(db: &toasty::Db, number: u8) -> uuid::Uuid {
++        let id = uuid::Uuid::from_bytes([number; 16]);
++        sql(
++            db,
++            toasty::sql::statement(
++                "INSERT INTO projects (id, name, api_token, created_at_ms, sentry_number) VALUES (?1, 'p', ?2, 0, ?3)",
++            )
++            .bind(id.as_bytes().to_vec())
++            .bind(format!("token-{number}"))
++            .bind(i64::from(number)),
++        )
++        .await;
++        id
++    }
++
++    /// Stores an event as an earlier version did: without its occurrence.
++    async fn event(
++        db: &toasty::Db,
++        project: uuid::Uuid,
++        id: u8,
++        at: i64,
++        name: &str,
++        properties: serde_json::Value,
++    ) {
++        sql(
++            db,
++            toasty::sql::statement(
++                "INSERT INTO events (uuid, project_id, event, distinct_id, timestamp_ms, received_at_ms, properties) \
++                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
++            )
++            .bind(uuid::Uuid::from_u128(u128::from(id)).as_bytes().to_vec())
++            .bind(project.as_bytes().to_vec())
++            .bind(name.to_owned())
++            .bind(format!("d-{id}"))
++            .bind(at)
++            .bind(properties.to_string()),
++        )
++        .await;
++    }
++
++    async fn rows(db: &toasty::Db) -> Vec<Row> {
++        let rows = toasty::sql::query(
++            "SELECT project_id, uuid, timestamp_ms, fingerprint, distinct_id, session_id FROM error_occurrences \
++             ORDER BY project_id, timestamp_ms, uuid",
++        )
++        .column_types([Type::Bytes, Type::Bytes, Type::I64, Type::String, Type::String, Type::String])
++        .exec(&mut db.clone())
++        .await
++        .unwrap();
++        rows.into_iter()
++            .filter_map(|row| match row {
++                Value::Record(record) => match record.fields.as_slice() {
++                    [
++                        Value::Bytes(project),
++                        Value::Bytes(id),
++                        Value::I64(at),
++                        Value::String(fingerprint),
++                        Value::String(distinct_id),
++                        session,
++                    ] => Some((
++                        uuid::Uuid::from_slice(project).ok()?,
++                        uuid::Uuid::from_slice(id).ok()?,
++                        *at,
++                        fingerprint.clone(),
++                        distinct_id.clone(),
++                        match session {
++                            Value::String(session) => Some(session.clone()),
++                            _ => None,
++                        },
++                    )),
++                    _ => None,
++                },
++                _ => None,
++            })
++            .collect()
++    }
++
++    fn row(project: uuid::Uuid, id: u8, at: i64, fingerprint: &str, session: Option<&str>) -> Row {
++        (
++            project,
++            uuid::Uuid::from_u128(u128::from(id)),
++            at,
++            fingerprint.to_owned(),
++            format!("d-{id}"),
++            session.map(str::to_owned),
++        )
++    }
++
++    /// Two projects with exceptions, ties in time among them, and events that get no row; their rows once filled.
++    async fn stored(db: &toasty::Db) -> (uuid::Uuid, uuid::Uuid, Vec<Row>) {
++        let (a, b) = (project(db, 1).await, project(db, 3).await);
++        project(db, 2).await;
++        let fingerprint = |fingerprint: serde_json::Value, session: serde_json::Value| json!({ "$exception_fingerprint": fingerprint, "$session_id": session, "$exception_list": [] });
++        event(
++            db,
++            a,
++            4,
++            20,
++            "$exception",
++            fingerprint(json!("fp-1"), json!("s-1")),
++        )
++        .await;
++        event(
++            db,
++            a,
++            2,
++            20,
++            "$exception",
++            fingerprint(json!("fp-1"), json!("")),
++        )
++        .await;
++        event(
++            db,
++            a,
++            3,
++            20,
++            "$exception",
++            fingerprint(json!("fp-2"), json!(7)),
++        )
++        .await;
++        event(
++            db,
++            a,
++            1,
++            10,
++            "$exception",
++            fingerprint(json!(12), json!(null)),
++        )
++        .await;
++        event(
++            db,
++            a,
++            5,
++            30,
++            "$exception",
++            fingerprint(json!(null), json!("s-2")),
++        )
++        .await;
++        event(
++            db,
++            a,
++            6,
++            30,
++            "$pageview",
++            fingerprint(json!("fp-1"), json!("s-1")),
++        )
++        .await;
++        event(db, a, 7, 40, "$exception", json!({ "$session_id": "s-3" })).await;
++        event(
++            db,
++            a,
++            8,
++            50,
++            "$exception",
++            fingerprint(json!("fp-2"), json!("s-1")),
++        )
++        .await;
++        event(
++            db,
++            b,
++            9,
++            5,
++            "$exception",
++            fingerprint(json!("fp-1"), json!("s-9")),
++        )
++        .await;
++        event(
++            db,
++            b,
++            10,
++            6,
++            "$exception",
++            fingerprint(json!({ "a": 1 }), json!(true)),
++        )
++        .await;
++        let expected = vec![
++            row(a, 1, 10, "12", None),
++            row(a, 2, 20, "fp-1", None),
++            row(a, 3, 20, "fp-2", Some("7")),
++            row(a, 4, 20, "fp-1", Some("s-1")),
++            row(a, 8, 50, "fp-2", Some("s-1")),
++            row(b, 9, 5, "fp-1", Some("s-9")),
++            row(b, 10, 6, "{\"a\":1}", Some("1")),
++        ];
++        (a, b, expected)
++    }
++
++    const TWO: Budget = Budget {
++        events: 2,
++        bytes: i64::MAX,
++    };
++
++    #[tokio::test]
++    async fn the_fill_resumes_after_any_step_and_says_which_projects_are_done() {
++        let mut db = crate::db::open("turso::memory:").await.unwrap();
++        let (a, b, expected) = stored(&db).await;
++        let done = |project: uuid::Uuid, rows: &[Row]| {
++            let want: Vec<&Row> = expected.iter().filter(|row| row.0 == project).collect();
++            let have: Vec<&Row> = rows.iter().filter(|row| row.0 == project).collect();
++            want == have
++        };
++        let (mut steps, mut restarted) = (0, Vec::new());
++        loop {
++            // Every step starts as after a restart.
++            let fill = Fill::default();
++            check(&mut db, &fill).await.unwrap();
++            restarted.push(fill.ready(a));
++            let finished = step(&mut db, &mut None, &fill, TWO).await.unwrap();
++            steps += 1;
++            let now = rows(&db).await;
++            for project in [a, b] {
++                assert!(!fill.ready(project) || done(project, &now), "step {steps}");
++            }
++            if finished.is_some() {
++                assert!(fill.ready(a) && fill.ready(b));
++                break;
++            }
++            assert!(steps < 20);
++        }
++        assert_eq!(steps, 6);
++        assert_eq!(restarted, [false, false, false, false, false, true]);
++        assert_eq!(rows(&db).await, expected);
++
++        let fill = Fill::default();
++        check(&mut db, &fill).await.unwrap();
++        assert!(fill.ready(a) && fill.ready(b));
++        assert_eq!(step(&mut db, &mut None, &fill, TWO).await.unwrap(), Some(0));
++    }
++
++    #[tokio::test]
++    async fn a_project_is_ready_once_the_fill_has_passed_it() {
++        let mut db = crate::db::open("turso::memory:").await.unwrap();
++        let (a, b, _) = stored(&db).await;
++        let fill = Fill::default();
++        assert!(fill.ready(a), "a database the fill never began is filled");
++        check(&mut db, &fill).await.unwrap();
++        assert!(!fill.ready(a) && !fill.ready(b));
++        let mut run = None;
++        let mut ready = Vec::new();
++        while step(&mut db, &mut run, &fill, TWO).await.unwrap().is_none() {
++            ready.push((fill.ready(a), fill.ready(b)));
++        }
++        assert_eq!(
++            ready,
++            [
++                (false, false),
++                (false, false),
++                (false, false),
++                (false, false),
++                (true, false)
++            ]
++        );
++        assert!(fill.ready(a) && fill.ready(b));
++    }
++
++    #[tokio::test]
++    async fn the_fill_and_the_writer_store_each_occurrence_once() {
++        let mut db = crate::db::open("turso::memory:").await.unwrap();
++        let (a, b, expected) = stored(&db).await;
++        let fill = Fill::default();
++        check(&mut db, &fill).await.unwrap();
++        let mut run = None;
++        assert_eq!(step(&mut db, &mut run, &fill, TWO).await.unwrap(), None);
++        // The writer stores events behind the mark, at it and ahead of it.
++        for (project, id, at) in [(a, 11, 15), (a, 12, 60), (b, 13, 1)] {
++            let properties = json!({ "$exception_fingerprint": "fp-3" }).to_string();
++            let distinct_id = format!("d-{id}");
++            let uuid = uuid::Uuid::from_u128(id);
++            event(
++                &db,
++                project,
++                id as u8,
++                at,
++                "$exception",
++                json!({ "$exception_fingerprint": "fp-3" }),
++            )
++            .await;
++            let occurrence =
++                Occurrence::read(project, uuid, at, &distinct_id, &properties).unwrap();
++            store(&mut db, &[occurrence]).await.unwrap();
++        }
++        let again: Vec<Row> = rows(&db).await;
++        let mut tx = db.transaction().await.unwrap();
++        let occurrences: Vec<Occurrence> = again
++            .iter()
++            .map(|row| Occurrence {
++                project: row.0,
++                uuid: row.1,
++                at: row.2,
++                distinct_id: &row.4,
++                fingerprint: "\"stale\"",
++                session: None,
++            })
++            .collect();
++        store(&mut tx, &occurrences).await.unwrap();
++        tx.commit().await.unwrap();
++        assert_eq!(
++            rows(&db).await,
++            again,
++            "a stored occurrence is left as it is"
++        );
++        while step(&mut db, &mut run, &fill, TWO).await.unwrap().is_none() {}
++        let mut want = expected;
++        want.extend([
++            row(a, 11, 15, "fp-3", None),
++            row(a, 12, 60, "fp-3", None),
++            row(b, 13, 1, "fp-3", None),
++        ]);
++        want.sort_by_key(|row| (row.0, row.2, row.1));
++        assert_eq!(rows(&db).await, want);
++    }
++
++    #[tokio::test]
++    async fn a_step_reads_within_its_bytes_and_passes_projects_without_exceptions() {
++        let mut db = crate::db::open("turso::memory:").await.unwrap();
++        let (a, b, expected) = stored(&db).await;
++        for number in 4..=130 {
++            project(&db, number).await;
++        }
++        let last = uuid::Uuid::from_bytes([131; 16]);
++        project(&db, 131).await;
++        event(
++            &db,
++            last,
++            20,
++            1,
++            "$exception",
++            json!({ "$exception_fingerprint": "fp-9" }),
++        )
++        .await;
++        let fill = Fill::default();
++        check(&mut db, &fill).await.unwrap();
++        let mut run = None;
++        let one = Budget {
++            events: 100,
++            bytes: 1,
++        };
++        let mut steps = 0;
++        while step(&mut db, &mut run, &fill, one).await.unwrap().is_none() {
++            steps += 1;
++            assert!(steps < 100);
++        }
++        // An event a step in a and b (7 and 2), then 100 projects without one, then the rest and the last's event.
++        assert_eq!(steps, 11);
++        assert!(fill.ready(a) && fill.ready(b) && fill.ready(last));
++        let mut want = expected;
++        want.push(row(last, 20, 1, "fp-9", None));
++        assert_eq!(rows(&db).await, want);
++    }
++}
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/src/intake/writer.rs tree/src/intake/writer.rs
+--- base/src/intake/writer.rs	2026-12-04 22:41:25
++++ tree/src/intake/writer.rs	2026-12-04 23:35:28
+@@ -66,6 +66,7 @@
+     budget: Arc<Semaphore>,
+     web: Arc<crate::web::Fill>,
+     surveys: Arc<crate::surveys::Cache>,
++    occurrences: Arc<crate::errors::occurrences::Fill>,
+ }
+ 
+ /// An event, the spool segment holding it, and its request's share of the queue's budget.
+@@ -99,6 +100,8 @@
+     FillDefinitions,
+     /// The next events of the web analytics fill.
+     FillWeb(Option<crate::web::Run>),
++    /// The next `$exception` events of the error occurrences fill.
++    FillOccurrences(Option<crate::errors::occurrences::Run>),
+     /// Experience continuity: `hash_key` for each flag of `flag_keys` the persons have none for.
+     HashKeyOverrides {
+         project: uuid::Uuid,
+@@ -154,12 +157,13 @@
+         let (jobs, job_receiver) = mpsc::channel(WAITING_JOBS);
+         let web = Arc::new(crate::web::Fill::default());
+         let surveys = Arc::new(crate::surveys::Cache::default());
++        let occurrences = Arc::new(crate::errors::occurrences::Fill::default());
+         let task = tokio::spawn(run(
+             db,
+             receiver,
+             job_receiver,
+             spool.clone(),
+-            (web.clone(), surveys.clone()),
++            (web.clone(), surveys.clone(), occurrences.clone()),
+             fill_retry,
+         ));
+         let units = (budget_bytes / BUDGET_UNIT).clamp(1, Semaphore::MAX_PERMITS);
+@@ -171,6 +175,7 @@
+                 budget: Arc::new(Semaphore::new(units)),
+                 web,
+                 surveys,
++                occurrences,
+             },
+             task,
+         )
+@@ -289,6 +294,12 @@
+         self.queued_job(Write::FillWeb(None)).await
+     }
+ 
++    /// Adds the occurrences of `$exception` events stored before Oxtrail kept them, as
++    /// [`fill_definitions`](Self::fill_definitions) adds definitions; a project's issue queries read events until it is filled.
++    pub async fn fill_occurrences(&self) -> Result<u64, QueueFull> {
++        self.queued_job(Write::FillOccurrences(None)).await
++    }
++
+     /// Queues the hash key overrides a `/flags` request found missing and returns at once; a full queue drops
+     /// them, and the next request asks again.
+     pub fn store_hash_key_overrides(
+@@ -319,6 +330,11 @@
+         &self.web
+     }
+ 
++    /// How far the error occurrences fill is.
++    pub fn occurrences(&self) -> &crate::errors::occurrences::Fill {
++        &self.occurrences
++    }
++
+     /// The running surveys the SDKs fetch, which the writer forgets when a responses limit ends one.
+     pub fn surveys(&self) -> Arc<crate::surveys::Cache> {
+         self.surveys.clone()
+@@ -469,6 +485,7 @@
+     fn name(&self) -> &'static str {
+         match self.write {
+             Write::FillWeb(_) => "web analytics",
++            Write::FillOccurrences(_) => "error occurrences",
+             _ => "definitions",
+         }
+     }
+@@ -481,6 +498,7 @@
+     spool: Option<Arc<Mutex<Spool>>>,
+     web: Arc<crate::web::Fill>,
+     surveys: Arc<crate::surveys::Cache>,
++    occurrences: Arc<crate::errors::occurrences::Fill>,
+     known: Known,
+     batch: Vec<Queued>,
+     fills: VecDeque<Filling>,
+@@ -495,7 +513,11 @@
+     receiver: mpsc::Receiver<Queued>,
+     mut jobs: mpsc::Receiver<Job>,
+     spool: Option<Arc<Mutex<Spool>>>,
+-    (web, surveys): (Arc<crate::web::Fill>, Arc<crate::surveys::Cache>),
++    (web, surveys, occurrences): (
++        Arc<crate::web::Fill>,
++        Arc<crate::surveys::Cache>,
++        Arc<crate::errors::occurrences::Fill>,
++    ),
+     fill_retry: Duration,
+ ) {
+     let mut writer = Writer {
+@@ -504,6 +526,7 @@
+         spool,
+         web,
+         surveys,
++        occurrences,
+         known: Known::default(),
+         batch: Vec::with_capacity(MAX_BATCH),
+         fills: VecDeque::new(),
+@@ -582,7 +605,10 @@
+             stored,
+             _budget,
+         } = job;
+-        if matches!(write, Write::FillDefinitions | Write::FillWeb(_)) {
++        if matches!(
++            write,
++            Write::FillDefinitions | Write::FillWeb(_) | Write::FillOccurrences(_)
++        ) {
+             let kind = std::mem::discriminant(&write);
+             match self
+                 .fills
+@@ -601,7 +627,7 @@
+         }
+         let mut written = 0;
+         let result = loop {
+-            match write_step(&mut self.db, &mut write, &self.web).await {
++            match write_step(&mut self.db, &mut write, (&self.web, &self.occurrences)).await {
+                 Ok(Some(count)) => break Ok(count),
+                 Ok(None) => written += self.write_waiting(MAX_BATCH).await,
+                 Err(full) => break Err(full),
+@@ -657,7 +683,13 @@
+         let Some(mut fill) = self.fills.remove(at) else {
+             return;
+         };
+-        match write_step(&mut self.db, &mut fill.write, &self.web).await {
++        match write_step(
++            &mut self.db,
++            &mut fill.write,
++            (&self.web, &self.occurrences),
++        )
++        .await
++        {
+             Ok(Some(count)) => {
+                 for caller in fill.callers {
+                     let _ = caller.send(Ok(count));
+@@ -746,7 +778,7 @@
+ async fn write_step(
+     db: &mut toasty::Db,
+     write: &mut Write,
+-    web: &crate::web::Fill,
++    (web, occurrences): (&crate::web::Fill, &crate::errors::occurrences::Fill),
+ ) -> Result<Option<u64>, QueueFull> {
+     let mut delay = Duration::from_millis(100);
+     for attempt in 1..=JOB_ATTEMPTS {
+@@ -782,6 +814,9 @@
+             .map(Some),
+             Write::FillDefinitions => crate::definitions::fill_step(db).await,
+             Write::FillWeb(run) => crate::web::fill_step(db, run, web).await,
++            Write::FillOccurrences(run) => {
++                crate::errors::occurrences::fill_step(db, run, occurrences).await
++            }
+             Write::HashKeyOverrides {
+                 project,
+                 persons,
+@@ -1087,6 +1122,17 @@
+         if stored.is_some() {
+             repeats.uuids.insert(event.uuid);
+             inserted = true;
++            if event.event == "$exception"
++                && let Some(occurrence) = crate::errors::occurrences::Occurrence::read(
++                    event.project_id,
++                    event.uuid,
++                    event.timestamp_ms,
++                    &event.distinct_id,
++                    &properties,
++                )
++            {
++                crate::errors::occurrences::store(&mut tx, &[occurrence]).await?;
++            }
+             if event
+                 .exception
+                 .as_ref()
+@@ -1676,7 +1722,148 @@
+         assert!(ids.contains(&"r-6".to_owned()) && !ids.contains(&"r-5".to_owned()));
+     }
+ 
++    /// `(fingerprint, distinct_id, session_id)` of every occurrence, in that order.
++    async fn occurrences(db: &toasty::Db) -> Vec<(String, String, Option<String>)> {
++        use toasty::stmt::{Type, Value};
++        let rows = toasty::sql::query(
++            "SELECT fingerprint, distinct_id, session_id FROM error_occurrences \
++             ORDER BY fingerprint, distinct_id, session_id",
++        )
++        .column_types([Type::String, Type::String, Type::String])
++        .exec(&mut db.clone())
++        .await
++        .unwrap();
++        rows.into_iter()
++            .filter_map(|row| match row {
++                Value::Record(record) => match record.fields.as_slice() {
++                    [
++                        Value::String(fingerprint),
++                        Value::String(distinct_id),
++                        session,
++                    ] => Some((
++                        fingerprint.clone(),
++                        distinct_id.clone(),
++                        match session {
++                            Value::String(session) => Some(session.clone()),
++                            _ => None,
++                        },
++                    )),
++                    _ => None,
++                },
++                _ => None,
++            })
++            .collect()
++    }
++
++    /// An `$exception` as intake queues it: `fingerprint` in its properties and its step.
++    fn exception(
++        fingerprint: &str,
++        distinct_id: &str,
++        mut properties: serde_json::Value,
++        earlier: &[&str],
++    ) -> Queued {
++        properties["$exception_fingerprint"] = serde_json::json!(fingerprint);
++        let mut queued = queued("$exception", distinct_id, properties);
++        queued.event.exception = Some(ExceptionStep {
++            fingerprint: fingerprint.into(),
++            name: "Error".into(),
++            description: String::new(),
++            severity: None,
++            release: None,
++            frames: Vec::new(),
++            earlier: earlier.iter().map(|&earlier| earlier.to_owned()).collect(),
++        });
++        queued
++    }
++
+     #[tokio::test]
++    async fn occurrences_follow_only_the_events_stored() {
++        use serde_json::json;
++        let mut db = crate::db::open("turso::memory:").await.unwrap();
++        let setup = [
++            exception("fp-old", "d", json!({}), &[]),
++            exception("fp-suppressed", "d", json!({}), &[]),
++        ];
++        transactions(&mut db, &setup).await;
++        sql(
++            &db,
++            "UPDATE error_issues SET status = 'suppressed' WHERE id = \
++             (SELECT issue_id FROM error_fingerprints WHERE fingerprint = 'fp-suppressed')",
++        )
++        .await;
++
++        let first = exception("fp-a", "d", json!({ "$session_id": "s-1" }), &[]);
++        let mut repeated = exception("fp-a", "other", json!({ "$session_id": "s-2" }), &[]);
++        repeated.event.uuid = first.event.uuid;
++        let mut dropped = exception("fp-a", "dropped", json!({}), &[]);
++        dropped.event.person = PersonStep::Drop;
++        let batch = [
++            first,
++            repeated,
++            dropped,
++            exception("fp-suppressed", "late", json!({}), &[]),
++            exception(
++                "fp-new",
++                "renamed",
++                json!({ "$session_id": "" }),
++                &["fp-old"],
++            ),
++            exception("fp-b", "numbered", json!({ "$session_id": 5 }), &[]),
++            queued(
++                "$exception",
++                "client",
++                json!({ "$exception_fingerprint": "client-fp", "$session_id": "s-3" }),
++            ),
++            queued(
++                "$exception",
++                "unnamed",
++                json!({ "$exception_fingerprint": null }),
++            ),
++            queued(
++                "$pageview",
++                "viewer",
++                json!({ "$exception_fingerprint": "fp-a" }),
++            ),
++        ];
++        transactions(&mut db, &batch).await;
++        let mut again = exception("fp-a", "again", json!({ "$session_id": "s-4" }), &[]);
++        again.event.uuid = batch[0].event.uuid;
++        transactions(&mut db, &[again]).await;
++
++        let text = |value: &str| value.to_owned();
++        assert_eq!(
++            occurrences(&db).await,
++            [
++                (text("client-fp"), text("client"), Some(text("s-3"))),
++                (text("fp-a"), text("d"), Some(text("s-1"))),
++                (text("fp-b"), text("numbered"), Some(text("5"))),
++                (text("fp-old"), text("d"), None),
++                (text("fp-old"), text("renamed"), None),
++                (text("fp-suppressed"), text("d"), None),
++            ]
++        );
++        assert_eq!(count(&db, "events").await, 8);
++    }
++
++    #[tokio::test]
++    async fn an_exception_is_stored_with_its_occurrence_or_not_at_all() {
++        let mut db = crate::db::open("turso::memory:").await.unwrap();
++        sql(&db, "DROP TABLE error_occurrences").await;
++        let batch = [exception("fp-a", "d", serde_json::json!({}), &[])];
++        let shared = (
++            &crate::web::Fill::default(),
++            &crate::surveys::Cache::default(),
++        );
++        assert!(
++            write(&mut db, &batch, &mut Known::default(), shared)
++                .await
++                .is_err()
++        );
++        assert_eq!(count(&db, "events").await, 0);
++        assert_eq!(count(&db, "error_issues").await, 0);
++    }
++
++    #[tokio::test]
+     async fn a_recordings_console_lines_count_against_the_budget() {
+         let mut db = crate::db::open("turso::memory:").await.unwrap();
+         let (writer, _task) = EventWriter::spawn(db.clone(), 10, 2 * 1024 * 1024, None, FILL_RETRY);
+@@ -1836,6 +2023,58 @@
+         assert!(
+             after <= views + 2_000 && after < 10_000,
+             "{views} views at shutdown, {after} once the writer ended: it went on with the fill"
++        );
++    }
++
++    #[tokio::test]
++    async fn events_go_between_the_steps_of_the_occurrences_fill() {
++        let db = crate::db::open("turso::memory:").await.unwrap();
++        sql(
++            &db,
++            "INSERT INTO projects (id, name, api_token, created_at_ms, sentry_number) \
++             VALUES (zeroblob(16), 'Shop', 't', 0, 1)",
++        )
++        .await;
++        let (writer, _task) = EventWriter::start(db.clone(), 10_000);
++        let event = |n: usize| {
++            let fingerprint = format!("fp-{}", n % 50);
++            let properties = serde_json::json!({ "$exception_fingerprint": fingerprint });
++            queued("$exception", "d", properties).event
++        };
++        writer
++            .try_send_all((0..10_000).map(event).collect())
++            .unwrap();
++        rows(&db, "events", 10_000).await;
++        // As on the first start after the upgrade: five fill steps of 2,000 exceptions.
++        sql(&db, "DELETE FROM error_occurrences").await;
++        crate::errors::occurrences::check(&mut db.clone(), writer.occurrences())
++            .await
++            .unwrap();
++        assert!(!writer.occurrences().ready(uuid::Uuid::nil()));
++        let fill = tokio::spawn({
++            let writer = writer.clone();
++            async move { writer.fill_occurrences().await }
++        });
++        rows(&db, "backfills", 1).await;
++        let late = event(10_000);
++        let uuid = late.uuid;
++        writer.try_send_all(vec![late]).unwrap();
++        let filled = tokio::time::timeout(Duration::from_secs(120), fill).await;
++        assert_eq!(filled.expect("the fill never ended").unwrap(), Ok(10_001));
++        assert!(writer.occurrences().ready(uuid::Uuid::nil()));
++        assert_eq!(count(&db, "error_occurrences").await, 10_001);
++        let after = toasty::sql::query(
++            "SELECT CAST(count(*) AS INTEGER) FROM error_occurrences \
++             WHERE rowid > (SELECT rowid FROM error_occurrences WHERE uuid = ?1)",
++        )
++        .bind(uuid.as_bytes().to_vec())
++        .column_types([toasty::stmt::Type::I64])
++        .exec(&mut db.clone())
++        .await
++        .unwrap();
++        assert!(
++            !matches!(&after[0], toasty::stmt::Value::Record(record) if record.fields[0] == toasty::stmt::Value::I64(0)),
++            "the event waited for the whole fill"
+         );
+     }
+ 
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/src/main.rs tree/src/main.rs
+--- base/src/main.rs	2026-12-04 22:41:25
++++ tree/src/main.rs	2026-12-04 23:03:36
+@@ -95,10 +95,15 @@
+     }
+     let (events, writer) = EventWriter::start_spooled(db.clone(), QUEUE_CAPACITY, &spool)?;
+     oxtrail::web::check(&mut db.clone(), events.web()).await?;
++    oxtrail::errors::occurrences::check(&mut db.clone(), events.occurrences()).await?;
+     let fill = tokio::spawn({
+         let events = events.clone();
+         async move {
+-            let _ = tokio::join!(events.fill_web(), events.fill_definitions());
++            let _ = tokio::join!(
++                events.fill_web(),
++                events.fill_definitions(),
++                events.fill_occurrences()
++            );
+         }
+     });
+     let retention = retention::start(db.clone(), events.clone());
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/src/models.rs tree/src/models.rs
+--- base/src/models.rs	2026-12-04 22:41:25
++++ tree/src/models.rs	2026-12-04 23:58:52
+@@ -356,6 +356,41 @@
+     pub id: Option<uuid::Uuid>,
+ }
+ 
++pub use occurrence::ErrorOccurrence;
++
++#[allow(
++    clippy::too_many_arguments,
++    reason = "Toasty's lookup by a covering index takes each of its columns"
++)]
++mod occurrence {
++    /// A stored `$exception` event with an `$exception_fingerprint`, as the issue queries read it.
++    #[derive(Debug, toasty::Model)]
++    #[allow(
++        clippy::duplicated_attributes,
++        reason = "two indexes, not one attribute twice"
++    )]
++    #[key(project_id, uuid)]
++    #[index(project_id, timestamp_ms, fingerprint, distinct_id, session_id, uuid)]
++    #[index(project_id, fingerprint, timestamp_ms, uuid, distinct_id, session_id)]
++    pub struct ErrorOccurrence {
++        pub project_id: uuid::Uuid,
++
++        /// The event's uuid.
++        pub uuid: uuid::Uuid,
++
++        /// The event's time; Unix time in milliseconds.
++        pub timestamp_ms: i64,
++
++        /// The event's `$exception_fingerprint` as `json_extract` reads it; its issue is found through `error_fingerprints`.
++        pub fingerprint: String,
++
++        pub distinct_id: String,
++
++        /// The event's `$session_id` as `json_extract` reads it; unset when missing, null or empty.
++        pub session_id: Option<String>,
++    }
++}
++
+ /// The one user an issue is assigned to.
+ #[derive(Debug, toasty::Model)]
+ #[key(project_id, issue_id)]
+@@ -718,7 +753,11 @@
+     pub done: bool,
+ 
+     /// The `web` fill: every event up to this `events` rowid has its web rows; unset before the first.
++    /// The `occurrences` fill: the time of the last event done in `project_id`, with `after` its uuid.
+     pub mark: Option<i64>,
++
++    /// The `occurrences` fill: the project it is in; projects before it in key order are done.
++    pub project_id: Option<uuid::Uuid>,
+ }
+ 
+ /// A web session as its events describe it, kept by the writer as PostHog's `sessions` table is.
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/tests/errors.rs tree/tests/errors.rs
+--- base/tests/errors.rs	2026-12-04 22:41:25
++++ tree/tests/errors.rs	2026-12-05 01:07:14
+@@ -15,6 +15,7 @@
+ struct Setup {
+     app: Router,
+     db: toasty::Db,
++    events: EventWriter,
+     cookie: String,
+     project: String,
+     token: String,
+@@ -27,13 +28,14 @@
+     async fn new() -> Self {
+         let db = oxtrail::db::open("turso::memory:").await.unwrap();
+         let (events, _writer) = EventWriter::start(db.clone(), 1_000);
+-        let mut state = AppState::new(db.clone(), events);
++        let mut state = AppState::new(db.clone(), events.clone());
+         state.allow_registration = true;
+         let app = router(state);
+         let (cookie, user) = sign_up(&app, "ann@example.com").await;
+         let mut setup = Self {
+             app,
+             db,
++            events,
+             cookie,
+             project: String::new(),
+             token: String::new(),
+@@ -2279,4 +2281,417 @@
+     assert_eq!(fingerprints["count"], 1_001);
+     let issues = setup.issues(json!({})).await;
+     assert_eq!(issues[0]["aggregations"]["occurrences"], 1_001);
++}
++
++/// `[kind, body, status, answer]` of one issue query.
++async fn asked(setup: &Setup, kind: &str, body: Value) -> Value {
++    let (status, answer) = setup.query(kind, body.clone()).await;
++    json!([kind, body, status.as_u16(), answer])
++}
++
++/// Every answer of the three issue queries the dashboard and the MCP tools ask for: the list in each order, direction,
++/// filter and page, and each issue with its trend and sparkline and its events both ways, in two ranges.
++async fn every_answer(
++    setup: &Setup,
++    issues: &[String],
++    ann: &str,
++    edges: (i64, i64),
++) -> Vec<Value> {
++    let ranges = [
++        json!({ "date_from": "-1d" }),
++        json!({ "date_from": iso(edges.0), "date_to": iso(edges.1), "explicitDate": true }),
++    ];
++    let event = json!([{ "type": "event", "key": "$current_url", "operator": "icontains", "value": "shop" }]);
++    let person =
++        json!([{ "type": "person", "key": "email", "operator": "icontains", "value": "ann" }]);
++    let severity =
++        json!([{ "type": "error_tracking_issue", "key": "severity", "operator": "is_set" }]);
++    let mut lists = Vec::new();
++    for order in [
++        "occurrences",
++        "users",
++        "sessions",
++        "last_seen",
++        "first_seen",
++        "severity",
++    ] {
++        for direction in ["ASC", "DESC"] {
++            lists.push(
++                json!({ "orderBy": order, "orderDirection": direction, "volumeResolution": 4 }),
++            );
++        }
++    }
++    for filter in [
++        json!({ "library": ["posthog-node"] }),
++        json!({ "release": "1.0" }),
++        json!({ "fingerprint": ["fp-1", "fp-4"] }),
++        json!({ "url": "checkout" }),
++        json!({ "personId": ann }),
++        json!({ "user": "ann" }),
++        json!({ "filePath": "account.js" }),
++        json!({ "searchQuery": "cannot" }),
++        json!({ "filterGroup": event }),
++        json!({ "filterGroup": person }),
++        json!({ "filterGroup": severity }),
++        json!({ "assignee": { "type": "user", "id": setup.user } }),
++        json!({ "status": "resolved" }),
++        json!({ "limit": 1, "offset": 1 }),
++        json!({ "limit": 2, "offset": 2, "orderBy": "users" }),
++    ] {
++        for order in ["occurrences", "sessions"] {
++            let mut body = filter.clone();
++            body["orderBy"] = body.get("orderBy").cloned().unwrap_or(json!(order));
++            body["status"] = body.get("status").cloned().unwrap_or(json!("all"));
++            lists.push(body);
++        }
++    }
++    let mut answers = Vec::new();
++    for range in &ranges {
++        for body in &lists {
++            let mut body = body.clone();
++            body["dateRange"] = range.clone();
++            answers.push(asked(setup, "issues", body).await);
++        }
++        for id in issues {
++            let body = json!({ "issueId": id, "dateRange": range, "includeSparkline": true });
++            answers.push(asked(setup, "issue", body).await);
++            for page in [
++                json!({ "limit": 20 }),
++                json!({ "limit": 2, "offset": 1, "orderDirection": "ASC" }),
++                json!({ "limit": 20, "filterGroup": event }),
++                json!({ "limit": 20, "filterGroup": person }),
++            ] {
++                let mut body = page.clone();
++                body["issueId"] = json!(id);
++                body["dateRange"] = range.clone();
++                answers.push(asked(setup, "issue_events", body).await);
++            }
++        }
++    }
++    answers
++}
++
++/// `(project, uuid, at, fingerprint, distinct_id, session)` of every stored occurrence.
++async fn occurrence_rows(setup: &Setup) -> Vec<String> {
++    let rows = oxtrail::models::ErrorOccurrence::all()
++        .exec(&mut setup.db.clone())
++        .await
++        .unwrap();
++    let mut rows: Vec<String> = rows
++        .iter()
++        .map(|row| {
++            format!(
++                "{} {} {} {} {} {:?}",
++                row.project_id,
++                row.uuid,
++                row.timestamp_ms,
++                row.fingerprint,
++                row.distinct_id,
++                row.session_id
++            )
++        })
++        .collect();
++    rows.sort();
++    rows
++}
++
++/// A project's issue queries answer the same from its events while the occurrences fill has not passed it (before
++/// it starts and in the middle of the project) as from its occurrences, the writer's or the fill's.
++#[tokio::test]
++async fn the_issue_queries_answer_the_same_before_during_and_after_the_fill() {
++    let setup = Setup::new().await;
++    let ([i1, i2, i3, i4], ann, _) = listed_issues(&setup).await;
++    let now = now_ms();
++    let anonymous = exception_at(
++        "anon-7",
++        "fp-3",
++        now - 20 * MINUTE,
++        json!({ "$session_id": "" }),
++    );
++    let identify = json!({ "event": "$identify", "distinct_id": "ann",
++        "properties": { "$anon_distinct_id": "anon-7" } });
++    let numbered = exception_at(
++        "erin",
++        "fp-1",
++        now - 90 * MINUTE,
++        json!({ "$session_id": null }),
++    );
++    let edges = (now - 150 * MINUTE, now - 60 * MINUTE);
++    let first = exception_at("bob", "fp-1", edges.0, json!({ "$session_id": "s-edge" }));
++    let last = exception_at("bob", "fp-3", edges.1, json!({}));
++    setup
++        .send_events(vec![anonymous, numbered, identify, first, last], 5)
++        .await;
++    assert_eq!(setup.merge(&i1, json!([i2])).await.0, StatusCode::OK);
++    assert_eq!(setup.merge(&i3, json!([i4])).await.0, StatusCode::OK);
++    let body = json!({ "fingerprints": [{ "fingerprint": "fp-4" }] });
++    let (status, split) = setup
++        .send(Method::POST, &format!("issues/{i3}/split/"), body)
++        .await;
++    assert_eq!(status, StatusCode::OK, "{split}");
++    let parted = split["new_issue_ids"][0].as_str().unwrap().to_owned();
++    let body = json!({ "assignee": user(&setup.user) });
++    setup
++        .send(Method::PATCH, &format!("issues/{i3}/assign/"), body)
++        .await;
++    let issues = [i1, i3, parted];
++
++    let fill = setup.events.occurrences();
++    let project = uuid::Uuid::parse_str(
++        setup.issue(&issues[0]).await["project"]
++            .as_str()
++            .unwrap_or_default(),
++    )
++    .ok();
++    let written = occurrence_rows(&setup).await;
++    assert_eq!(written.len(), 15);
++    let from_occurrences = every_answer(&setup, &issues, &ann, edges).await;
++    assert_eq!(from_occurrences.len(), 2 * (42 + 3 * 5));
++    for answer in &from_occurrences {
++        assert_eq!(answer[2], 200, "{answer}");
++    }
++    let listed = |answer: &&Value| {
++        answer[0] == "issues"
++            && answer[3]["results"]
++                .as_array()
++                .is_some_and(|rows| !rows.is_empty())
++    };
++    let shown = from_occurrences.iter().filter(listed).count();
++    assert_eq!(shown, 72, "lists that show issues");
++
++    let mut db = setup.db.clone();
++    oxtrail::models::ErrorOccurrence::all()
++        .delete()
++        .exec(&mut db)
++        .await
++        .unwrap();
++    let empty = setup.issues(json!({ "status": "all" })).await;
++    assert!(
++        empty.is_empty(),
++        "a filled project reads its occurrences: {empty:?}"
++    );
++    oxtrail::models::Backfill::filter_by_name("occurrences")
++        .delete()
++        .exec(&mut db)
++        .await
++        .unwrap();
++    oxtrail::errors::occurrences::check(&mut db, fill)
++        .await
++        .unwrap();
++    assert!(project.is_none_or(|project| !fill.ready(project)));
++    assert_eq!(
++        every_answer(&setup, &issues, &ann, edges).await,
++        from_occurrences,
++        "before the fill"
++    );
++
++    let step = oxtrail::errors::occurrences::fill_step(&mut db, &mut None, fill)
++        .await
++        .unwrap();
++    assert_eq!(
++        step, None,
++        "the project's events are read; the fill is still in it"
++    );
++    assert_eq!(occurrence_rows(&setup).await, written);
++    assert_eq!(
++        every_answer(&setup, &issues, &ann, edges).await,
++        from_occurrences,
++        "in the project"
++    );
++
++    setup.events.fill_occurrences().await.unwrap();
++    assert_eq!(occurrence_rows(&setup).await, written);
++    assert_eq!(
++        every_answer(&setup, &issues, &ann, edges).await,
++        from_occurrences,
++        "after the fill"
++    );
++}
++
++/// A project's issue queries read its own occurrences: another project's issue is not found by its id, its
++/// fingerprint finds nothing, and a fingerprint both projects have counts each project's events alone.
++#[tokio::test]
++async fn a_project_reads_only_its_own_occurrences() {
++    let setup = Setup::new().await;
++    setup
++        .send_events(
++            vec![
++                exception("ann", "fp-shared", json!({})),
++                exception("bob", "fp-shared", json!({})),
++            ],
++            2,
++        )
++        .await;
++    let (other, token) = setup.other_project().await;
++    let theirs =
++        |distinct_id: &str, fingerprint: &str| exception(distinct_id, fingerprint, json!({}));
++    let body = json!({ "api_key": token, "batch": [theirs("cat", "fp-shared"), theirs("dan", "fp-shared"),
++        theirs("eve", "fp-shared"), theirs("cat", "fp-theirs")] });
++    let (status, _) = setup.call(Method::POST, "/batch/", Some(body), None).await;
++    assert_eq!(status, StatusCode::OK);
++    setup.stored(6).await;
++    let ours = setup.issue_of("fp-shared").await;
++    let (_, found) = setup
++        .call(
++            Method::GET,
++            &format!(
++                "/api/projects/{other}/error_tracking/fingerprints/resolve/?fingerprint=fp-shared"
++            ),
++            None,
++            None,
++        )
++        .await;
++    let their_issue = found["issue_id"].as_str().unwrap().to_owned();
++    assert_ne!(their_issue, ours);
++
++    let all = json!({ "status": "all", "dateRange": { "date_from": "-1d" } });
++    for order in ["occurrences", "users"] {
++        let mut body = all.clone();
++        body["orderBy"] = json!(order);
++        let (_, list) = setup.query("issues", body).await;
++        let rows: Vec<(&str, &Value)> = list["results"]
++            .as_array()
++            .unwrap()
++            .iter()
++            .map(|issue| (issue["id"].as_str().unwrap(), &issue["aggregations"]))
++            .collect();
++        assert_eq!(
++            rows,
++            [(
++                ours.as_str(),
++                &json!({ "occurrences": 2, "users": 2, "sessions": 2 })
++            )],
++            "{order}"
++        );
++    }
++    let mut body = all.clone();
++    body["fingerprint"] = json!(["fp-theirs"]);
++    assert_eq!(setup.query("issues", body).await.1["results"], json!([]));
++    let (_, issue) = setup
++        .query(
++            "issue",
++            json!({ "issueId": ours, "includeSparkline": true }),
++        )
++        .await;
++    assert_eq!(
++        issue["impact"],
++        json!({ "occurrences": 2, "users": 2, "sessions": 2 })
++    );
++    assert_eq!(
++        issue["sparkline"]
++            .as_array()
++            .unwrap()
++            .iter()
++            .filter_map(Value::as_i64)
++            .sum::<i64>(),
++        2
++    );
++    let (_, events) = setup
++        .query("issue_events", json!({ "issueId": ours, "limit": 20 }))
++        .await;
++    let people: Vec<&str> = events["results"]
++        .as_array()
++        .unwrap()
++        .iter()
++        .map(|event| event["distinct_id"].as_str().unwrap())
++        .collect();
++    assert_eq!(people.len(), 2);
++    assert!(
++        people.iter().all(|id| ["ann", "bob"].contains(id)),
++        "{people:?}"
++    );
++    for kind in ["issue", "issue_events"] {
++        let (status, _) = setup.query(kind, json!({ "issueId": their_issue })).await;
++        assert_eq!(status, StatusCode::NOT_FOUND, "{kind}");
++    }
++}
++
++/// Sends the project's issue queries to its events, as before the occurrences fill reaches it.
++async fn read_events(setup: &Setup) {
++    let mut db = setup.db.clone();
++    oxtrail::models::Backfill::filter_by_name("occurrences")
++        .delete()
++        .exec(&mut db)
++        .await
++        .unwrap();
++    oxtrail::errors::occurrences::check(&mut db, setup.events.occurrences())
++        .await
++        .unwrap();
++}
++
++/// At a merged issue's last millisecond its newest event is the lowest uuid of all its fingerprints, on both paths.
++#[tokio::test]
++async fn a_merged_issues_newest_event_is_its_lowest_uuid() {
++    let setup = Setup::new().await;
++    let at = now_ms() - HOUR;
++    let events = [
++        (0x31, at, "getCart", "the first fingerprint"),
++        (0x30, at, "getWishlist", "the lowest uuid"),
++    ];
++    exceptions(&setup, &events, json!({})).await;
++    let issues = setup.issues(json!({})).await;
++    let id = |library: &str| {
++        let issue = issues.iter().find(|issue| issue["library"] == library);
++        issue.unwrap()["id"].as_str().unwrap().to_owned()
++    };
++    let (cart, wishlist) = (id("the first fingerprint"), id("the lowest uuid"));
++    assert_eq!(
++        setup.merge(&cart, json!([wishlist])).await.0,
++        StatusCode::OK
++    );
++    for path in ["occurrences", "events"] {
++        if path == "events" {
++            read_events(&setup).await;
++        }
++        let listed = setup.issues(json!({})).await;
++        assert_eq!(listed.len(), 1, "{path}");
++        assert_eq!(listed[0]["library"], "the lowest uuid", "{path}");
++        let (_, issue) = setup.query("issue", json!({ "issueId": cart })).await;
++        assert_eq!(issue["library"], "the lowest uuid", "{path}");
++    }
++}
++
++/// Issues with equal keys are listed by their last sighting, newest first, in either direction and on both paths.
++#[tokio::test]
++async fn equal_keys_are_listed_by_last_sighting() {
++    let setup = Setup::new().await;
++    let now = now_ms();
++    let events = [
++        (0x10, now - 5 * HOUR, "getCart", "cart"),
++        (0x20, now - 5 * HOUR, "getWishlist", "wishlist"),
++    ];
++    exceptions(&setup, &events, json!({})).await;
++    let mut issues = setup.issues(json!({})).await;
++    issues.sort_by_key(|issue| issue["id"].as_str().unwrap().to_owned());
++    let [lower, higher] = [0, 1].map(|at| issues[at]["library"].as_str().unwrap().to_owned());
++    let function = |library: &str| {
++        if library == "cart" {
++            "getCart"
++        } else {
++            "getWishlist"
++        }
++    };
++    let later = [
++        (0x11, now - HOUR, function(&lower), lower.as_str()),
++        (0x21, now - 2 * HOUR, function(&higher), higher.as_str()),
++    ];
++    exceptions(&setup, &later, json!({})).await;
++    for path in ["occurrences", "events"] {
++        if path == "events" {
++            read_events(&setup).await;
++        }
++        for order in ["occurrences", "first_seen", "severity"] {
++            for direction in ["ASC", "DESC"] {
++                let body = json!({ "orderBy": order, "orderDirection": direction });
++                let listed: Vec<Value> = (setup.issues(body).await.iter())
++                    .map(|issue| issue["library"].clone())
++                    .collect();
++                assert_eq!(
++                    listed,
++                    [json!(lower), json!(higher)],
++                    "{path} {order} {direction}"
++                );
++            }
++        }
++    }
+ }
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/toasty/history.toml tree/toasty/history.toml
+--- base/toasty/history.toml	2026-12-04 22:41:25
++++ tree/toasty/history.toml	2026-12-04 23:43:54
+@@ -114,3 +114,8 @@
+ id = 4074143605212313915
+ name = "0022_symbol_index_size.sql"
+ snapshot_name = "0022_snapshot.toml"
++
++[[migrations]]
++id = 7499043303397741044
++name = "0023_error_occurrences.sql"
++snapshot_name = "0023_snapshot.toml"
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/toasty/migrations/0023_error_occurrences.sql tree/toasty/migrations/0023_error_occurrences.sql
+--- base/toasty/migrations/0023_error_occurrences.sql	1970-01-01 01:00:00
++++ tree/toasty/migrations/0023_error_occurrences.sql	2026-12-04 23:43:54
+@@ -0,0 +1,15 @@
++ALTER TABLE "backfills" ADD COLUMN "project_id" BLOB;
++-- #[toasty::breakpoint]
++CREATE TABLE "error_occurrences" (
++    "project_id" BLOB NOT NULL,
++    "uuid" BLOB NOT NULL,
++    "timestamp_ms" INTEGER NOT NULL,
++    "fingerprint" TEXT NOT NULL,
++    "distinct_id" TEXT NOT NULL,
++    "session_id" TEXT,
++    PRIMARY KEY ("project_id", "uuid")
++);
++-- #[toasty::breakpoint]
++CREATE INDEX "index_error_occurrences_by_project_id_and_timestamp_ms_and_fingerprint_and_distinct_id_and_session_id_and_uuid" ON "error_occurrences" ("project_id", "timestamp_ms", "fingerprint", "distinct_id", "session_id", "uuid");
++-- #[toasty::breakpoint]
++CREATE INDEX "index_error_occurrences_by_project_id_and_fingerprint_and_timestamp_ms_and_uuid_and_distinct_id_and_session_id" ON "error_occurrences" ("project_id", "fingerprint", "timestamp_ms", "uuid", "distinct_id", "session_id");
+diff -ruN -x target -x node_modules -x dist -x build -x .build -x .gradle -x .dart_tool -x test-results -x local.properties -x .tanstack -x .kotlin -x .flutter-plugins-dependencies -x GeneratedPluginRegistrant.java -x playwright-report -x .DS_Store base/toasty/snapshots/0023_snapshot.toml tree/toasty/snapshots/0023_snapshot.toml
+--- base/toasty/snapshots/0023_snapshot.toml	1970-01-01 01:00:00
++++ tree/toasty/snapshots/0023_snapshot.toml	2026-12-04 23:43:54
+@@ -0,0 +1,2817 @@
++version = 1
++
++[schema]
++
++[[schema.tables]]
++id = 0
++name = "backfills"
++primary_key = { columns = [{ table = 0, index = 0 }], index = { table = 0, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 0, index = 0 }
++name = "name"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 0, index = 1 }
++name = "after"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 0, index = 2 }
++name = "done"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 0, index = 3 }
++name = "mark"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 0, index = 4 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 0, index = 0 }
++name = "index_backfills_by_name"
++on = 0
++columns = [{ column = { table = 0, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables]]
++id = 1
++name = "dashboards"
++primary_key = { columns = [{ table = 1, index = 0 }], index = { table = 1, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 1, index = 0 }
++name = "id"
++ty = "I64"
++storage_ty = { Integer = 8 }
++auto_increment = true
++
++[[schema.tables.columns]]
++id = { table = 1, index = 1 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 1, index = 2 }
++name = "name"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 1, index = 3 }
++name = "description"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 1, index = 4 }
++name = "pinned"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 1, index = 5 }
++name = "tags"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 1, index = 6 }
++name = "filters"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 1, index = 7 }
++name = "deleted"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 1, index = 8 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 1, index = 9 }
++name = "created_by"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 1, index = 0 }
++name = "index_dashboards_by_id"
++on = 1
++columns = [{ column = { table = 1, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 1, index = 1 }
++name = "index_dashboards_by_project_id"
++on = 1
++columns = [{ column = { table = 1, index = 1 }, op = "Eq", scope = "Partition" }]
++
++[[schema.tables]]
++id = 2
++name = "dashboard_tiles"
++primary_key = { columns = [{ table = 2, index = 0 }], index = { table = 2, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 2, index = 0 }
++name = "id"
++ty = "I64"
++storage_ty = { Integer = 8 }
++auto_increment = true
++
++[[schema.tables.columns]]
++id = { table = 2, index = 1 }
++name = "dashboard_id"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 2, index = 2 }
++name = "insight_id"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 2, index = 3 }
++name = "text"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 2, index = 4 }
++name = "layouts"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 2, index = 5 }
++name = "color"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 2, index = 6 }
++name = "deleted"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.indices]]
++id = { table = 2, index = 0 }
++name = "index_dashboard_tiles_by_id"
++on = 2
++columns = [{ column = { table = 2, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 2, index = 1 }
++name = "index_dashboard_tiles_by_dashboard_id"
++on = 2
++columns = [{ column = { table = 2, index = 1 }, op = "Eq", scope = "Partition" }]
++
++[[schema.tables.indices]]
++id = { table = 2, index = 2 }
++name = "index_dashboard_tiles_by_insight_id"
++on = 2
++columns = [{ column = { table = 2, index = 2 }, op = "Eq", scope = "Partition" }]
++
++[[schema.tables]]
++id = 3
++name = "error_fingerprints"
++primary_key = { columns = [{ table = 3, index = 0 }, { table = 3, index = 1 }], index = { table = 3, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 3, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 3, index = 1 }
++name = "fingerprint"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 3, index = 2 }
++name = "issue_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 3, index = 3 }
++name = "first_seen_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 3, index = 4 }
++name = "id"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 3, index = 0 }
++name = "index_error_fingerprints_by_project_id_and_fingerprint"
++on = 3
++columns = [{ column = { table = 3, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 3, index = 1 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 3, index = 1 }
++name = "index_error_fingerprints_by_project_id_and_issue_id"
++on = 3
++columns = [{ column = { table = 3, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 3, index = 2 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables.indices]]
++id = { table = 3, index = 2 }
++name = "index_error_fingerprints_by_project_id_and_first_seen_ms"
++on = 3
++columns = [{ column = { table = 3, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 3, index = 3 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables.indices]]
++id = { table = 3, index = 3 }
++name = "index_error_fingerprints_by_project_id_and_id"
++on = 3
++columns = [{ column = { table = 3, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 3, index = 4 }, op = "Eq", scope = "Local" }]
++unique = true
++
++[[schema.tables]]
++id = 4
++name = "error_issues"
++primary_key = { columns = [{ table = 4, index = 0 }], index = { table = 4, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 4, index = 0 }
++name = "id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 4, index = 1 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 4, index = 2 }
++name = "name"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 4, index = 3 }
++name = "description"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 4, index = 4 }
++name = "status"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 4, index = 5 }
++name = "severity"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 4, index = 6 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 4, index = 7 }
++name = "resolved_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 4, index = 8 }
++name = "resolved_until"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 4, index = 9 }
++name = "latest_release_id"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 4, index = 10 }
++name = "latest_release_created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 4, index = 11 }
++name = "first_seen_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 4, index = 0 }
++name = "index_error_issues_by_id"
++on = 4
++columns = [{ column = { table = 4, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 4, index = 1 }
++name = "index_error_issues_by_project_id_and_created_at_ms_and_id"
++on = 4
++columns = [{ column = { table = 4, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 4, index = 6 }, op = "Eq", scope = "Local" }, { column = { table = 4, index = 0 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables]]
++id = 5
++name = "error_issue_assignments"
++primary_key = { columns = [{ table = 5, index = 0 }, { table = 5, index = 1 }], index = { table = 5, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 5, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 5, index = 1 }
++name = "issue_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 5, index = 2 }
++name = "user_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 5, index = 3 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.indices]]
++id = { table = 5, index = 0 }
++name = "index_error_issue_assignments_by_project_id_and_issue_id"
++on = 5
++columns = [{ column = { table = 5, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 5, index = 1 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 5, index = 1 }
++name = "index_error_issue_assignments_by_project_id_and_user_id"
++on = 5
++columns = [{ column = { table = 5, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 5, index = 2 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables]]
++id = 6
++name = "error_occurrences"
++primary_key = { columns = [{ table = 6, index = 0 }, { table = 6, index = 1 }], index = { table = 6, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 6, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 6, index = 1 }
++name = "uuid"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 6, index = 2 }
++name = "timestamp_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 6, index = 3 }
++name = "fingerprint"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 6, index = 4 }
++name = "distinct_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 6, index = 5 }
++name = "session_id"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 6, index = 0 }
++name = "index_error_occurrences_by_project_id_and_uuid"
++on = 6
++columns = [{ column = { table = 6, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 6, index = 1 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 6, index = 1 }
++name = "index_error_occurrences_by_project_id_and_timestamp_ms_and_fingerprint_and_distinct_id_and_session_id_and_uuid"
++on = 6
++columns = [{ column = { table = 6, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 6, index = 2 }, op = "Eq", scope = "Local" }, { column = { table = 6, index = 3 }, op = "Eq", scope = "Local" }, { column = { table = 6, index = 4 }, op = "Eq", scope = "Local" }, { column = { table = 6, index = 5 }, op = "Eq", scope = "Local" }, { column = { table = 6, index = 1 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables.indices]]
++id = { table = 6, index = 2 }
++name = "index_error_occurrences_by_project_id_and_fingerprint_and_timestamp_ms_and_uuid_and_distinct_id_and_session_id"
++on = 6
++columns = [{ column = { table = 6, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 6, index = 3 }, op = "Eq", scope = "Local" }, { column = { table = 6, index = 2 }, op = "Eq", scope = "Local" }, { column = { table = 6, index = 1 }, op = "Eq", scope = "Local" }, { column = { table = 6, index = 4 }, op = "Eq", scope = "Local" }, { column = { table = 6, index = 5 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables]]
++id = 7
++name = "error_releases"
++primary_key = { columns = [{ table = 7, index = 0 }], index = { table = 7, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 7, index = 0 }
++name = "id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 7, index = 1 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 7, index = 2 }
++name = "hash_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 7, index = 3 }
++name = "version"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 7, index = 4 }
++name = "name"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 7, index = 5 }
++name = "metadata"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 7, index = 6 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.indices]]
++id = { table = 7, index = 0 }
++name = "index_error_releases_by_id"
++on = 7
++columns = [{ column = { table = 7, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 7, index = 1 }
++name = "index_error_releases_by_project_id_and_hash_id"
++on = 7
++columns = [{ column = { table = 7, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 7, index = 2 }, op = "Eq", scope = "Local" }]
++unique = true
++
++[[schema.tables]]
++id = 8
++name = "error_stack_frames"
++primary_key = { columns = [{ table = 8, index = 0 }, { table = 8, index = 1 }], index = { table = 8, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 8, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 8, index = 1 }
++name = "raw_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 8, index = 2 }
++name = "symbol_set_id"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 8, index = 3 }
++name = "contents"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 8, index = 4 }
++name = "resolved"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 8, index = 5 }
++name = "context"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 8, index = 6 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.indices]]
++id = { table = 8, index = 0 }
++name = "index_error_stack_frames_by_project_id_and_raw_id"
++on = 8
++columns = [{ column = { table = 8, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 8, index = 1 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 8, index = 1 }
++name = "index_error_stack_frames_by_symbol_set_id"
++on = 8
++columns = [{ column = { table = 8, index = 2 }, op = "Eq", scope = "Partition" }]
++
++[[schema.tables]]
++id = 9
++name = "error_symbol_sets"
++primary_key = { columns = [{ table = 9, index = 0 }], index = { table = 9, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 9, index = 0 }
++name = "id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 9, index = 1 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 9, index = 2 }
++name = "reference"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 9, index = 3 }
++name = "release_id"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 9, index = 4 }
++name = "content_hash"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 9, index = 5 }
++name = "size"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 9, index = 6 }
++name = "uploaded_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 9, index = 7 }
++name = "upload_length"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 9, index = 8 }
++name = "upload_token_hash"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 9, index = 9 }
++name = "upload_expires_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 9, index = 10 }
++name = "failure_reason"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 9, index = 11 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 9, index = 12 }
++name = "last_used_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 9, index = 13 }
++name = "index_size"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 9, index = 0 }
++name = "index_error_symbol_sets_by_id"
++on = 9
++columns = [{ column = { table = 9, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 9, index = 1 }
++name = "index_error_symbol_sets_by_project_id_and_reference"
++on = 9
++columns = [{ column = { table = 9, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 9, index = 2 }, op = "Eq", scope = "Local" }]
++unique = true
++
++[[schema.tables.indices]]
++id = { table = 9, index = 2 }
++name = "index_error_symbol_sets_by_release_id"
++on = 9
++columns = [{ column = { table = 9, index = 3 }, op = "Eq", scope = "Partition" }]
++
++[[schema.tables]]
++id = 10
++name = "events"
++primary_key = { columns = [{ table = 10, index = 0 }], index = { table = 10, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 10, index = 0 }
++name = "uuid"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 10, index = 1 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 10, index = 2 }
++name = "event"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 10, index = 3 }
++name = "distinct_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 10, index = 4 }
++name = "timestamp_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 10, index = 5 }
++name = "received_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 10, index = 6 }
++name = "properties"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 10, index = 7 }
++name = "ip"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 10, index = 0 }
++name = "index_events_by_uuid"
++on = 10
++columns = [{ column = { table = 10, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 10, index = 1 }
++name = "index_events_by_project_id_and_timestamp_ms_and_uuid"
++on = 10
++columns = [{ column = { table = 10, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 10, index = 4 }, op = "Eq", scope = "Local" }, { column = { table = 10, index = 0 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables.indices]]
++id = { table = 10, index = 2 }
++name = "index_events_by_project_id_and_event_and_timestamp_ms_and_uuid_and_distinct_id"
++on = 10
++columns = [{ column = { table = 10, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 10, index = 2 }, op = "Eq", scope = "Local" }, { column = { table = 10, index = 4 }, op = "Eq", scope = "Local" }, { column = { table = 10, index = 0 }, op = "Eq", scope = "Local" }, { column = { table = 10, index = 3 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables.indices]]
++id = { table = 10, index = 3 }
++name = "index_events_by_project_id_and_distinct_id_and_timestamp_ms_and_uuid"
++on = 10
++columns = [{ column = { table = 10, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 10, index = 3 }, op = "Eq", scope = "Local" }, { column = { table = 10, index = 4 }, op = "Eq", scope = "Local" }, { column = { table = 10, index = 0 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables]]
++id = 11
++name = "event_definitions"
++primary_key = { columns = [{ table = 11, index = 0 }], index = { table = 11, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 11, index = 0 }
++name = "id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 11, index = 1 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 11, index = 2 }
++name = "name"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 11, index = 3 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 11, index = 4 }
++name = "last_seen_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 11, index = 5 }
++name = "description"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 11, index = 6 }
++name = "tags"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 11, index = 7 }
++name = "verified"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 11, index = 8 }
++name = "verified_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 11, index = 9 }
++name = "verified_by"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 11, index = 10 }
++name = "hidden"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 11, index = 11 }
++name = "updated_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 11, index = 12 }
++name = "updated_by"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 11, index = 0 }
++name = "index_event_definitions_by_id"
++on = 11
++columns = [{ column = { table = 11, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 11, index = 1 }
++name = "index_event_definitions_by_project_id"
++on = 11
++columns = [{ column = { table = 11, index = 1 }, op = "Eq", scope = "Partition" }]
++
++[[schema.tables]]
++id = 12
++name = "event_properties"
++primary_key = { columns = [{ table = 12, index = 0 }, { table = 12, index = 1 }, { table = 12, index = 2 }], index = { table = 12, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 12, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 12, index = 1 }
++name = "event"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 12, index = 2 }
++name = "property"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.indices]]
++id = { table = 12, index = 0 }
++name = "index_event_properties_by_project_id_and_event_and_property"
++on = 12
++columns = [{ column = { table = 12, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 12, index = 1 }, op = "Eq", scope = "Local" }, { column = { table = 12, index = 2 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables]]
++id = 13
++name = "feature_flags"
++primary_key = { columns = [{ table = 13, index = 0 }], index = { table = 13, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 13, index = 0 }
++name = "id"
++ty = "I64"
++storage_ty = { Integer = 8 }
++auto_increment = true
++
++[[schema.tables.columns]]
++id = { table = 13, index = 1 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 13, index = 2 }
++name = "key"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 13, index = 3 }
++name = "name"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 13, index = 4 }
++name = "filters"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 13, index = 5 }
++name = "active"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 13, index = 6 }
++name = "deleted"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 13, index = 7 }
++name = "archived"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 13, index = 8 }
++name = "version"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 13, index = 9 }
++name = "ensure_experience_continuity"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 13, index = 10 }
++name = "is_remote_configuration"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 13, index = 11 }
++name = "evaluation_runtime"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 13, index = 12 }
++name = "bucketing_identifier"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 13, index = 13 }
++name = "tags"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 13, index = 14 }
++name = "evaluation_contexts"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 13, index = 15 }
++name = "creation_context"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 13, index = 16 }
++name = "created_by"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 13, index = 17 }
++name = "last_modified_by"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 13, index = 18 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 13, index = 19 }
++name = "updated_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 13, index = 20 }
++name = "weight"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 13, index = 0 }
++name = "index_feature_flags_by_id"
++on = 13
++columns = [{ column = { table = 13, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 13, index = 1 }
++name = "index_feature_flags_by_project_id_and_key"
++on = 13
++columns = [{ column = { table = 13, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 13, index = 2 }, op = "Eq", scope = "Local" }]
++unique = true
++
++[[schema.tables]]
++id = 14
++name = "flag_hash_key_overrides"
++primary_key = { columns = [{ table = 14, index = 0 }, { table = 14, index = 1 }, { table = 14, index = 2 }], index = { table = 14, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 14, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 14, index = 1 }
++name = "person_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 14, index = 2 }
++name = "feature_flag_key"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 14, index = 3 }
++name = "hash_key"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.indices]]
++id = { table = 14, index = 0 }
++name = "index_flag_hash_key_overrides_by_project_id_and_person_id_and_feature_flag_key"
++on = 14
++columns = [{ column = { table = 14, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 14, index = 1 }, op = "Eq", scope = "Local" }, { column = { table = 14, index = 2 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables]]
++id = 15
++name = "groups"
++primary_key = { columns = [{ table = 15, index = 0 }, { table = 15, index = 1 }, { table = 15, index = 2 }], index = { table = 15, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 15, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 15, index = 1 }
++name = "group_type_index"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 15, index = 2 }
++name = "group_key"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 15, index = 3 }
++name = "properties"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 15, index = 4 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.indices]]
++id = { table = 15, index = 0 }
++name = "index_groups_by_project_id_and_group_type_index_and_group_key"
++on = 15
++columns = [{ column = { table = 15, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 15, index = 1 }, op = "Eq", scope = "Local" }, { column = { table = 15, index = 2 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 15, index = 1 }
++name = "index_groups_by_project_id_and_group_type_index_and_created_at_ms"
++on = 15
++columns = [{ column = { table = 15, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 15, index = 1 }, op = "Eq", scope = "Local" }, { column = { table = 15, index = 4 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables]]
++id = 16
++name = "group_types"
++primary_key = { columns = [{ table = 16, index = 0 }, { table = 16, index = 1 }], index = { table = 16, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 16, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 16, index = 1 }
++name = "group_type_index"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 16, index = 2 }
++name = "group_type"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 16, index = 3 }
++name = "name_singular"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 16, index = 4 }
++name = "name_plural"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 16, index = 5 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.indices]]
++id = { table = 16, index = 0 }
++name = "index_group_types_by_project_id_and_group_type_index"
++on = 16
++columns = [{ column = { table = 16, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 16, index = 1 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables]]
++id = 17
++name = "insights"
++primary_key = { columns = [{ table = 17, index = 0 }], index = { table = 17, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 17, index = 0 }
++name = "id"
++ty = "I64"
++storage_ty = { Integer = 8 }
++auto_increment = true
++
++[[schema.tables.columns]]
++id = { table = 17, index = 1 }
++name = "short_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 17, index = 2 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 17, index = 3 }
++name = "name"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 17, index = 4 }
++name = "derived_name"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 17, index = 5 }
++name = "description"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 17, index = 6 }
++name = "query"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 17, index = 7 }
++name = "tags"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 17, index = 8 }
++name = "favorited"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 17, index = 9 }
++name = "saved"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 17, index = 10 }
++name = "deleted"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 17, index = 11 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 17, index = 12 }
++name = "created_by"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 17, index = 13 }
++name = "last_modified_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 17, index = 14 }
++name = "last_modified_by"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 17, index = 0 }
++name = "index_insights_by_id"
++on = 17
++columns = [{ column = { table = 17, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 17, index = 1 }
++name = "index_insights_by_project_id_and_last_modified_at_ms"
++on = 17
++columns = [{ column = { table = 17, index = 2 }, op = "Eq", scope = "Partition" }, { column = { table = 17, index = 13 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables.indices]]
++id = { table = 17, index = 2 }
++name = "index_insights_by_short_id"
++on = 17
++columns = [{ column = { table = 17, index = 1 }, op = "Eq", scope = "Partition" }]
++unique = true
++
++[[schema.tables]]
++id = 18
++name = "invitations"
++primary_key = { columns = [{ table = 18, index = 0 }], index = { table = 18, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 18, index = 0 }
++name = "id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 18, index = 1 }
++name = "token_hash"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 18, index = 2 }
++name = "email"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 18, index = 3 }
++name = "invited_by"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 18, index = 4 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 18, index = 5 }
++name = "expires_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.indices]]
++id = { table = 18, index = 0 }
++name = "index_invitations_by_id"
++on = 18
++columns = [{ column = { table = 18, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 18, index = 1 }
++name = "index_invitations_by_token_hash"
++on = 18
++columns = [{ column = { table = 18, index = 1 }, op = "Eq", scope = "Partition" }]
++unique = true
++
++[[schema.tables]]
++id = 19
++name = "log_records"
++primary_key = { columns = [{ table = 19, index = 0 }], index = { table = 19, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 19, index = 0 }
++name = "uuid"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 19, index = 1 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 19, index = 2 }
++name = "timestamp_us"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 19, index = 3 }
++name = "observed_us"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 19, index = 4 }
++name = "body"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 19, index = 5 }
++name = "severity_text"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 19, index = 6 }
++name = "severity_number"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 19, index = 7 }
++name = "service_name"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 19, index = 8 }
++name = "attributes"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 19, index = 9 }
++name = "resource_attributes"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 19, index = 10 }
++name = "resource_fingerprint"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 19, index = 11 }
++name = "instrumentation_scope"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 19, index = 12 }
++name = "event_name"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 19, index = 13 }
++name = "trace_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 19, index = 14 }
++name = "span_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.indices]]
++id = { table = 19, index = 0 }
++name = "index_log_records_by_uuid"
++on = 19
++columns = [{ column = { table = 19, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 19, index = 1 }
++name = "index_log_records_by_project_id_and_timestamp_us_and_uuid_and_severity_text_and_service_name"
++on = 19
++columns = [{ column = { table = 19, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 19, index = 2 }, op = "Eq", scope = "Local" }, { column = { table = 19, index = 0 }, op = "Eq", scope = "Local" }, { column = { table = 19, index = 5 }, op = "Eq", scope = "Local" }, { column = { table = 19, index = 7 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables]]
++id = 20
++name = "log_resources"
++primary_key = { columns = [{ table = 20, index = 0 }, { table = 20, index = 1 }], index = { table = 20, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 20, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 20, index = 1 }
++name = "fingerprint"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 20, index = 2 }
++name = "attributes"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 20, index = 3 }
++name = "last_seen_us"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.indices]]
++id = { table = 20, index = 0 }
++name = "index_log_resources_by_project_id_and_fingerprint"
++on = 20
++columns = [{ column = { table = 20, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 20, index = 1 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables]]
++id = 21
++name = "people"
++primary_key = { columns = [{ table = 21, index = 0 }], index = { table = 21, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 21, index = 0 }
++name = "id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 21, index = 1 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 21, index = 2 }
++name = "properties"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 21, index = 3 }
++name = "is_identified"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 21, index = 4 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.indices]]
++id = { table = 21, index = 0 }
++name = "index_people_by_id"
++on = 21
++columns = [{ column = { table = 21, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 21, index = 1 }
++name = "index_people_by_project_id_and_created_at_ms"
++on = 21
++columns = [{ column = { table = 21, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 21, index = 4 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables]]
++id = 22
++name = "person_distinct_ids"
++primary_key = { columns = [{ table = 22, index = 0 }, { table = 22, index = 1 }], index = { table = 22, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 22, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 22, index = 1 }
++name = "distinct_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 22, index = 2 }
++name = "person_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.indices]]
++id = { table = 22, index = 0 }
++name = "index_person_distinct_ids_by_project_id_and_distinct_id"
++on = 22
++columns = [{ column = { table = 22, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 22, index = 1 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 22, index = 1 }
++name = "index_person_distinct_ids_by_person_id"
++on = 22
++columns = [{ column = { table = 22, index = 2 }, op = "Eq", scope = "Partition" }]
++
++[[schema.tables]]
++id = 23
++name = "personal_api_keys"
++primary_key = { columns = [{ table = 23, index = 0 }], index = { table = 23, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 23, index = 0 }
++name = "id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 23, index = 1 }
++name = "user_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 23, index = 2 }
++name = "label"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 23, index = 3 }
++name = "key_hash"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 23, index = 4 }
++name = "last_four"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 23, index = 5 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 23, index = 6 }
++name = "last_used_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 23, index = 0 }
++name = "index_personal_api_keys_by_id"
++on = 23
++columns = [{ column = { table = 23, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 23, index = 1 }
++name = "index_personal_api_keys_by_user_id"
++on = 23
++columns = [{ column = { table = 23, index = 1 }, op = "Eq", scope = "Partition" }]
++
++[[schema.tables.indices]]
++id = { table = 23, index = 2 }
++name = "index_personal_api_keys_by_key_hash"
++on = 23
++columns = [{ column = { table = 23, index = 3 }, op = "Eq", scope = "Partition" }]
++unique = true
++
++[[schema.tables]]
++id = 24
++name = "projects"
++primary_key = { columns = [{ table = 24, index = 0 }], index = { table = 24, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 24, index = 0 }
++name = "id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 24, index = 1 }
++name = "name"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 24, index = 2 }
++name = "api_token"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 24, index = 3 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 24, index = 4 }
++name = "sentry_number"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 24, index = 5 }
++name = "session_recording_opt_in"
++ty = "Bool"
++storage_ty = "Boolean"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 24, index = 6 }
++name = "capture_console_log_opt_in"
++ty = "Bool"
++storage_ty = "Boolean"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 24, index = 7 }
++name = "session_recording_retention_period"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 24, index = 8 }
++name = "logs_retention_days"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 24, index = 9 }
++name = "autocapture_web_vitals_opt_in"
++ty = "Bool"
++storage_ty = "Boolean"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 24, index = 10 }
++name = "autocapture_web_vitals_allowed_metrics"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 24, index = 11 }
++name = "surveys_opt_in"
++ty = "Bool"
++storage_ty = "Boolean"
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 24, index = 0 }
++name = "index_projects_by_id"
++on = 24
++columns = [{ column = { table = 24, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 24, index = 1 }
++name = "index_projects_by_api_token"
++on = 24
++columns = [{ column = { table = 24, index = 2 }, op = "Eq", scope = "Partition" }]
++unique = true
++
++[[schema.tables.indices]]
++id = { table = 24, index = 2 }
++name = "index_projects_by_sentry_number"
++on = 24
++columns = [{ column = { table = 24, index = 4 }, op = "Eq", scope = "Partition" }]
++unique = true
++
++[[schema.tables]]
++id = 25
++name = "property_definitions"
++primary_key = { columns = [{ table = 25, index = 0 }], index = { table = 25, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 25, index = 0 }
++name = "id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 25, index = 1 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 25, index = 2 }
++name = "kind"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 25, index = 3 }
++name = "name"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 25, index = 4 }
++name = "property_type"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 25, index = 5 }
++name = "description"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 25, index = 6 }
++name = "tags"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 25, index = 7 }
++name = "verified"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 25, index = 8 }
++name = "verified_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 25, index = 9 }
++name = "verified_by"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 25, index = 10 }
++name = "hidden"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 25, index = 11 }
++name = "updated_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 25, index = 12 }
++name = "updated_by"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 25, index = 13 }
++name = "group_type_index"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 25, index = 0 }
++name = "index_property_definitions_by_id"
++on = 25
++columns = [{ column = { table = 25, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 25, index = 1 }
++name = "index_property_definitions_by_project_id_and_kind"
++on = 25
++columns = [{ column = { table = 25, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 25, index = 2 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables]]
++id = 26
++name = "recordings"
++primary_key = { columns = [{ table = 26, index = 0 }, { table = 26, index = 1 }], index = { table = 26, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 26, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 26, index = 1 }
++name = "session_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 26, index = 2 }
++name = "distinct_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 26, index = 3 }
++name = "start_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 26, index = 4 }
++name = "end_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 26, index = 5 }
++name = "first_url"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 26, index = 6 }
++name = "click_count"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 26, index = 7 }
++name = "keypress_count"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 26, index = 8 }
++name = "mouse_activity_count"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 26, index = 9 }
++name = "active_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 26, index = 10 }
++name = "console_log_count"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 26, index = 11 }
++name = "console_warn_count"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 26, index = 12 }
++name = "console_error_count"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 26, index = 13 }
++name = "size"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 26, index = 14 }
++name = "event_count"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 26, index = 15 }
++name = "message_count"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 26, index = 16 }
++name = "snapshot_source"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 26, index = 17 }
++name = "snapshot_library"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 26, index = 18 }
++name = "received_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 26, index = 19 }
++name = "retention_period_days"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 26, index = 0 }
++name = "index_recordings_by_project_id_and_session_id"
++on = 26
++columns = [{ column = { table = 26, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 26, index = 1 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 26, index = 1 }
++name = "index_recordings_by_project_id_and_start_ms"
++on = 26
++columns = [{ column = { table = 26, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 26, index = 3 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables]]
++id = 27
++name = "recording_blocks"
++primary_key = { columns = [{ table = 27, index = 0 }], index = { table = 27, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 27, index = 0 }
++name = "id"
++ty = "I64"
++storage_ty = { Integer = 8 }
++auto_increment = true
++
++[[schema.tables.columns]]
++id = { table = 27, index = 1 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 27, index = 2 }
++name = "session_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 27, index = 3 }
++name = "first_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 27, index = 4 }
++name = "last_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 27, index = 5 }
++name = "data"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.indices]]
++id = { table = 27, index = 0 }
++name = "index_recording_blocks_by_id"
++on = 27
++columns = [{ column = { table = 27, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 27, index = 1 }
++name = "index_recording_blocks_by_project_id_and_session_id"
++on = 27
++columns = [{ column = { table = 27, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 27, index = 2 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables]]
++id = 28
++name = "recording_console_logs"
++primary_key = { columns = [{ table = 28, index = 0 }], index = { table = 28, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 28, index = 0 }
++name = "id"
++ty = "I64"
++storage_ty = { Integer = 8 }
++auto_increment = true
++
++[[schema.tables.columns]]
++id = { table = 28, index = 1 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 28, index = 2 }
++name = "session_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 28, index = 3 }
++name = "timestamp_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 28, index = 4 }
++name = "level"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 28, index = 5 }
++name = "message"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.indices]]
++id = { table = 28, index = 0 }
++name = "index_recording_console_logs_by_id"
++on = 28
++columns = [{ column = { table = 28, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 28, index = 1 }
++name = "index_recording_console_logs_by_project_id_and_session_id"
++on = 28
++columns = [{ column = { table = 28, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 28, index = 2 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables.indices]]
++id = { table = 28, index = 2 }
++name = "index_recording_console_logs_by_project_id_and_timestamp_ms"
++on = 28
++columns = [{ column = { table = 28, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 28, index = 3 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables]]
++id = 29
++name = "recording_views"
++primary_key = { columns = [{ table = 29, index = 0 }, { table = 29, index = 1 }, { table = 29, index = 2 }], index = { table = 29, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 29, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 29, index = 1 }
++name = "session_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 29, index = 2 }
++name = "user_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.indices]]
++id = { table = 29, index = 0 }
++name = "index_recording_views_by_project_id_and_session_id_and_user_id"
++on = 29
++columns = [{ column = { table = 29, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 29, index = 1 }, op = "Eq", scope = "Local" }, { column = { table = 29, index = 2 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables]]
++id = 30
++name = "sessions"
++primary_key = { columns = [{ table = 30, index = 0 }], index = { table = 30, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 30, index = 0 }
++name = "token_hash"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 30, index = 1 }
++name = "user_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 30, index = 2 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 30, index = 3 }
++name = "last_seen_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.indices]]
++id = { table = 30, index = 0 }
++name = "index_sessions_by_token_hash"
++on = 30
++columns = [{ column = { table = 30, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 30, index = 1 }
++name = "index_sessions_by_user_id"
++on = 30
++columns = [{ column = { table = 30, index = 1 }, op = "Eq", scope = "Partition" }]
++
++[[schema.tables]]
++id = 31
++name = "surveys"
++primary_key = { columns = [{ table = 31, index = 0 }, { table = 31, index = 1 }], index = { table = 31, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 31, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 31, index = 1 }
++name = "id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 31, index = 2 }
++name = "name"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 31, index = 3 }
++name = "description"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 31, index = 4 }
++name = "type"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 31, index = 5 }
++name = "questions"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 31, index = 6 }
++name = "conditions"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 31, index = 7 }
++name = "appearance"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 31, index = 8 }
++name = "schedule"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 31, index = 9 }
++name = "start_date_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 31, index = 10 }
++name = "end_date_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 31, index = 11 }
++name = "archived"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 31, index = 12 }
++name = "responses_limit"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 31, index = 13 }
++name = "enable_partial_responses"
++ty = "Bool"
++storage_ty = "Boolean"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 31, index = 14 }
++name = "translations"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 31, index = 15 }
++name = "base_language"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 31, index = 16 }
++name = "created_by"
++ty = "Bytes"
++storage_ty = "Blob"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 31, index = 17 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 31, index = 18 }
++name = "updated_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.indices]]
++id = { table = 31, index = 0 }
++name = "index_surveys_by_project_id_and_id"
++on = 31
++columns = [{ column = { table = 31, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 31, index = 1 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 31, index = 1 }
++name = "index_surveys_by_project_id_and_name"
++on = 31
++columns = [{ column = { table = 31, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 31, index = 2 }, op = "Eq", scope = "Local" }]
++unique = true
++
++[[schema.tables.indices]]
++id = { table = 31, index = 2 }
++name = "index_surveys_by_project_id_and_created_at_ms"
++on = 31
++columns = [{ column = { table = 31, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 31, index = 17 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables]]
++id = 32
++name = "survey_events"
++primary_key = { columns = [{ table = 32, index = 0 }, { table = 32, index = 1 }], index = { table = 32, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 32, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 32, index = 1 }
++name = "uuid"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 32, index = 2 }
++name = "survey_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 32, index = 3 }
++name = "kind"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 32, index = 4 }
++name = "timestamp_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 32, index = 5 }
++name = "distinct_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 32, index = 6 }
++name = "submission"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 32, index = 7 }
++name = "iteration"
++ty = "I64"
++storage_ty = { Integer = 8 }
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 32, index = 8 }
++name = "completed"
++ty = "Bool"
++storage_ty = "Boolean"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 32, index = 9 }
++name = "partially_completed"
++ty = "Bool"
++storage_ty = "Boolean"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 32, index = 10 }
++name = "answers"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 32, index = 0 }
++name = "index_survey_events_by_project_id_and_uuid"
++on = 32
++columns = [{ column = { table = 32, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 32, index = 1 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 32, index = 1 }
++name = "index_survey_events_by_project_id_and_survey_id_and_kind_and_timestamp_ms"
++on = 32
++columns = [{ column = { table = 32, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 32, index = 2 }, op = "Eq", scope = "Local" }, { column = { table = 32, index = 3 }, op = "Eq", scope = "Local" }, { column = { table = 32, index = 4 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables]]
++id = 33
++name = "users"
++primary_key = { columns = [{ table = 33, index = 0 }], index = { table = 33, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 33, index = 0 }
++name = "id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 33, index = 1 }
++name = "email"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 33, index = 2 }
++name = "name"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 33, index = 3 }
++name = "password_hash"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 33, index = 4 }
++name = "is_admin"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 33, index = 5 }
++name = "created_at_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.indices]]
++id = { table = 33, index = 0 }
++name = "index_users_by_id"
++on = 33
++columns = [{ column = { table = 33, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 33, index = 1 }
++name = "index_users_by_email"
++on = 33
++columns = [{ column = { table = 33, index = 1 }, op = "Eq", scope = "Partition" }]
++unique = true
++
++[[schema.tables]]
++id = 34
++name = "web_sessions"
++primary_key = { columns = [{ table = 34, index = 0 }, { table = 34, index = 1 }], index = { table = 34, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 34, index = 0 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 34, index = 1 }
++name = "session_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 34, index = 2 }
++name = "start_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 34, index = 3 }
++name = "end_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 34, index = 4 }
++name = "entry_uuid"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 34, index = 5 }
++name = "exit_uuid"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 34, index = 6 }
++name = "pageviews"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 34, index = 7 }
++name = "autocaptures"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 34, index = 8 }
++name = "entry_path"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 34, index = 9 }
++name = "exit_path"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 34, index = 10 }
++name = "entry_referring_domain"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 34, index = 11 }
++name = "entry_utm_source"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 34, index = 12 }
++name = "entry_utm_medium"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 34, index = 13 }
++name = "entry_utm_campaign"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 34, index = 14 }
++name = "entry_utm_term"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 34, index = 15 }
++name = "entry_utm_content"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 34, index = 0 }
++name = "index_web_sessions_by_project_id_and_session_id"
++on = 34
++columns = [{ column = { table = 34, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 34, index = 1 }, op = "Eq", scope = "Local" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 34, index = 1 }
++name = "index_web_sessions_by_project_id_and_start_ms"
++on = 34
++columns = [{ column = { table = 34, index = 0 }, op = "Eq", scope = "Partition" }, { column = { table = 34, index = 2 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables]]
++id = 35
++name = "web_views"
++primary_key = { columns = [{ table = 35, index = 0 }], index = { table = 35, index = 0 } }
++
++[[schema.tables.columns]]
++id = { table = 35, index = 0 }
++name = "uuid"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 35, index = 1 }
++name = "project_id"
++ty = "Bytes"
++storage_ty = "Blob"
++
++[[schema.tables.columns]]
++id = { table = 35, index = 2 }
++name = "timestamp_ms"
++ty = "I64"
++storage_ty = { Integer = 8 }
++
++[[schema.tables.columns]]
++id = { table = 35, index = 3 }
++name = "session_id"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 35, index = 4 }
++name = "distinct_id"
++ty = "String"
++storage_ty = "Text"
++
++[[schema.tables.columns]]
++id = { table = 35, index = 5 }
++name = "screen"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 35, index = 6 }
++name = "path"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 35, index = 7 }
++name = "path_from_url"
++ty = "Bool"
++storage_ty = "Boolean"
++
++[[schema.tables.columns]]
++id = { table = 35, index = 8 }
++name = "host"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 35, index = 9 }
++name = "referring_domain"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 35, index = 10 }
++name = "utm_source"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 35, index = 11 }
++name = "utm_medium"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 35, index = 12 }
++name = "utm_campaign"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 35, index = 13 }
++name = "browser"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 35, index = 14 }
++name = "os"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 35, index = 15 }
++name = "device_type"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 35, index = 16 }
++name = "country"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 35, index = 17 }
++name = "language"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.columns]]
++id = { table = 35, index = 18 }
++name = "screen_name"
++ty = "String"
++storage_ty = "Text"
++nullable = true
++
++[[schema.tables.indices]]
++id = { table = 35, index = 0 }
++name = "index_web_views_by_uuid"
++on = 35
++columns = [{ column = { table = 35, index = 0 }, op = "Eq", scope = "Partition" }]
++unique = true
++primary_key = true
++
++[[schema.tables.indices]]
++id = { table = 35, index = 1 }
++name = "index_web_views_by_project_id_and_timestamp_ms"
++on = 35
++columns = [{ column = { table = 35, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 35, index = 2 }, op = "Eq", scope = "Local" }]
++
++[[schema.tables.indices]]
++id = { table = 35, index = 2 }
++name = "index_web_views_by_project_id_and_screen_and_timestamp_ms"
++on = 35
++columns = [{ column = { table = 35, index = 1 }, op = "Eq", scope = "Partition" }, { column = { table = 35, index = 5 }, op = "Eq", scope = "Local" }, { column = { table = 35, index = 2 }, op = "Eq", scope = "Local" }]
