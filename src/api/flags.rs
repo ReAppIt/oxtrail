@@ -8,7 +8,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -21,6 +21,10 @@ use crate::flags::store::{self, Change, Deletion, Error, NewFlag, SURVEYS};
 use crate::flags::validate::{self, Invalid, Rules};
 use crate::http::AppState;
 use crate::models::{FeatureFlag, Project, User};
+
+mod evaluation;
+mod remote;
+mod usage;
 
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 1_000;
@@ -57,6 +61,11 @@ pub fn routes() -> Router<AppState> {
         .route(&format!("{base}/bulk_delete/"), post(bulk_delete))
         .route(&format!("{base}/bulk_update_tags/"), post(bulk_update_tags))
         .route(
+            &format!("{base}/evaluation_reasons/"),
+            get(evaluation::evaluation_reasons),
+        )
+        .route(&format!("{base}/my_flags/"), get(evaluation::my_flags))
+        .route(
             &format!("{base}/{{flag}}/"),
             get(read)
                 .patch(change)
@@ -81,6 +90,16 @@ pub fn routes() -> Router<AppState> {
             get(dependent_flags),
         )
         .route(&format!("{base}/{{flag}}/activity/"), get(flag_activity))
+        .route(&format!("{base}/{{flag}}/status/"), get(usage::flag_status))
+        .route(&format!("{base}/{{flag}}/usage/"), get(usage::usage))
+        .route(
+            &format!("{base}/{{flag}}/remote_config/"),
+            any(remote::remote_config),
+        )
+        .route(
+            &format!("{base}/{{flag}}/test_evaluation/"),
+            post(evaluation::test_evaluation),
+        )
 }
 
 /// `POST feature_flags/<word>/` is an action Oxtrail doesn't serve yet, such as `user_blast_radius`.
@@ -159,20 +178,15 @@ fn version_conflict(sent: i64, current: i64) -> Response {
     ))
 }
 
-/// PostHog's `status`, without usage counts yet: deleted, archived or active.
-fn status(flag: &FeatureFlag) -> &'static str {
-    if flag.deleted {
-        "DELETED"
-    } else if flag.archived {
-        "ARCHIVED"
-    } else {
-        "ACTIVE"
-    }
-}
-
-/// A flag in the shape of PostHog's `FeatureFlagSerializer`.
-fn flag_json(flag: &FeatureFlag, users: &HashMap<Uuid, User>) -> Value {
+/// A flag in the shape of PostHog's `FeatureFlagSerializer`, with its latest call from the `flag_calls` rollup.
+fn flag_json(
+    flag: &FeatureFlag,
+    users: &HashMap<Uuid, User>,
+    last_called_ms: Option<i64>,
+    now_ms: i64,
+) -> Value {
     let filters = store::filters(flag);
+    let status = crate::flags::status::check(flag, &filters, last_called_ms, now_ms).status;
     let variants = validate::variant_keys(&filters).count();
     json!({
         "id": flag.id,
@@ -201,19 +215,26 @@ fn flag_json(flag: &FeatureFlag, users: &HashMap<Uuid, User>) -> Value {
         "user_access_level": "editor",
         "is_remote_configuration": flag.is_remote_configuration,
         "has_encrypted_payloads": false,
-        "status": status(flag),
+        "status": status.name(),
         "evaluation_runtime": flag.evaluation_runtime,
         "bucketing_identifier": flag.bucketing_identifier,
-        "last_called_at": null,
+        "last_called_at": last_called_ms.map(iso),
         "is_used_in_replay_settings": false,
         "is_eligible_for_experiment": EXPERIMENT_VARIANTS.contains(&variants),
     })
 }
 
 async fn respond(state: &AppState, flag: &FeatureFlag, status: StatusCode) -> Response {
+    let last = match usage::last_call(state, flag.project_id, &flag.key).await {
+        Ok(last) => last,
+        Err(response) => return response,
+    };
     let mut db = state.db.clone();
     match users(&mut db).await {
-        Ok(users) => (status, Json(flag_json(flag, &users))).into_response(),
+        Ok(users) => {
+            let json = flag_json(flag, &users, last, crate::clock::now_ms());
+            (status, Json(json)).into_response()
+        }
         Err(error) => unavailable(error),
     }
 }
@@ -414,7 +435,13 @@ async fn list(
         Ok(filter) => filter,
         Err(invalid) => return refused(invalid),
     };
-    flags.retain(|flag| filter.keeps(flag));
+    let last_calls = match usage::last_calls(&state, project.id).await {
+        Ok(last_calls) => last_calls,
+        Err(response) => return response,
+    };
+    let now_ms = crate::clock::now_ms();
+    let last = |flag: &FeatureFlag| last_calls.get(&flag.key).copied();
+    flags.retain(|flag| filter.keeps(flag, last(flag), now_ms));
     order(&mut flags, params.get("order").and_then(Value::as_str));
     let number = |name: &str| {
         params
@@ -433,18 +460,40 @@ async fn list(
         .iter()
         .skip(offset)
         .take(limit)
-        .map(|flag| flag_json(flag, &users))
+        .map(|flag| flag_json(flag, &users, last(flag), now_ms))
         .collect();
     let base = format!("/api/projects/{}/feature_flags/", project.number);
-    let url = |offset: usize| format!("{base}?limit={limit}&offset={offset}");
+    let url = |offset: Option<usize>| page_url(&base, query.as_deref(), limit, offset);
     let next = offset.saturating_add(limit);
+    let previous =
+        (offset > 0).then(|| url(offset.checked_sub(limit).filter(|offset| *offset > 0)));
     Json(json!({
         "count": count,
-        "next": (next < count).then(|| url(next)),
-        "previous": (offset > 0).then(|| url(offset.saturating_sub(limit))),
+        "next": (next < count).then(|| url(Some(next))),
+        "previous": previous,
         "results": results,
     }))
     .into_response()
+}
+
+/// A page link as DRF's `LimitOffsetPagination` writes it: the request's parameters in key order, with `limit`
+/// and `offset` replaced; `offset` is left out on the first page.
+fn page_url(base: &str, query: Option<&str>, limit: usize, offset: Option<usize>) -> String {
+    let mut kept: Vec<(String, String)> =
+        form_urlencoded::parse(query.unwrap_or_default().as_bytes())
+            .filter(|(key, _)| key != "limit" && key != "offset")
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+    kept.push(("limit".to_owned(), limit.to_string()));
+    if let Some(offset) = offset {
+        kept.push(("offset".to_owned(), offset.to_string()));
+    }
+    kept.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let mut encoded = form_urlencoded::Serializer::new(String::new());
+    for (key, value) in &kept {
+        encoded.append_pair(key, value);
+    }
+    format!("{base}?{}", encoded.finish())
 }
 
 /// The flags a list shows before its filters: live ones (or deleted with `deleted=true`), no survey flags, and
@@ -571,12 +620,18 @@ impl Filter {
         })
     }
 
-    fn keeps(&self, flag: &FeatureFlag) -> bool {
+    /// Whether `flag` passes; `active=STALE` reads its latest call against `now_ms`.
+    fn keeps(&self, flag: &FeatureFlag, last_called_ms: Option<i64>, now_ms: i64) -> bool {
         let tags = store::tags(flag);
         let variants = store::variant_keys(flag);
         let active = match self.active {
             None => true,
-            Some(None) => false,
+            Some(None) => crate::flags::status::stale_in_list(
+                flag,
+                &store::filters(flag),
+                last_called_ms,
+                now_ms,
+            ),
             Some(Some(active)) => flag.active == active,
         };
         active
@@ -772,7 +827,7 @@ async fn change(
                 .filter(|original| !original.is_empty())
                 .cloned()
         {
-            let current = flag_json(&flag, &users);
+            let current = flag_json(&flag, &users, None, 0);
             let clashes = COMPARED.iter().any(|field| {
                 let (Some(new), Some(before)) = (body.get(*field), original.get(*field)) else {
                     return false;
@@ -1346,51 +1401,6 @@ fn python_list(items: &[Value]) -> String {
     )
 }
 
-/// PostHog's `rollout_state` and `active_variant` of a deleted flag, from its conditions and variants.
-fn rollout_state(flag: &FeatureFlag) -> (&'static str, Value) {
-    let filters = store::filters(flag);
-    let conditions: Vec<&Map<String, Value>> = filters
-        .get("groups")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_object)
-        .collect();
-    let rollout = |condition: &&Map<String, Value>| {
-        condition
-            .get("rollout_percentage")
-            .and_then(Value::as_f64)
-            .unwrap_or(100.0)
-    };
-    let everyone = conditions.iter().any(|condition| {
-        rollout(condition) == 100.0
-            && condition
-                .get("properties")
-                .and_then(Value::as_array)
-                .is_none_or(Vec::is_empty)
-    });
-    let variants: Vec<&Map<String, Value>> = filters
-        .get("multivariate")
-        .and_then(|multivariate| multivariate.get("variants"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_object)
-        .collect();
-    let sole = variants
-        .iter()
-        .find(|variant| variant.get("rollout_percentage").and_then(Value::as_f64) > Some(0.0))
-        .filter(|variant| variant.get("rollout_percentage").and_then(Value::as_f64) == Some(100.0))
-        .and_then(|variant| variant.get("key").cloned());
-    if everyone && (variants.is_empty() || sole.is_some()) {
-        ("fully_rolled_out", sole.unwrap_or(Value::Null))
-    } else if conditions.iter().all(|condition| rollout(condition) == 0.0) {
-        ("not_rolled_out", Value::Null)
-    } else {
-        ("partial", Value::Null)
-    }
-}
-
 async fn bulk_delete(
     CurrentUser(user): CurrentUser,
     State(state): State<AppState>,
@@ -1439,13 +1449,25 @@ async fn bulk_delete(
         }
     };
     let (valid, _) = ids(Some(&Value::Array(explicit.clone())));
+    let last_calls = if filter.is_some() {
+        match usage::last_calls(&state, project.id).await {
+            Ok(last_calls) => last_calls,
+            Err(response) => return response,
+        }
+    } else {
+        HashMap::new()
+    };
+    let now_ms = crate::clock::now_ms();
     let deletions = write(&state, project.id, async |tx| {
         let mut flags = store::live(tx, project.id).await.map_err(unavailable)?;
         flags.retain(|flag| flag.creation_context.as_deref() != Some(SURVEYS));
         let chosen: Vec<i64> = match &filter {
             Some((filter, archived_asked)) => flags
                 .iter()
-                .filter(|flag| (*archived_asked || !flag.archived) && filter.keeps(flag))
+                .filter(|flag| {
+                    (*archived_asked || !flag.archived)
+                        && filter.keeps(flag, last_calls.get(&flag.key).copied(), now_ms)
+                })
                 .map(|flag| flag.id)
                 .collect(),
             None => valid
@@ -1483,7 +1505,8 @@ async fn bulk_delete(
     for deletion in deletions {
         match deletion {
             Deletion::Deleted(flag) => {
-                let (rollout_state, active_variant) = rollout_state(&flag);
+                let (rollout_state, active_variant) =
+                    crate::flags::status::rollout_state(&store::filters(&flag));
                 deleted.push(json!({
                     "id": flag.id,
                     "key": flag.key,

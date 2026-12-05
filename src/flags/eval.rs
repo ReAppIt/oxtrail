@@ -13,6 +13,8 @@ use super::matching::{Actual, Derived, MatchError, Work, lookup_key, match_actua
 use super::model::{Condition, Flag, Operator, Payload, Property, PropertyKind, enrollment_key};
 use super::snapshot::{RequestFilter, Selection, Snapshot};
 
+pub use analysis::{ConditionAnalysis, PropertyAnalysis};
+
 pub type Properties = HashMap<String, Value>;
 
 /// Work one request's filters may do, about 0.1 s; past it, the flags left answer `failed` (`timeout`).
@@ -584,6 +586,21 @@ impl Matcher {
 
     /// Evaluates the selected flags stage by stage.
     pub fn evaluate(mut self) -> Evaluation {
+        self.run()
+    }
+
+    /// Evaluates as [`Self::evaluate`] and explains the flag `key` condition by condition, as PostHog's
+    /// `test_evaluation` does; `None` when that flag wasn't evaluated or failed.
+    pub fn explain(mut self, key: &str) -> (Evaluation, Option<Vec<ConditionAnalysis>>) {
+        let evaluation = self.run();
+        let analysis = evaluation
+            .iter()
+            .find(|(flag, _)| flag.key == key)
+            .and_then(|(flag, result)| Some(self.conditions(flag, result.as_ref().ok()?)));
+        (evaluation, analysis)
+    }
+
+    fn run(&mut self) -> Evaluation {
         let snapshot = Arc::clone(&self.snapshot);
         if self.is_empty() {
             return Evaluation::empty(snapshot);
@@ -1077,5 +1094,6 @@ fn flag_value_matches(property: &Property, results: &HashMap<i64, FlagValue>) ->
     }
 }
 
+mod analysis;
 #[cfg(test)]
 mod tests;

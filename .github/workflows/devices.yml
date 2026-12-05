@@ -102,9 +102,10 @@ jobs:
           profile: pixel_6
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          # A slow emulator puts "isn't responding" dialogs over the app; Maestro can't see through them.
+          # A slow emulator puts "isn't responding" dialogs over the app; Maestro can't see through them: show no new one, close one from the boot.
           script: |
             adb shell settings put global hide_error_dialogs 1
+            adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS
             vp -C tests/e2e exec playwright test 01-sign-in 15-android-replay
       - if: failure()
         run: $COMPOSE logs
@@ -171,9 +172,10 @@ jobs:
           profile: pixel_6
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          # A slow emulator puts "isn't responding" dialogs over the app; Maestro can't see through them.
+          # A slow emulator puts "isn't responding" dialogs over the app; Maestro can't see through them: show no new one, close one from the boot.
           script: |
             adb shell settings put global hide_error_dialogs 1
+            adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS
             vp -C tests/e2e exec playwright test 01-sign-in 16-flutter-replay
       - if: failure()
         run: $COMPOSE logs
@@ -237,9 +239,10 @@ jobs:
           profile: pixel_6
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          # A slow emulator puts "isn't responding" dialogs over the app; Maestro can't see through them.
+          # A slow emulator puts "isn't responding" dialogs over the app; Maestro can't see through them: show no new one, close one from the boot.
           script: |
             adb shell settings put global hide_error_dialogs 1
+            adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS
             vp -C tests/e2e exec playwright test 01-sign-in 17-react-native-replay
       - if: failure()
         run: $COMPOSE logs

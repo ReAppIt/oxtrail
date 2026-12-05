@@ -126,7 +126,7 @@ export function ChartAnnotations({
         <foreignObject
           key={placement.at}
           x={left - size / 2}
-          y={plot.y + plot.height - size / 2}
+          y={plot.y - size}
           width={size}
           height={size}
         >

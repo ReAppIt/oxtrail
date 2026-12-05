@@ -721,7 +721,8 @@ async fn the_list_filters_orders_and_pages_as_posthog_does() {
         page["previous"]
             .as_str()
             .unwrap()
-            .ends_with("limit=2&offset=0")
+            .ends_with("feature_flags/?limit=2"),
+        "DRF leaves offset out of the first page"
     );
 
     let (status, answer) = setup.get(&format!("?search={}", "a".repeat(201))).await;
@@ -880,16 +881,8 @@ async fn parts_of_the_api_not_served_yet_say_so() {
         answer["detail"].as_str().unwrap().to_owned()
     };
     assert_eq!(
-        detail(Method::GET, "my_flags/").await,
-        "Oxtrail doesn't serve feature flags my flags yet."
-    );
-    assert_eq!(
-        detail(Method::GET, &format!("{id}/status/")).await,
-        "Oxtrail doesn't serve feature flags status yet."
-    );
-    assert_eq!(
-        detail(Method::GET, "new-checkout/remote_config/").await,
-        "Oxtrail doesn't serve feature flags remote config yet."
+        detail(Method::POST, "copy_flags/").await,
+        "Oxtrail doesn't serve feature flags copy flags yet."
     );
     assert_eq!(
         detail(Method::POST, "user_blast_radius/").await,
@@ -1553,22 +1546,6 @@ async fn flags_answer_only_for_the_tokens_project() {
 }
 
 #[tokio::test]
-async fn flag_definitions_answer_a_json_404() {
-    let setup = Setup::new().await;
-    for path in [
-        "/flags/definitions",
-        "/flags/definitions/?token=phc_x&send_cohorts",
-    ] {
-        let (status, body) = setup.call(Method::GET, path, Value::Null).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
-        assert_eq!(
-            body["detail"],
-            "Oxtrail doesn't serve feature flag local evaluation yet."
-        );
-    }
-}
-
-#[tokio::test]
 async fn a_flags_body_is_bounded_before_it_is_read_and_decoded_inside_the_budget() {
     let setup = Setup::with(|state| state.in_flight = Budget::new(64 * 1024)).await;
     let declared = Request::post("/flags/?v=2")
@@ -2103,4 +2080,1910 @@ async fn a_regex_weighs_its_compiled_automata_against_the_project_bound() {
         detail.ends_with("bytes once compiled; a project can hold at most 8388608."),
         "{detail}"
     );
+}
+
+impl Setup {
+    /// Ann on the pro plan in company acme, a person flag, a group flag, a 100% flag and a disabled one.
+    async fn evaluated_flags(&self) -> (i64, i64) {
+        self.ingest(&[
+            (
+                "$pageview",
+                "ann",
+                json!({"$set": {"plan": "pro", "email": "ann@example.com"}}),
+            ),
+            (
+                "$groupidentify",
+                "ann",
+                json!({"$group_type": "company", "$group_key": "acme",
+                    "$group_set": {"tier": "enterprise"}}),
+            ),
+        ])
+        .await;
+        let pro = self
+            .create(json!({"key": "pro", "filters": {
+                "groups": [{"properties": [
+                    {"key": "plan", "value": ["pro"], "operator": "exact", "type": "person"}],
+                    "rollout_percentage": 100}],
+                "payloads": {"true": "{\"discount\": 10}"}}}))
+            .await;
+        let enterprise = self
+            .create(json!({"key": "enterprise", "filters": {"aggregation_group_type_index": 0, "groups": [
+                {"properties": [{"key": "tier", "value": "enterprise", "operator": "exact", "type": "group",
+                    "group_type_index": 0}], "rollout_percentage": 100}]}}))
+            .await;
+        self.boolean("everyone").await;
+        let off = self.boolean("off").await["id"].as_i64().unwrap();
+        let (status, _) = self
+            .send(Method::PATCH, &format!("{off}/"), json!({"active": false}))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        (
+            pro["id"].as_i64().unwrap(),
+            enterprise["id"].as_i64().unwrap(),
+        )
+    }
+
+    async fn test_evaluation(&self, id: i64, body: Value) -> (StatusCode, Value) {
+        self.send(Method::POST, &format!("{id}/test_evaluation/"), body)
+            .await
+    }
+
+    /// Sends `body` as it is, byte for byte, with this session.
+    async fn bytes(&self, method: Method, path: &str, body: Vec<u8>) -> (StatusCode, Value) {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::COOKIE, &self.cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let response = self.app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let answer = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        (status, answer)
+    }
+
+    fn person_of(&self, distinct_id: &str) -> uuid::Uuid {
+        persons::store::person_id(self.project_id, distinct_id)
+    }
+}
+
+#[tokio::test]
+async fn evaluation_reasons_answer_each_flags_value_and_why_with_disabled_flags() {
+    let setup = Setup::new().await;
+    setup.evaluated_flags().await;
+    let (status, reasons) = setup.get("evaluation_reasons/?distinct_id=ann").await;
+    assert_eq!(status, StatusCode::OK, "{reasons}");
+    let matched = json!({"reason": "condition_match", "condition_index": 0, "description": "Matched condition set 1"});
+    assert_eq!(
+        reasons,
+        json!({
+            "pro": {"value": true, "evaluation": matched},
+            "everyone": {"value": true, "evaluation": matched},
+            "enterprise": {"value": false, "evaluation": {"reason": "no_group_type", "condition_index": 0,
+                "description": "No group type"}},
+            "off": {"value": false, "evaluation": {"reason": "disabled", "condition_index": null}},
+        })
+    );
+    let groups = "groups=%7B%22company%22%3A%22acme%22%7D";
+    let (_, reasons) = setup
+        .get(&format!(
+            "evaluation_reasons/?distinct_id=ann&{groups}&flag_keys=enterprise&flag_keys=off"
+        ))
+        .await;
+    assert_eq!(
+        reasons,
+        json!({
+            "enterprise": {"value": true, "evaluation": matched},
+            "off": {"value": false, "evaluation": {"reason": "disabled", "condition_index": null}},
+        })
+    );
+    let (_, reasons) = setup
+        .get("evaluation_reasons/?distinct_id=bob&flag_keys=%5B%22pro%22%5D")
+        .await;
+    assert_eq!(
+        reasons,
+        json!({"pro": {"value": false, "evaluation": {"reason": "no_condition_match", "condition_index": 0,
+            "description": "No matching condition set"}}})
+    );
+    for (query, expected) in [
+        (
+            "",
+            ("required", "This field is required.", json!("distinct_id")),
+        ),
+        (
+            "distinct_id=",
+            (
+                "blank",
+                "This field may not be blank.",
+                json!("distinct_id"),
+            ),
+        ),
+        (
+            "distinct_id=ann&groups=%5B1%5D",
+            ("invalid", "groups must be a JSON object", json!("groups")),
+        ),
+        (
+            "distinct_id=ann&groups=%7B",
+            (
+                "invalid",
+                "Invalid JSON in groups parameter",
+                json!("groups"),
+            ),
+        ),
+        (
+            "distinct_id=ann&flag_keys=%5Bx",
+            (
+                "invalid",
+                "Invalid JSON in flag_keys parameter",
+                json!("flag_keys"),
+            ),
+        ),
+    ] {
+        let (status, answer) = setup.get(&format!("evaluation_reasons/?{query}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {answer}");
+        let (code, detail, attr) = refusal(&answer);
+        assert_eq!(
+            (code, detail, attr),
+            (expected.0, expected.1, &expected.2),
+            "{query}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn my_flags_lists_every_flag_newest_first_with_the_signed_in_users_value() {
+    let setup = Setup::new().await;
+    let (_, me) = setup
+        .call(Method::GET, "/api/users/@me/", Value::Null)
+        .await;
+    let user = me["distinct_id"].as_str().unwrap().to_owned();
+    assert_eq!(setup.get("my_flags/").await, (StatusCode::OK, json!([])));
+    setup
+        .ingest(&[("$pageview", &user, json!({"$set": {"plan": "pro"}}))])
+        .await;
+    setup.evaluated_flags().await;
+    setup
+        .create(
+            json!({"key": "survey-targeting", "creation_context": "surveys",
+            "filters": {"groups": [{"properties": [], "rollout_percentage": 100}]}}),
+        )
+        .await;
+    let (status, listed) = setup.get("my_flags/").await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let rows: Vec<(String, Value)> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["feature_flag"]["key"].as_str().unwrap().to_owned(),
+                row["value"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("off".to_owned(), json!(false)),
+            ("everyone".to_owned(), json!(true)),
+            ("enterprise".to_owned(), json!(false)),
+            ("pro".to_owned(), json!(true)),
+        ]
+    );
+    let minimal = listed[3]["feature_flag"].as_object().unwrap();
+    let mut fields: Vec<&str> = minimal.keys().map(String::as_str).collect();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        [
+            "active",
+            "bucketing_identifier",
+            "deleted",
+            "ensure_experience_continuity",
+            "evaluation_contexts",
+            "evaluation_runtime",
+            "filters",
+            "id",
+            "key",
+            "name",
+            "team_id",
+            "version",
+        ]
+    );
+    assert_eq!(minimal["team_id"].to_string(), setup.project);
+    let groups = "groups=%7B%22company%22%3A%22acme%22%7D";
+    let (_, listed) = setup
+        .get(&format!("my_flags/?flag_keys=enterprise&{groups}"))
+        .await;
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(
+        listed[0]["value"],
+        json!(true),
+        "the groups the request names"
+    );
+    let (status, answer) = setup.get("my_flags/?groups=1").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(refusal(&answer).1, "groups must be a JSON object");
+}
+
+#[tokio::test]
+async fn test_evaluation_explains_a_person_flag_condition_by_condition() {
+    let setup = Setup::new().await;
+    let (pro, _) = setup.evaluated_flags().await;
+    let (status, answer) = setup
+        .test_evaluation(pro, json!({"distinct_id": "ann"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(
+        answer,
+        json!({
+            "flag_key": "pro",
+            "result": true,
+            "reason": "condition_match",
+            "reason_description": "Matched condition set 1",
+            "condition_index": 0,
+            "payload": "{\"discount\": 10}",
+            "person_properties": {"plan": "pro"},
+            "evaluation_distinct_id": "ann",
+            "conditions": [{
+                "index": 0,
+                "properties": [{"key": "plan", "operator": "exact", "value": ["pro"], "type": "person",
+                    "actual_value": "pro", "matched": true, "explanation": "Property 'plan' equals [\"pro\"]"}],
+                "rollout_percentage": 100.0,
+                "variant": null,
+                "matched": true,
+                "properties_matched": true,
+                "rollout_excluded": false,
+                "explanation": "Condition 1 matched and passed 100% rollout",
+            }],
+        })
+    );
+
+    let person = setup.person_of("ann");
+    let (_, by_person) = setup
+        .test_evaluation(pro, json!({"person_id": person.to_string()}))
+        .await;
+    assert_eq!(
+        (&by_person["result"], &by_person["evaluation_distinct_id"]),
+        (&json!(true), &Value::Null)
+    );
+    for missing in [uuid::Uuid::now_v7().to_string(), "not-a-uuid".to_owned()] {
+        let (status, answer) = setup
+            .test_evaluation(pro, json!({"person_id": missing}))
+            .await;
+        assert_eq!(
+            (status, answer),
+            (
+                StatusCode::NOT_FOUND,
+                json!({"detail": format!("Person not found for person_id: {missing}")})
+            )
+        );
+    }
+
+    let (_, stranger) = setup
+        .test_evaluation(pro, json!({"distinct_id": "zed"}))
+        .await;
+    assert_eq!(
+        (
+            &stranger["result"],
+            &stranger["reason"],
+            &stranger["payload"]
+        ),
+        (&json!(false), &json!("no_condition_match"), &Value::Null)
+    );
+    assert_eq!(stranger["person_properties"], json!({}));
+    assert_eq!(stranger["evaluation_distinct_id"], "zed");
+    let property = &stranger["conditions"][0]["properties"][0];
+    assert_eq!(
+        (&property["actual_value"], &property["matched"]),
+        (&Value::Null, &json!(false))
+    );
+}
+
+#[tokio::test]
+async fn test_evaluation_reads_the_stored_group_a_group_flag_needs() {
+    let setup = Setup::new().await;
+    let (_, enterprise) = setup.evaluated_flags().await;
+    let (status, answer) = setup
+        .test_evaluation(
+            enterprise,
+            json!({"distinct_id": "ann", "groups": {"company": "acme"}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(
+        (
+            &answer["result"],
+            &answer["reason"],
+            &answer["person_properties"]
+        ),
+        (&json!(true), &json!("condition_match"), &json!({}))
+    );
+    let property = &answer["conditions"][0]["properties"][0];
+    assert_eq!(
+        (
+            &property["type"],
+            &property["actual_value"],
+            &property["matched"]
+        ),
+        (&json!("group"), &json!("enterprise"), &json!(true))
+    );
+    let (_, answer) = setup
+        .test_evaluation(enterprise, json!({"distinct_id": "ann"}))
+        .await;
+    assert_eq!(
+        (&answer["result"], &answer["reason"]),
+        (&json!(false), &json!("no_group_type"))
+    );
+    let (_, answer) = setup
+        .test_evaluation(
+            enterprise,
+            json!({"distinct_id": "ann", "groups": {"company": "globex"}}),
+        )
+        .await;
+    assert_eq!(answer["reason"], "no_condition_match", "{answer}");
+}
+
+#[tokio::test]
+async fn test_evaluation_refuses_what_posthog_refuses() {
+    let setup = Setup::new().await;
+    let (pro, _) = setup.evaluated_flags().await;
+    for (body, expected) in [
+        (
+            json!({}),
+            (
+                "invalid",
+                "Either distinct_id or person_id must be provided",
+                Value::Null,
+            ),
+        ),
+        (
+            json!({"distinct_id": "ann", "person_id": "x"}),
+            (
+                "invalid",
+                "Cannot provide both distinct_id and person_id",
+                Value::Null,
+            ),
+        ),
+        (
+            json!({"distinct_id": ""}),
+            (
+                "blank",
+                "This field may not be blank.",
+                json!("distinct_id"),
+            ),
+        ),
+        (
+            json!({"distinct_id": ["ann"]}),
+            ("invalid", "Not a valid string.", json!("distinct_id")),
+        ),
+        (
+            json!({"distinct_id": "ann", "groups": [1]}),
+            ("invalid", "groups must be a JSON object", json!("groups")),
+        ),
+        (
+            json!([1]),
+            (
+                "invalid",
+                "Invalid data. Expected a dictionary, but got list.",
+                Value::Null,
+            ),
+        ),
+    ] {
+        let (status, answer) = setup.test_evaluation(pro, body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {answer}");
+        let (code, detail, attr) = refusal(&answer);
+        assert_eq!(
+            (code, detail, attr),
+            (expected.0, expected.1, &expected.2),
+            "{body}"
+        );
+    }
+    let (status, answer) = setup
+        .test_evaluation(
+            pro,
+            json!({"distinct_id": "ann", "timestamp": "2026-01-01T00:00:00Z"}),
+        )
+        .await;
+    assert_eq!(
+        (status, answer),
+        (
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Could not reconstruct flag at timestamp due to incomplete history."})
+        )
+    );
+    let path = format!(
+        "/api/projects/{}/feature_flags/{pro}/test_evaluation/",
+        setup.project
+    );
+    let (status, answer) = setup.bytes(Method::POST, &path, b"{".to_vec()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(refusal(&answer).0, "parse_error");
+    let (status, _) = setup
+        .send(
+            Method::POST,
+            "pro/test_evaluation/",
+            json!({"distinct_id": "ann"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = setup
+        .test_evaluation(pro + 100, json!({"distinct_id": "ann"}))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn the_evaluation_api_bounds_hold_at_their_value_and_refuse_one_past() {
+    let setup = Setup::new().await;
+    let (pro, _) = setup.evaluated_flags().await;
+    let max_length = |answer: &Value| refusal(answer).0.to_owned();
+    for (length, expected) in [(200, StatusCode::OK), (201, StatusCode::BAD_REQUEST)] {
+        let distinct_id = "d".repeat(length);
+        let (status, answer) = setup
+            .get(&format!("evaluation_reasons/?distinct_id={distinct_id}"))
+            .await;
+        assert_eq!(status, expected, "{length}: {answer}");
+        let (status, answer) = setup
+            .test_evaluation(pro, json!({"distinct_id": distinct_id}))
+            .await;
+        assert_eq!(status, expected, "{length}: {answer}");
+        if expected == StatusCode::BAD_REQUEST {
+            assert_eq!(max_length(&answer), "max_length");
+        }
+    }
+
+    let prefix = "distinct_id=ann&pad=";
+    for (length, expected) in [(32_768, StatusCode::OK), (32_769, StatusCode::BAD_REQUEST)] {
+        let query = format!("{prefix}{}", "x".repeat(length - prefix.len()));
+        for path in ["evaluation_reasons", "my_flags"] {
+            let (status, answer) = setup.get(&format!("{path}/?{query}")).await;
+            assert_eq!(status, expected, "{path} {length}: {answer}");
+            if expected == StatusCode::BAD_REQUEST {
+                assert_eq!(
+                    refusal(&answer).1,
+                    "The query string may be at most 32768 bytes."
+                );
+            }
+        }
+    }
+
+    let path = format!(
+        "/api/projects/{}/feature_flags/{pro}/test_evaluation/",
+        setup.project
+    );
+    let empty = br#"{"distinct_id":"ann","pad":""}"#.len();
+    for (length, expected) in [(65_536, StatusCode::OK), (65_537, StatusCode::BAD_REQUEST)] {
+        let body = format!(
+            r#"{{"distinct_id":"ann","pad":"{}"}}"#,
+            "x".repeat(length - empty)
+        );
+        assert_eq!(body.len(), length);
+        let (status, answer) = setup.bytes(Method::POST, &path, body.into_bytes()).await;
+        assert_eq!(status, expected, "{length}: {answer}");
+        if expected == StatusCode::BAD_REQUEST {
+            assert_eq!(
+                refusal(&answer).1,
+                "The request body may be at most 65536 bytes."
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_evaluation_api_reads_only_its_projects_flags_and_persons() {
+    let mut setup = Setup::new().await;
+    let (pro, _) = setup.evaluated_flags().await;
+    let ann = setup.person_of("ann");
+    let shop = setup.project.clone();
+    let shop_token = setup.token.clone();
+    setup.switch(setup.create_project("Blog").await);
+
+    let (status, _) = setup
+        .test_evaluation(pro, json!({"distinct_id": "ann"}))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a flag by id from another project"
+    );
+    let (_, reasons) = setup
+        .get("evaluation_reasons/?distinct_id=ann&flag_keys=pro&flag_keys=off")
+        .await;
+    assert_eq!(reasons, json!({}), "flags by key from another project");
+    assert_eq!(setup.get("my_flags/").await.1, json!([]));
+
+    let blog_pro = setup
+        .create(json!({"key": "pro", "filters": {"groups": [{"properties": [
+            {"key": "plan", "value": ["pro"], "operator": "exact", "type": "person"}], "rollout_percentage": 100}]}}))
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    let (_, answer) = setup
+        .test_evaluation(blog_pro, json!({"distinct_id": "ann"}))
+        .await;
+    assert_eq!(
+        (&answer["result"], &answer["person_properties"]),
+        (&json!(false), &json!({})),
+        "another project's person"
+    );
+    let (status, _) = setup
+        .test_evaluation(blog_pro, json!({"person_id": ann.to_string()}))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "another project's person id");
+
+    let by_token = async |token: &str| {
+        let path = format!(
+            "/api/projects/@current/feature_flags/evaluation_reasons/?token={token}&distinct_id=ann"
+        );
+        setup.call(Method::GET, &path, Value::Null).await.1["pro"]["value"].clone()
+    };
+    assert_eq!(by_token(&setup.token).await, json!(false));
+    assert_eq!(by_token(&shop_token).await, json!(true));
+    let (_, answer) = setup
+        .call(
+            Method::POST,
+            &format!("/api/projects/{shop}/feature_flags/{blog_pro}/test_evaluation/"),
+            json!({"distinct_id": "ann"}),
+        )
+        .await;
+    assert_eq!(answer["detail"], "Not found.", "{answer}");
+}
+
+#[tokio::test]
+async fn the_evaluation_api_takes_flags_turns_and_a_full_gate_answers_posthogs_503() {
+    use oxtrail::flags::gate::Gate;
+    use oxtrail::flags::store::Snapshots;
+    let mut shared = None;
+    let mut setup = Setup::with(|state| {
+        let snapshots = Snapshots::with_gate(
+            state.db.clone(),
+            Gate::new(1, 0, std::time::Duration::from_secs(60)),
+        );
+        state.flags = snapshots.clone();
+        shared = Some(snapshots);
+    })
+    .await;
+    let snapshots = shared.unwrap();
+    let (pro, _) = setup.evaluated_flags().await;
+    assert_eq!(setup.get("my_flags/").await.0, StatusCode::OK);
+
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let held = tokio::spawn({
+        let snapshots = snapshots.clone();
+        async move { snapshots.gate().run(move || wait.recv().ok()).await }
+    });
+    while snapshots.gate().free_turns() > 0 {
+        tokio::task::yield_now().await;
+    }
+    let unavailable = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"error": "Feature flag evaluation service is temporarily unavailable. Please try again."}),
+    );
+    assert_eq!(
+        setup.get("evaluation_reasons/?distinct_id=ann").await,
+        unavailable
+    );
+    assert_eq!(setup.get("my_flags/").await, unavailable);
+    assert_eq!(
+        setup
+            .test_evaluation(pro, json!({"distinct_id": "ann"}))
+            .await,
+        unavailable
+    );
+    setup.boolean("unbuilt").await;
+    assert_eq!(
+        setup.get("evaluation_reasons/?distinct_id=ann").await,
+        unavailable,
+        "the snapshot a write forgot is built in a turn"
+    );
+    setup.switch(setup.create_project("Empty").await);
+    assert_eq!(
+        setup.get("my_flags/").await,
+        (StatusCode::OK, json!([])),
+        "a project without flags takes no turn"
+    );
+    release.send(()).unwrap();
+    held.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn the_evaluation_api_holds_its_request_and_the_tested_person_in_the_budget() {
+    let setup = Setup::with(|state| state.in_flight = Budget::new(4 * 1024)).await;
+    let (pro, _) = setup.evaluated_flags().await;
+    let busy = (StatusCode::SERVICE_UNAVAILABLE, Value::Null);
+    assert_eq!(
+        setup.get("evaluation_reasons/?distinct_id=ann").await.0,
+        StatusCode::OK
+    );
+    let padded = format!(
+        "evaluation_reasons/?distinct_id=ann&pad={}",
+        "x".repeat(2_100)
+    );
+    assert_eq!(setup.get(&padded).await, busy);
+    assert_eq!(
+        setup
+            .test_evaluation(pro, json!({"distinct_id": "ann"}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    setup
+        .ingest(&[(
+            "$pageview",
+            "ann",
+            json!({"$set": {"bio": "b".repeat(4_200)}}),
+        )])
+        .await;
+    assert_eq!(
+        setup
+            .test_evaluation(pro, json!({"distinct_id": "ann"}))
+            .await,
+        busy,
+        "the stored person is held"
+    );
+}
+
+#[tokio::test]
+async fn the_evaluation_api_spends_the_work_bound_of_flags() {
+    let setup = Setup::new().await;
+    setup
+        .ingest(&[(
+            "$pageview",
+            "ann",
+            json!({"$set": {"email": "a".repeat(12_000)}}),
+        )])
+        .await;
+    let id = setup
+        .create(json!({"key": "rescanned", "filters": regex_filters("(?=a)a+b", "regex")}))
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    let (_, reasons) = setup.get("evaluation_reasons/?distinct_id=ann").await;
+    assert_eq!(
+        reasons["rescanned"],
+        json!({"value": false, "evaluation": {"reason": "timeout", "condition_index": null,
+            "description": "Flag evaluation exceeded the work one request may do"}})
+    );
+    let (_, answer) = setup
+        .test_evaluation(id, json!({"distinct_id": "ann"}))
+        .await;
+    assert_eq!(
+        (&answer["result"], &answer["reason"], &answer["conditions"]),
+        (&json!(false), &json!("timeout"), &json!([]))
+    );
+    let (_, answer) = setup
+        .flags("/flags/?v=2", json!({"distinct_id": "ann"}))
+        .await;
+    assert_eq!(answer["flags"]["rescanned"]["failed"], true, "{answer}");
+}
+
+const DAY_MS: i64 = 86_400_000;
+
+impl Setup {
+    /// A `$feature_flag_called` event of `key` by ann at `timestamp_ms`; `None` sends no response.
+    fn called(&self, key: &str, response: Option<Value>, timestamp_ms: i64) -> NewEvent {
+        let mut properties = json!({"$feature_flag": key});
+        if let Some(response) = response {
+            properties["$feature_flag_response"] = response;
+        }
+        let mut properties = properties.as_object().unwrap().clone();
+        let person = persons::prepare("$feature_flag_called", &mut properties);
+        NewEvent {
+            uuid: uuid::Uuid::now_v7(),
+            project_id: self.project_id,
+            event: "$feature_flag_called".to_owned(),
+            distinct_id: "ann".to_owned(),
+            timestamp_ms,
+            received_at_ms: timestamp_ms,
+            properties: Value::Object(properties).to_string(),
+            ip: None,
+            person,
+            exception: None,
+        }
+    }
+
+    async fn store(&self, events: Vec<NewEvent>) {
+        let (writer, task) = EventWriter::start(self.db.clone(), 10_000);
+        writer.try_send_all(events).unwrap();
+        drop(writer);
+        task.await.unwrap();
+    }
+
+    async fn usage(&self, id: i64, query: &str) -> (StatusCode, Value) {
+        self.get(&format!("{id}/usage/{query}")).await
+    }
+
+    async fn created_days_ago(&self, id: i64, days: i64) {
+        toasty::sql::statement("UPDATE feature_flags SET created_at_ms = ?1 WHERE id = ?2")
+            .bind(oxtrail::clock::now_ms() - days * DAY_MS)
+            .bind(id)
+            .exec(&mut self.db.clone())
+            .await
+            .unwrap();
+    }
+
+    async fn flag_call_rows(&self) -> i64 {
+        let rows = toasty::sql::query("SELECT COUNT(*) FROM flag_calls WHERE project_id = ?1")
+            .bind(self.project_id.as_bytes().to_vec())
+            .column_types([toasty::stmt::Type::I64])
+            .exec(&mut self.db.clone())
+            .await
+            .unwrap();
+        match &rows[0] {
+            toasty::stmt::Value::Record(record) => match record.fields[0] {
+                toasty::stmt::Value::I64(count) => count,
+                ref other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+fn iso(ms: i64) -> String {
+    jiff::Timestamp::from_millisecond(ms).unwrap().to_string()
+}
+
+fn day_text(day: i64) -> String {
+    jiff::Timestamp::from_second(day * 86_400)
+        .unwrap()
+        .strftime("%Y-%m-%d")
+        .to_string()
+}
+
+#[tokio::test]
+async fn flag_calls_count_each_stored_call_once_by_day_and_response() {
+    let setup = Setup::new().await;
+    let pro = setup.boolean("pro").await["id"].as_i64().unwrap();
+    let now = oxtrail::clock::now_ms();
+    let today = now.div_euclid(DAY_MS);
+    let repeated = setup.called("pro", Some(json!(true)), now - 1_000);
+    let batch = vec![
+        setup.called("pro", Some(json!(true)), now),
+        repeated.clone(),
+        repeated.clone(),
+        setup.called("pro", Some(json!(false)), now - 2_000),
+        setup.called("pro", None, now - DAY_MS),
+        setup.called("other", Some(json!("control")), now),
+    ];
+    setup.store(batch.clone()).await;
+    setup.store(batch).await;
+    setup
+        .store(vec![setup.called(
+            "pro",
+            Some(json!(true)),
+            now - 2 * DAY_MS,
+        )])
+        .await;
+    setup
+        .ingest(&[("$pageview", "ann", json!({"$feature_flag": "pro"}))])
+        .await;
+
+    let (status, usage) = setup.usage(pro, "?days=3").await;
+    assert_eq!(status, StatusCode::OK, "{usage}");
+    assert_eq!(
+        usage,
+        json!({
+            "flag_key": "pro",
+            "days": 3,
+            "date_from": day_text(today - 2),
+            "date_to": day_text(today),
+            "dates": [day_text(today - 2), day_text(today - 1), day_text(today)],
+            "total": 5,
+            "last_called_at": iso(now),
+            "series": [
+                {"response": "true", "total": 3, "counts": [1, 0, 2]},
+                {"response": "false", "total": 1, "counts": [0, 0, 1]},
+                {"response": "null", "total": 1, "counts": [0, 1, 0]},
+            ],
+        })
+    );
+    let (_, flag) = setup.get(&format!("{pro}/")).await;
+    assert_eq!(
+        (&flag["last_called_at"], &flag["status"]),
+        (&json!(iso(now)), &json!("ACTIVE"))
+    );
+    let (_, page) = setup.get("").await;
+    assert_eq!(page["results"][0]["last_called_at"], json!(iso(now)));
+    let (status, checked) = setup.get(&format!("{pro}/status/")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        checked,
+        json!({"status": "active", "reason": "Flag was called today", "reason_states_rollout": false,
+            "rollout": {"effectively_full_rollout": true, "has_targeting_conditions": false,
+                "max_rollout_percentage": 100, "is_multivariate": false}})
+    );
+    let (_, default) = setup.usage(pro, "").await;
+    assert_eq!(default["dates"].as_array().unwrap().len(), 30);
+}
+
+#[tokio::test]
+async fn the_list_status_and_bulk_delete_read_staleness_from_the_last_call() {
+    let setup = Setup::new().await;
+    let half = json!({"groups": [{"properties": [], "rollout_percentage": 50}]});
+    let id = |flag: Value| flag["id"].as_i64().unwrap();
+    let never_old = id(setup.boolean("never-old").await);
+    let half_old = id(setup
+        .create(json!({"key": "half-old", "filters": half}))
+        .await);
+    setup.boolean("never-new").await;
+    let old_call = id(setup
+        .create(json!({"key": "old-call", "filters": half}))
+        .await);
+    setup.boolean("recent").await;
+    setup.created_days_ago(never_old, 31).await;
+    setup.created_days_ago(half_old, 31).await;
+    let now = oxtrail::clock::now_ms();
+    setup
+        .store(vec![
+            setup.called("old-call", Some(json!(true)), now - 31 * DAY_MS),
+            setup.called("recent", Some(json!(true)), now - DAY_MS),
+        ])
+        .await;
+
+    assert_eq!(setup.keys("active=STALE").await, ["old-call", "never-old"]);
+    let (_, page) = setup.get("").await;
+    let statuses: Vec<(String, String)> = page["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|flag| {
+            (
+                flag["key"].as_str().unwrap().to_owned(),
+                flag["status"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    let status_of = |key: &str| {
+        statuses
+            .iter()
+            .find(|(found, _)| found == key)
+            .unwrap()
+            .1
+            .clone()
+    };
+    assert_eq!(
+        ["recent", "old-call", "never-new", "half-old", "never-old"].map(status_of),
+        ["ACTIVE", "STALE", "ACTIVE", "ACTIVE", "STALE"]
+    );
+    let (_, checked) = setup.get(&format!("{never_old}/status/")).await;
+    assert_eq!(
+        checked,
+        json!({"status": "stale", "reason": "This boolean flag will always evaluate to \"true\"",
+            "reason_states_rollout": true,
+            "rollout": {"effectively_full_rollout": true, "has_targeting_conditions": false,
+                "max_rollout_percentage": 100, "is_multivariate": false}})
+    );
+    let (_, checked) = setup.get(&format!("{old_call}/status/")).await;
+    assert_eq!(checked["reason"], "Flag has not been called in 31 days");
+    assert_eq!(checked["rollout"]["max_rollout_percentage"], 50);
+    let (_, checked) = setup.get(&format!("{half_old}/status/")).await;
+    assert_eq!(checked["reason"], "Flag has no usage data yet");
+
+    let (status, deleted) = setup
+        .send(
+            Method::POST,
+            "bulk_delete/",
+            json!({"filters": {"active": "STALE"}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    let mut states: Vec<(String, String)> = deleted["deleted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|flag| {
+            (
+                flag["key"].as_str().unwrap().to_owned(),
+                flag["rollout_state"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    states.sort();
+    assert_eq!(
+        states,
+        [
+            ("never-old".to_owned(), "fully_rolled_out".to_owned()),
+            ("old-call".to_owned(), "partial".to_owned())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_flag_day_keeps_64_responses_and_usage_answers_25_series() {
+    let setup = Setup::new().await;
+    let pro = setup.boolean("pro").await["id"].as_i64().unwrap();
+    let now = oxtrail::clock::now_ms();
+    let first: Vec<NewEvent> = (0..64)
+        .map(|n| setup.called("pro", Some(json!(format!("v{n:02}"))), now))
+        .collect();
+    setup.store(first).await;
+    setup
+        .store(vec![
+            setup.called("pro", Some(json!("v00")), now),
+            setup.called("pro", Some(json!("late")), now),
+            setup.called("pro", Some(json!("later")), now),
+        ])
+        .await;
+    assert_eq!(setup.flag_call_rows().await, 65, "64 responses and $other");
+    let (_, usage) = setup.usage(pro, "?days=1").await;
+    assert_eq!(usage["total"], 67);
+    let series: Vec<(String, i64)> = usage["series"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["response"].as_str().unwrap().to_owned(),
+                row["total"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(series.len(), 24);
+    assert_eq!(series[0], ("$other".to_owned(), 2 + 41));
+    assert_eq!(series[1], ("v00".to_owned(), 2));
+    assert_eq!(series[23], ("v22".to_owned(), 1));
+}
+
+#[tokio::test]
+async fn usage_days_hold_at_their_bounds() {
+    let setup = Setup::new().await;
+    let pro = setup.boolean("pro").await["id"].as_i64().unwrap();
+    for (query, expected) in [("?days=1", 1), ("?days=365", 365)] {
+        let (status, usage) = setup.usage(pro, query).await;
+        assert_eq!(status, StatusCode::OK, "{query}");
+        assert_eq!(usage["dates"].as_array().unwrap().len(), expected);
+        assert_eq!(usage["series"], json!([]));
+    }
+    for (query, expected) in [
+        (
+            "?days=0",
+            (
+                "min_value",
+                "Ensure this value is greater than or equal to 1.",
+            ),
+        ),
+        (
+            "?days=366",
+            (
+                "max_value",
+                "Ensure this value is less than or equal to 365.",
+            ),
+        ),
+        ("?days=week", ("invalid", "A valid integer is required.")),
+    ] {
+        let (status, answer) = setup.usage(pro, query).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+        let (code, detail, attr) = refusal(&answer);
+        assert_eq!(
+            (code, detail, attr),
+            (expected.0, expected.1, &json!("days"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn usage_and_status_stay_in_their_project() {
+    let mut setup = Setup::new().await;
+    let shop_pro = setup.boolean("pro").await["id"].as_i64().unwrap();
+    let now = oxtrail::clock::now_ms();
+    setup
+        .store(vec![setup.called("pro", Some(json!(true)), now)])
+        .await;
+    let shop_token = setup.token.clone();
+    setup.switch(setup.create_project("Blog").await);
+    let blog_pro = setup.boolean("pro").await["id"].as_i64().unwrap();
+
+    let (_, flag) = setup.get(&format!("{blog_pro}/")).await;
+    assert_eq!(
+        flag["last_called_at"],
+        Value::Null,
+        "a key of another project"
+    );
+    let (_, page) = setup.get("").await;
+    assert_eq!(
+        page["results"][0]["last_called_at"],
+        Value::Null,
+        "in the list"
+    );
+    let (_, usage) = setup.usage(blog_pro, "").await;
+    assert_eq!((&usage["total"], &usage["series"]), (&json!(0), &json!([])));
+    let (_, checked) = setup.get(&format!("{blog_pro}/status/")).await;
+    assert_eq!(checked["reason"], "Flag has no usage data yet");
+    for path in ["usage", "status"] {
+        let (status, _) = setup.get(&format!("{shop_pro}/{path}/")).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "{path} of another project's flag by id"
+        );
+    }
+    let by_token = async |token: &str, id: i64| {
+        let path = format!("/api/projects/@current/feature_flags/{id}/usage/?token={token}");
+        setup.call(Method::GET, &path, Value::Null).await
+    };
+    assert_eq!(by_token(&setup.token, blog_pro).await.1["total"], 0);
+    assert_eq!(by_token(&shop_token, shop_pro).await.1["total"], 1);
+    assert_eq!(
+        by_token(&shop_token, blog_pro).await.0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn the_flags_list_pages_keep_their_filters() {
+    let setup = Setup::new().await;
+    for key in ["f-a", "f-b", "g", "f-c"] {
+        setup.boolean(key).await;
+    }
+    let base = format!("/api/projects/{}/feature_flags/", setup.project);
+    let page = async |query: &str| setup.get(&format!("?{query}")).await.1;
+    let first = page("search=f&active=true&limit=1").await;
+    assert_eq!(first["count"], 3);
+    assert_eq!(
+        (&first["next"], &first["previous"]),
+        (
+            &json!(format!("{base}?active=true&limit=1&offset=1&search=f")),
+            &Value::Null
+        )
+    );
+    let second = page("search=f&active=true&limit=1&offset=1").await;
+    assert_eq!(
+        (&second["next"], &second["previous"]),
+        (
+            &json!(format!("{base}?active=true&limit=1&offset=2&search=f")),
+            &json!(format!("{base}?active=true&limit=1&search=f"))
+        )
+    );
+    let third = page("search=f&active=true&limit=1&offset=2").await;
+    assert_eq!(
+        (&third["next"], &third["previous"]),
+        (
+            &Value::Null,
+            &json!(format!("{base}?active=true&limit=1&offset=1&search=f"))
+        )
+    );
+    let mut keys = Vec::new();
+    let mut next = Some(format!("{base}?search=f&limit=1"));
+    while let Some(url) = next {
+        let (_, page) = setup.call(Method::GET, &url, Value::Null).await;
+        keys.push(page["results"][0]["key"].as_str().unwrap().to_owned());
+        next = page["next"].as_str().map(str::to_owned);
+    }
+    assert_eq!(keys, ["f-c", "f-b", "f-a"]);
+}
+
+struct Answer {
+    status: StatusCode,
+    headers: axum::http::HeaderMap,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+    }
+
+    fn header(&self, name: header::HeaderName) -> &str {
+        self.headers
+            .get(name)
+            .map_or("", |value| value.to_str().unwrap())
+    }
+}
+
+impl Setup {
+    /// A new personal API key of ann's.
+    async fn personal_key(&self) -> String {
+        let (status, key) = self
+            .call(
+                Method::POST,
+                "/api/personal_api_keys/",
+                json!({"label": "sdk"}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{key}");
+        key["value"].as_str().unwrap().to_owned()
+    }
+
+    /// A server SDK's request: no session, `headers` as given.
+    async fn sdk(&self, method: Method, path: &str, headers: &[(&str, &str)]) -> Answer {
+        let mut request = Request::builder().method(method).uri(path);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let response = self
+            .app
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec();
+        Answer {
+            status,
+            headers,
+            body,
+        }
+    }
+
+    async fn definitions(&self, key: &str, extra: &[(&str, &str)]) -> Answer {
+        let bearer = format!("Bearer {key}");
+        let mut headers = vec![("authorization", bearer.as_str())];
+        headers.extend_from_slice(extra);
+        let path = format!("/flags/definitions?token={}&send_cohorts", self.token);
+        self.sdk(Method::GET, &path, &headers).await
+    }
+}
+
+fn authentication_error(code: &str, detail: &str) -> Value {
+    json!({"type": "authentication_error", "code": code, "detail": detail, "attr": null})
+}
+
+#[tokio::test]
+async fn local_evaluation_serves_every_flag_but_survey_flags_with_a_weak_etag() {
+    let setup = Setup::new().await;
+    setup.evaluated_flags().await;
+    setup
+        .create(
+            json!({"key": "survey-targeting", "creation_context": "surveys",
+            "filters": {"groups": [{"properties": [], "rollout_percentage": 100}]}}),
+        )
+        .await;
+    let deleted = setup.boolean("gone").await["id"].as_i64().unwrap();
+    let (status, _) = setup
+        .send(
+            Method::PATCH,
+            &format!("{deleted}/"),
+            json!({"deleted": true}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let key = setup.personal_key().await;
+    let first = setup.definitions(&key, &[]).await;
+    assert_eq!(first.status, StatusCode::OK);
+    assert_eq!(first.header(header::CONTENT_TYPE), "application/json");
+    assert_eq!(
+        first.header(header::CACHE_CONTROL),
+        "private, must-revalidate"
+    );
+    let etag = first.header(header::ETAG).to_owned();
+    assert!(etag.starts_with("W/\"") && etag.len() == 16 + 4, "{etag}");
+    let body = first.json();
+    let keys: Vec<&str> = body["flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|flag| flag["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(keys, ["enterprise", "everyone", "off", "pro"]);
+    let pro = &body["flags"][3];
+    assert_eq!(
+        pro["filters"]["payloads"],
+        json!({"true": "{\"discount\": 10}"})
+    );
+    assert_eq!(pro["has_experiment"], false);
+    assert_eq!(pro["team_id"].to_string(), setup.project);
+    assert_eq!(body["flags"][2]["active"], false);
+    assert_eq!(body["group_type_mapping"], json!({"0": "company"}));
+    assert_eq!(
+        (
+            &body["cohorts"],
+            &body["minimal_flag_called_events"],
+            &body["property_matching_version"]
+        ),
+        (&json!({}), &json!(false), &json!(1))
+    );
+    assert_eq!(body["null_counts_as_not_set"], false);
+
+    let raw = etag.trim_start_matches("W/").trim_matches('"').to_owned();
+    for sent in [etag.as_str(), raw.as_str(), &format!("\"{raw}\"")] {
+        let unchanged = setup.definitions(&key, &[("if-none-match", sent)]).await;
+        assert_eq!(unchanged.status, StatusCode::NOT_MODIFIED, "{sent}");
+        assert!(unchanged.body.is_empty());
+        assert_eq!(unchanged.header(header::ETAG), etag);
+        assert_eq!(
+            unchanged.header(header::CACHE_CONTROL),
+            "private, must-revalidate"
+        );
+    }
+    let bearer = format!("Bearer {key}");
+    for path in [
+        format!("/flags/definitions/?token={}", setup.token),
+        format!("/api/feature_flag/local_evaluation?token={}", setup.token),
+        format!(
+            "/api/feature_flag/local_evaluation/?token={}&send_cohorts",
+            setup.token
+        ),
+        format!("/flags/definitions?v=2&token={}", setup.token),
+    ] {
+        let same = setup
+            .sdk(Method::GET, &path, &[("authorization", &bearer)])
+            .await;
+        assert_eq!(
+            (same.status, same.header(header::ETAG)),
+            (StatusCode::OK, etag.as_str()),
+            "{path}"
+        );
+    }
+
+    let (status, _) = setup
+        .send(
+            Method::PATCH,
+            &format!("{}/", pro["id"]),
+            json!({"name": "Pro plan"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let changed = setup.definitions(&key, &[("if-none-match", &etag)]).await;
+    assert_eq!(
+        changed.status,
+        StatusCode::OK,
+        "a flag write gives a new body"
+    );
+    assert_ne!(changed.header(header::ETAG), etag);
+    let etag = changed.header(header::ETAG).to_owned();
+    setup
+        .ingest(&[(
+            "$groupidentify",
+            "ann",
+            json!({"$group_type": "team", "$group_key": "core", "$group_set": {"size": 3}}),
+        )])
+        .await;
+    let grouped = setup.definitions(&key, &[("if-none-match", &etag)]).await;
+    assert_eq!(
+        grouped.status,
+        StatusCode::OK,
+        "a new group type gives a new body"
+    );
+    assert_eq!(
+        grouped.json()["group_type_mapping"],
+        json!({"0": "company", "1": "team"})
+    );
+}
+
+#[tokio::test]
+async fn local_evaluation_refuses_as_posthogs_flags_service_does() {
+    let setup = Setup::new().await;
+    let key = setup.personal_key().await;
+    let with_token = format!("/flags/definitions?token={}", setup.token);
+    type Case<'a> = (String, Vec<(&'a str, &'a str)>, StatusCode, Value);
+    let cases: Vec<Case> = vec![
+        (
+            "/flags/definitions".into(),
+            vec![],
+            StatusCode::UNAUTHORIZED,
+            authentication_error(
+                "not_authenticated",
+                "Authentication credentials were not provided.",
+            ),
+        ),
+        (
+            "/flags/definitions".into(),
+            vec![("authorization", "Bearer phs_unknown")],
+            StatusCode::UNAUTHORIZED,
+            authentication_error("authentication_failed", "Secret API token is invalid."),
+        ),
+        (
+            "/flags/definitions?token=phc_nobody".into(),
+            vec![],
+            StatusCode::UNAUTHORIZED,
+            authentication_error(
+                "authentication_failed",
+                "The provided API key is invalid or has expired. Please check your API key and try again.",
+            ),
+        ),
+        (
+            "/flags/definitions?token=".into(),
+            vec![],
+            StatusCode::UNAUTHORIZED,
+            authentication_error(
+                "authentication_failed",
+                "The provided API key is invalid or has expired. Please check your API key and try again.",
+            ),
+        ),
+        (
+            with_token.clone(),
+            vec![],
+            StatusCode::UNAUTHORIZED,
+            authentication_error(
+                "not_authenticated",
+                "Authentication credentials were not provided.",
+            ),
+        ),
+        (
+            with_token.clone(),
+            vec![("authorization", "Bearer phx_unknown")],
+            StatusCode::UNAUTHORIZED,
+            authentication_error("authentication_failed", "Personal API key is invalid."),
+        ),
+        (
+            with_token.clone(),
+            vec![("authorization", "Bearer oauth_or_anything")],
+            StatusCode::UNAUTHORIZED,
+            authentication_error("authentication_failed", "Personal API key is invalid."),
+        ),
+        (
+            with_token.clone(),
+            vec![("authorization", "Bearer phs_unknown")],
+            StatusCode::UNAUTHORIZED,
+            authentication_error("authentication_failed", "Secret API token is invalid."),
+        ),
+        (
+            with_token.clone(),
+            vec![("cookie", setup.cookie.as_str())],
+            StatusCode::UNAUTHORIZED,
+            authentication_error(
+                "not_authenticated",
+                "Authentication credentials were not provided.",
+            ),
+        ),
+    ];
+    for (path, headers, status, body) in cases {
+        let answer = setup.sdk(Method::GET, &path, &headers).await;
+        assert_eq!(
+            (answer.status, answer.json()),
+            (status, body),
+            "{path} {headers:?}"
+        );
+    }
+    let bearer = format!("Bearer {key}");
+    let untokened = setup
+        .sdk(
+            Method::GET,
+            "/flags/definitions",
+            &[("authorization", &bearer)],
+        )
+        .await;
+    assert_eq!(untokened.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        String::from_utf8(untokened.body).unwrap(),
+        "The 'token' query parameter is required unless authenticating with a phs_-prefixed token."
+    );
+
+    let head = setup.sdk(Method::HEAD, "/flags/definitions", &[]).await;
+    assert_eq!(
+        (head.status, head.header(header::CONTENT_TYPE)),
+        (StatusCode::OK, "application/json")
+    );
+    let options = setup.sdk(Method::OPTIONS, "/flags/definitions", &[]).await;
+    assert_eq!(
+        options.status,
+        StatusCode::OK,
+        "intake's CORS layer answers every OPTIONS"
+    );
+    let post = setup
+        .sdk(Method::POST, "/api/feature_flag/local_evaluation/", &[])
+        .await;
+    assert_eq!(
+        (post.status, post.header(header::ALLOW)),
+        (StatusCode::METHOD_NOT_ALLOWED, "GET, OPTIONS, HEAD")
+    );
+}
+
+#[tokio::test]
+async fn local_evaluation_bounds_its_query_and_headers() {
+    let setup = Setup::new().await;
+    let key = setup.personal_key().await;
+    let bearer = format!("Bearer {key}");
+    let base = format!("/flags/definitions?token={}&pad=", setup.token);
+    let query_of = |bytes: usize| {
+        format!(
+            "{base}{}",
+            "a".repeat(bytes - (base.len() - "/flags/definitions?".len()))
+        )
+    };
+    let at = setup
+        .sdk(Method::GET, &query_of(2048), &[("authorization", &bearer)])
+        .await;
+    assert_eq!(at.status, StatusCode::OK);
+    let past = setup
+        .sdk(Method::GET, &query_of(2049), &[("authorization", &bearer)])
+        .await;
+    assert_eq!(past.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        String::from_utf8(past.body).unwrap(),
+        "The query string is longer than 2048 bytes."
+    );
+
+    let etag = |bytes: usize| "e".repeat(bytes);
+    let at = setup
+        .definitions(&key, &[("if-none-match", &etag(1024))])
+        .await;
+    assert_eq!(at.status, StatusCode::OK);
+    let past = setup
+        .definitions(&key, &[("if-none-match", &etag(1025))])
+        .await;
+    assert_eq!(past.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        String::from_utf8(past.body).unwrap(),
+        "The If-None-Match header is longer than 1024 bytes."
+    );
+    let long_key =
+        |bytes: usize| format!("{key}{}", "k".repeat(bytes - "Bearer ".len() - key.len()));
+    let at = setup.definitions(&long_key(1024), &[]).await;
+    assert_eq!(
+        at.json(),
+        authentication_error("authentication_failed", "Personal API key is invalid.")
+    );
+    let past = setup.definitions(&long_key(1025), &[]).await;
+    assert_eq!(past.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        String::from_utf8(past.body).unwrap(),
+        "The Authorization header is longer than 1024 bytes."
+    );
+}
+
+#[tokio::test]
+async fn local_evaluation_answers_only_the_tokens_project() {
+    let mut setup = Setup::new().await;
+    setup.boolean("shop-flag").await;
+    let shop = setup.token.clone();
+    setup.switch(setup.create_project("Blog").await);
+    setup.boolean("blog-flag").await;
+    let key = setup.personal_key().await;
+    let keys = |answer: &Answer| -> Vec<String> {
+        answer.json()["flags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|flag| flag["key"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(keys(&setup.definitions(&key, &[]).await), ["blog-flag"]);
+    let blog_etag = setup
+        .definitions(&key, &[])
+        .await
+        .header(header::ETAG)
+        .to_owned();
+    setup.token = shop;
+    let answer = setup
+        .definitions(&key, &[("if-none-match", &blog_etag)])
+        .await;
+    assert_eq!(
+        answer.status,
+        StatusCode::OK,
+        "another project's etag is not this one's"
+    );
+    assert_eq!(keys(&answer), ["shop-flag"]);
+}
+
+#[tokio::test]
+async fn local_evaluation_builds_once_per_generation_and_holds_each_answer_in_the_budget() {
+    use oxtrail::flags::store::Snapshots;
+    let mut shared = None;
+    let setup = Setup::with(|state| {
+        state.in_flight = Budget::new(72 * 1024);
+        shared = Some(state.flags.clone());
+    })
+    .await;
+    let snapshots: Snapshots = shared.unwrap();
+    let mut big = Vec::new();
+    for index in 0..8 {
+        let flag = json!({"key": format!("big-{index}"), "name": "n".repeat(3_800),
+            "filters": {"groups": [{"properties": [], "rollout_percentage": 100}]}});
+        big.push(setup.create(flag).await["id"].as_i64().unwrap());
+    }
+    let key = setup.personal_key().await;
+    let number: i64 = setup.project.parse().unwrap();
+    assert_eq!(setup.definitions(&key, &[]).await.status, StatusCode::OK);
+    let first = snapshots
+        .definitions(setup.project_id, number, Vec::new())
+        .await
+        .ok()
+        .unwrap();
+    let again = snapshots
+        .definitions(setup.project_id, number, Vec::new())
+        .await
+        .ok()
+        .unwrap();
+    assert!(
+        std::sync::Arc::ptr_eq(&first, &again),
+        "built once for the generation"
+    );
+    assert!(
+        first.bytes.len() > 24_600 && first.bytes.len() < 36_000,
+        "{}",
+        first.bytes.len()
+    );
+
+    let bearer = format!("Bearer {key}");
+    let request = || {
+        Request::get(format!("/flags/definitions?token={}", setup.token))
+            .header("authorization", &bearer)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let unread = setup.app.clone().oneshot(request()).await.unwrap();
+    assert_eq!(unread.status(), StatusCode::OK);
+    let second = setup.app.clone().oneshot(request()).await.unwrap();
+    assert_eq!(second.status(), StatusCode::OK, "two bodies fit in 72 KiB");
+    let third = setup.app.clone().oneshot(request()).await.unwrap();
+    assert_eq!(
+        third.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "two unsent bodies hold the budget"
+    );
+    assert_eq!(third.headers()[header::RETRY_AFTER], "1");
+    drop((unread, second));
+    assert_eq!(setup.definitions(&key, &[]).await.status, StatusCode::OK);
+
+    for id in big {
+        let (status, _) = setup
+            .send(Method::PATCH, &format!("{id}/"), json!({"name": "small"}))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let rebuilt = snapshots
+        .definitions(setup.project_id, number, Vec::new())
+        .await
+        .ok()
+        .unwrap();
+    assert!(
+        !std::sync::Arc::ptr_eq(&first, &rebuilt),
+        "a write forgets the body"
+    );
+    assert!(rebuilt.bytes.len() < 5_000, "{}", rebuilt.bytes.len());
+}
+
+#[tokio::test]
+async fn local_evaluation_builds_in_a_flags_turn() {
+    use oxtrail::flags::gate::Gate;
+    use oxtrail::flags::store::Snapshots;
+    let mut shared = None;
+    let setup = Setup::with(|state| {
+        let snapshots = Snapshots::with_gate(
+            state.db.clone(),
+            Gate::new(1, 0, std::time::Duration::from_secs(60)),
+        );
+        state.flags = snapshots.clone();
+        shared = Some(snapshots);
+    })
+    .await;
+    let snapshots = shared.unwrap();
+    setup.boolean("a").await;
+    let key = setup.personal_key().await;
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let held = tokio::spawn({
+        let snapshots = snapshots.clone();
+        async move { snapshots.gate().run(move || wait.recv().ok()).await }
+    });
+    while snapshots.gate().free_turns() > 0 {
+        tokio::task::yield_now().await;
+    }
+    let busy = setup.definitions(&key, &[]).await;
+    assert_eq!(busy.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(busy.header(header::RETRY_AFTER), "1");
+    release.send(()).unwrap();
+    held.await.unwrap().unwrap();
+    assert_eq!(setup.definitions(&key, &[]).await.status, StatusCode::OK);
+}
+
+impl Setup {
+    async fn remote_config(&self, flag: &str, query: &str, headers: &[(&str, &str)]) -> Answer {
+        let path = format!("/api/projects/@current/feature_flags/{flag}/remote_config?{query}");
+        self.sdk(Method::GET, &path, headers).await
+    }
+
+    async fn remote_flag(&self, key: &str, payload: Value) -> i64 {
+        let flag = json!({"key": key, "is_remote_configuration": true, "filters": {"payloads": {"true": payload}}});
+        self.create(flag).await["id"].as_i64().unwrap()
+    }
+}
+
+#[tokio::test]
+async fn remote_config_answers_the_payload_by_key_or_id_with_an_etag() {
+    let setup = Setup::new().await;
+    let id = setup.remote_flag("limits", json!("{\"limit\": 5}")).await;
+    let key = setup.personal_key().await;
+    let bearer = format!("Bearer {key}");
+    let auth = [("authorization", bearer.as_str())];
+    let token = format!("token={}", setup.token);
+    let by_key = setup.remote_config("limits", &token, &auth).await;
+    assert_eq!(by_key.status, StatusCode::OK);
+    assert_eq!(
+        by_key.json(),
+        json!("{\"limit\": 5}"),
+        "the stored text, as a JSON string"
+    );
+    assert_eq!(by_key.header(header::CONTENT_TYPE), "application/json");
+    assert_eq!(by_key.header(header::CACHE_CONTROL), "private, no-cache");
+    assert_eq!(by_key.header(header::VARY), "Authorization");
+    let etag = by_key.header(header::ETAG).to_owned();
+    assert_eq!(
+        etag, "W/\"9e9202c40e709890\"",
+        "PostHog's etag of this body: SHA-256's first 16 hex digits"
+    );
+    let by_id = setup.remote_config(&id.to_string(), &token, &auth).await;
+    assert_eq!(
+        (by_id.body.clone(), by_id.header(header::ETAG).to_owned()),
+        (by_key.body.clone(), etag.clone())
+    );
+    let alias = setup
+        .remote_config("limits", &format!("token=&api_key={}", setup.token), &auth)
+        .await;
+    assert_eq!(
+        alias.body, by_key.body,
+        "api_key, with an empty token absent"
+    );
+    let slashed = setup
+        .sdk(
+            Method::GET,
+            &format!(
+                "/api/projects/{}/feature_flags/limits/remote_config/?{token}",
+                setup.project
+            ),
+            &auth,
+        )
+        .await;
+    assert_eq!(slashed.body, by_key.body);
+    let unchanged = setup
+        .remote_config(
+            "limits",
+            &token,
+            &[auth[0], ("if-none-match", etag.as_str())],
+        )
+        .await;
+    assert_eq!(unchanged.status, StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        (
+            unchanged.header(header::ETAG),
+            unchanged.header(header::CACHE_CONTROL),
+            unchanged.header(header::VARY)
+        ),
+        (etag.as_str(), "private, no-cache", "Authorization")
+    );
+
+    setup
+        .create(json!({"key": "empty", "is_remote_configuration": true, "filters": {}}))
+        .await;
+    let empty = setup.remote_config("empty", &token, &auth).await;
+    assert_eq!((empty.status, empty.body.len()), (StatusCode::OK, 0));
+    assert_eq!(
+        empty.header(header::CONTENT_TYPE),
+        "",
+        "an empty body has no content type"
+    );
+    assert!(empty.header(header::ETAG).starts_with("W/\""));
+    let (status, _) = setup
+        .send(Method::PATCH, &format!("{id}/"), json!({"active": false}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let disabled = setup.remote_config("limits", &token, &auth).await;
+    assert_eq!(
+        (disabled.status, String::from_utf8(disabled.body).unwrap()),
+        (StatusCode::OK, "null".into())
+    );
+    setup.boolean("plain").await;
+    assert_eq!(
+        setup.remote_config("plain", &token, &auth).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        setup.remote_config("nothing", &token, &auth).await.status,
+        StatusCode::NOT_FOUND
+    );
+    let deleted = setup.remote_flag("deleted", json!("1")).await;
+    let (status, _) = setup
+        .send(
+            Method::PATCH,
+            &format!("{deleted}/"),
+            json!({"deleted": true}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        setup.remote_config("deleted", &token, &auth).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn remote_config_refuses_as_posthogs_flags_service_does() {
+    let setup = Setup::new().await;
+    setup.remote_flag("limits", json!("{\"limit\": 5}")).await;
+    let key = setup.personal_key().await;
+    let token = format!("token={}", setup.token);
+    let none = setup.remote_config("limits", &token, &[]).await;
+    assert_eq!(
+        (none.status, none.json()),
+        (
+            StatusCode::UNAUTHORIZED,
+            authentication_error(
+                "not_authenticated",
+                "Authentication credentials were not provided."
+            )
+        )
+    );
+    let secret = setup
+        .remote_config("limits", &token, &[("authorization", "Bearer phs_x")])
+        .await;
+    assert_eq!(
+        secret.json(),
+        authentication_error("authentication_failed", "Secret API token is invalid.")
+    );
+    let unknown = setup
+        .remote_config("limits", &token, &[("authorization", "Bearer phx_x")])
+        .await;
+    assert_eq!(
+        unknown.json(),
+        authentication_error("authentication_failed", "Personal API key is invalid.")
+    );
+    let bearer = format!("Bearer {key}");
+    let stranger = setup
+        .remote_config("limits", "token=phc_nobody", &[("authorization", &bearer)])
+        .await;
+    assert_eq!(
+        (stranger.status, stranger.body.len()),
+        (StatusCode::UNAUTHORIZED, 0)
+    );
+    let cookie = setup
+        .remote_config("limits", &token, &[("cookie", setup.cookie.as_str())])
+        .await;
+    assert_eq!(
+        cookie.status,
+        StatusCode::UNAUTHORIZED,
+        "SDK routes take keys, not sessions"
+    );
+
+    let auth = [("authorization", bearer.as_str())];
+    let at = setup.remote_config(&"k".repeat(400), &token, &auth).await;
+    assert_eq!(at.status, StatusCode::NOT_FOUND);
+    let past = setup.remote_config(&"k".repeat(401), &token, &auth).await;
+    assert_eq!(past.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        String::from_utf8(past.body).unwrap(),
+        "The flag key is longer than 400 characters."
+    );
+    let padded = |bytes: usize| {
+        format!(
+            "{token}&pad={}",
+            "a".repeat(bytes - token.len() - "&pad=".len())
+        )
+    };
+    assert_eq!(
+        setup
+            .remote_config("limits", &padded(2048), &auth)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        setup
+            .remote_config("limits", &padded(2049), &auth)
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
+    let etag = |bytes: usize| "e".repeat(bytes);
+    let at = setup
+        .remote_config("limits", &token, &[auth[0], ("if-none-match", &etag(1024))])
+        .await;
+    assert_eq!(at.status, StatusCode::OK);
+    let past = setup
+        .remote_config("limits", &token, &[auth[0], ("if-none-match", &etag(1025))])
+        .await;
+    assert_eq!(past.status, StatusCode::BAD_REQUEST);
+
+    let path = "/api/projects/@current/feature_flags/limits/remote_config";
+    let head = setup.sdk(Method::HEAD, path, &[]).await;
+    assert_eq!(head.status, StatusCode::OK);
+    let options = setup.sdk(Method::OPTIONS, path, &[]).await;
+    assert_eq!(
+        (options.status, options.header(header::ALLOW)),
+        (StatusCode::NO_CONTENT, "GET, OPTIONS, HEAD")
+    );
+    let post = setup.sdk(Method::POST, path, &[]).await;
+    assert_eq!(
+        (post.status, post.header(header::ALLOW)),
+        (StatusCode::METHOD_NOT_ALLOWED, "GET, OPTIONS, HEAD")
+    );
+}
+
+#[tokio::test]
+async fn remote_config_stays_in_the_tokens_project_by_id_key_and_path() {
+    let mut setup = Setup::new().await;
+    let shop_id = setup.remote_flag("shop-only", json!("\"shop\"")).await;
+    let shop_project = setup.project.clone();
+    let shop_token = setup.token.clone();
+    setup.switch(setup.create_project("Blog").await);
+    setup.remote_flag("blog-only", json!("\"blog\"")).await;
+    let key = setup.personal_key().await;
+    let bearer = format!("Bearer {key}");
+    let auth = [("authorization", bearer.as_str())];
+    let blog = format!("token={}", setup.token);
+    assert_eq!(
+        setup.remote_config("blog-only", &blog, &auth).await.json(),
+        json!("\"blog\"")
+    );
+    assert_eq!(
+        setup.remote_config("shop-only", &blog, &auth).await.status,
+        StatusCode::NOT_FOUND,
+        "by key"
+    );
+    assert_eq!(
+        setup
+            .remote_config(&shop_id.to_string(), &blog, &auth)
+            .await
+            .status,
+        StatusCode::NOT_FOUND,
+        "by id"
+    );
+    let shop_path =
+        format!("/api/projects/{shop_project}/feature_flags/shop-only/remote_config?{blog}");
+    assert_eq!(
+        setup.sdk(Method::GET, &shop_path, &auth).await.status,
+        StatusCode::NOT_FOUND,
+        "by path"
+    );
+    let blog_under_shop =
+        format!("/api/projects/{shop_project}/feature_flags/blog-only/remote_config?{blog}");
+    assert_eq!(
+        setup.sdk(Method::GET, &blog_under_shop, &auth).await.status,
+        StatusCode::NOT_FOUND,
+        "a path naming another project than the token's"
+    );
+    let shop = format!("token={shop_token}");
+    assert_eq!(
+        setup.remote_config("shop-only", &shop, &auth).await.json(),
+        json!("\"shop\"")
+    );
+    let by_number = format!("/api/projects/{shop_project}/feature_flags/shop-only/remote_config");
+    assert_eq!(
+        setup.sdk(Method::GET, &by_number, &auth).await.json(),
+        json!("\"shop\""),
+        "without a token the path names the project, which any key of the instance may read"
+    );
+    let missing = setup
+        .sdk(
+            Method::GET,
+            "/api/projects/999999/feature_flags/shop-only/remote_config",
+            &auth,
+        )
+        .await;
+    assert_eq!(
+        (missing.status, missing.body.len()),
+        (StatusCode::NOT_FOUND, 0)
+    );
+}
+
+#[tokio::test]
+async fn remote_config_holds_each_answer_in_the_budget() {
+    let setup = Setup::with(|state| state.in_flight = Budget::new(72 * 1024)).await;
+    let payload = format!("{{\"text\": \"{}\"}}", "x".repeat(30_000));
+    setup.remote_flag("big", json!(payload)).await;
+    let key = setup.personal_key().await;
+    let bearer = format!("Bearer {key}");
+    let request = || {
+        Request::get(format!(
+            "/api/projects/@current/feature_flags/big/remote_config/?token={}",
+            setup.token
+        ))
+        .header("authorization", &bearer)
+        .body(Body::empty())
+        .unwrap()
+    };
+    let unread = setup.app.clone().oneshot(request()).await.unwrap();
+    assert_eq!(unread.status(), StatusCode::OK);
+    let second = setup.app.clone().oneshot(request()).await.unwrap();
+    assert_eq!(second.status(), StatusCode::OK, "two answers fit in 72 KiB");
+    let third = setup.app.clone().oneshot(request()).await.unwrap();
+    assert_eq!(
+        third.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "two unsent answers hold the budget"
+    );
+    assert_eq!(third.headers()[header::RETRY_AFTER], "1");
+    drop((unread, second));
+    let after = setup.app.clone().oneshot(request()).await.unwrap();
+    assert_eq!(after.status(), StatusCode::OK, "sent answers give it back");
 }

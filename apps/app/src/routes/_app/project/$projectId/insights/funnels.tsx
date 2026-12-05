@@ -7,6 +7,7 @@ import { FunnelResult } from "@/components/insight-result";
 import { SaveInsight } from "@/components/save-insight";
 import { ApiError, type FunnelStep, api } from "@/lib/api";
 import { type DateRange, RANGES, oneOf, rangeLabel } from "@/lib/insights";
+import { propertyName } from "@/lib/property-names";
 
 const ORDERS = [
   ["ordered", "In order"],
@@ -235,7 +236,7 @@ function Funnels() {
             <NativeSelectOption value="">Nothing</NativeSelectOption>
             {[...new Set([...properties, search.breakdown ?? ""].filter(Boolean))].map((name) => (
               <NativeSelectOption key={name} value={name}>
-                {name}
+                {propertyName(name)}
               </NativeSelectOption>
             ))}
           </NativeSelect>
@@ -243,7 +244,10 @@ function Funnels() {
       </div>
 
       {error ? (
-        <p role="alert" className="border border-destructive p-3 text-sm text-destructive">
+        <p
+          role="alert"
+          className="rounded-lg border border-destructive p-3 text-sm text-destructive"
+        >
           {error}
         </p>
       ) : null}
@@ -257,7 +261,7 @@ function Funnels() {
             <p className="text-sm text-muted-foreground">
               {rangeLabel(search.range)}, within{" "}
               {WINDOWS.find(([value]) => value === search.window)?.[1]}
-              {search.breakdown ? `, by ${search.breakdown}` : ""}
+              {search.breakdown ? `, by ${propertyName(search.breakdown)}` : ""}
             </p>
           </div>
           <FunnelResult steps={steps} label="Funnel" />

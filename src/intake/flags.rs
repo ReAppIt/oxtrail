@@ -329,7 +329,7 @@ pub async fn flags(
         distinct_id,
         known_absent,
         inputs,
-        job,
+        Box::new(move |matcher| answer(matcher, job)),
     )
     .await;
     match answer {
@@ -355,24 +355,72 @@ struct Job {
     held: Held,
 }
 
+/// What the last turn makes of the matcher once its reads are done.
+type Finish<T> = Box<dyn FnOnce(Matcher) -> T + Send>;
+
 /// Where an evaluation stands between turns.
-enum Step {
-    Answered(Vec<u8>),
-    GroupTypes(Box<Pending>),
-    Reads(Box<Pending>),
+enum Step<T> {
+    Answered(T),
+    GroupTypes(Box<Pending<T>>),
+    Reads(Box<Pending<T>>),
 }
 
-struct Pending {
+struct Pending<T> {
     matcher: Matcher,
     reads: Option<Reads>,
     continuity: Option<ContinuityRead>,
-    job: Job,
+    finish: Finish<T>,
+}
+
+/// What an API request evaluates: a distinct id, its groups, the flags it asks for (with their dependencies),
+/// and the person's stored properties as overrides when the caller read them; stored groups are still read.
+pub(crate) struct Ask {
+    pub distinct_id: String,
+    pub groups: Map<String, Value>,
+    pub flag_keys: Option<Vec<String>>,
+    pub person: Option<Map<String, Value>>,
+}
+
+/// Evaluates `snapshot` for an API request as `/flags` does, in turns of the same gate with the same reads and
+/// work bound, for every runtime and without GeoIP; `finish` runs in the last turn.
+pub(crate) async fn evaluate_for<T: Send + 'static>(
+    state: &AppState,
+    project: uuid::Uuid,
+    snapshot: Arc<Snapshot>,
+    ask: Ask,
+    finish: impl FnOnce(Matcher) -> T + Send + 'static,
+) -> Result<T, Busy> {
+    let mut request = Map::new();
+    request.insert("groups".into(), Value::Object(ask.groups));
+    if let Some(keys) = ask.flag_keys {
+        request.insert("flag_keys".into(), Value::from(keys));
+    }
+    if let Some(person) = ask.person {
+        request.insert("person_properties".into(), Value::Object(person));
+    }
+    let inputs = Inputs {
+        runtime: Some(Runtime::All),
+        only_survey_flags: false,
+        only_use_override_person_properties: false,
+        geoip: Vec::new(),
+    };
+    evaluate(
+        state,
+        project,
+        snapshot,
+        request,
+        ask.distinct_id,
+        KnownAbsent::default(),
+        inputs,
+        Box::new(finish),
+    )
+    .await
 }
 
 /// Evaluates the request's flags in turns of the gate, reading between turns only what they need: group types,
 /// then the person, groups and continuity overrides.
 #[allow(clippy::too_many_arguments)]
-async fn evaluate(
+async fn evaluate<T: Send + 'static>(
     state: &AppState,
     project: uuid::Uuid,
     snapshot: Arc<Snapshot>,
@@ -380,8 +428,8 @@ async fn evaluate(
     distinct_id: String,
     known_absent: KnownAbsent,
     inputs: Inputs,
-    job: Job,
-) -> Result<Vec<u8>, Busy> {
+    finish: Finish<T>,
+) -> Result<T, Busy> {
     let gate = state.flags.gate();
     let shared = Arc::clone(&snapshot);
     let mut step = gate
@@ -406,10 +454,10 @@ async fn evaluate(
                     matcher,
                     reads: None,
                     continuity: None,
-                    job,
+                    finish,
                 }));
             }
-            plan(matcher, job)
+            plan(matcher, finish)
         })
         .await?;
     if let Step::GroupTypes(mut pending) = step {
@@ -432,7 +480,7 @@ async fn evaluate(
         step = gate
             .run(move || {
                 pending.matcher.set_group_types(types);
-                plan(pending.matcher, pending.job)
+                plan(pending.matcher, pending.finish)
             })
             .await?;
     }
@@ -445,7 +493,7 @@ async fn evaluate(
         mut matcher,
         reads,
         continuity,
-        job,
+        finish,
     } = *pending;
     let stored = match &reads {
         Some(reads) => {
@@ -464,23 +512,23 @@ async fn evaluate(
         if let Some(overrides) = overrides {
             matcher.set_continuity(overrides);
         }
-        answer(matcher, job)
+        finish(matcher)
     })
     .await
 }
 
 /// The reads the matcher needs next, or its answer when it needs none.
-fn plan(mut matcher: Matcher, job: Job) -> Step {
+fn plan<T>(mut matcher: Matcher, finish: Finish<T>) -> Step<T> {
     let reads = matcher.reads();
     let continuity = matcher.continuity();
     if reads.is_none() && continuity.is_none() {
-        return Step::Answered(answer(matcher, job));
+        return Step::Answered(finish(matcher));
     }
     Step::Reads(Box::new(Pending {
         matcher,
         reads,
         continuity,
-        job,
+        finish,
     }))
 }
 
@@ -922,7 +970,7 @@ fn held_bytes(
 }
 
 /// [`held_bytes`] as the answer, or `refused` past the budget.
-fn answer_built(
+pub(crate) fn answer_built(
     state: &AppState,
     estimate: usize,
     content_type: &'static str,
@@ -965,11 +1013,6 @@ fn light(headers: &HeaderMap, compression: Option<&str>, body: &[u8]) -> bool {
         && !headers.contains_key(header::CONTENT_ENCODING)
         && compression.is_none_or(|compression| compression.eq_ignore_ascii_case("base64"))
         && !decode::is_gzip(body)
-}
-
-/// `/flags/definitions`: local evaluation, which Oxtrail doesn't serve yet; a JSON 404 the SDKs can read.
-pub async fn definitions() -> Response {
-    crate::api::not_served("/api/feature_flag/local_evaluation/")
 }
 
 pub async fn config(

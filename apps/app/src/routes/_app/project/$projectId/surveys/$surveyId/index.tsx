@@ -1,15 +1,23 @@
 import { Button, buttonVariants } from "@oxtrail/ui/components/button";
 import { Label } from "@oxtrail/ui/components/label";
 import { NativeSelect, NativeSelectOption } from "@oxtrail/ui/components/native-select";
+import { Switch } from "@oxtrail/ui/components/switch";
 import { Link, createFileRoute, getRouteApi, useNavigate, useRouter } from "@tanstack/react-router";
 import { CircleAlert } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useRef, useState } from "react";
 
-import { QuestionResults, SurveyTotals, openAnswers } from "@/components/survey-results";
-import { ApiError, type Survey, api } from "@/lib/api";
+import {
+  type Archive,
+  type ResultScope,
+  QuestionResults,
+  ResponseList,
+  SurveyTotals,
+  firstPages,
+} from "@/components/survey-results";
+import { ApiError, type Survey, type SurveyResponse, api } from "@/lib/api";
 import { formatTime } from "@/lib/format";
 import { oneOf } from "@/lib/insights";
-import { STATUS_NAMES, SURVEY_TYPES, statusOf } from "@/lib/surveys";
+import { STATUS_NAMES, SURVEY_TYPES, failureOf, statusOf } from "@/lib/surveys";
 
 const project = getRouteApi("/_app/project/$projectId");
 
@@ -22,7 +30,7 @@ const RESULT_RANGES = [
 ] as const;
 
 type ResultRange = (typeof RESULT_RANGES)[number][0];
-type SurveySearch = { range?: Exclude<ResultRange, "all"> };
+type SurveySearch = { range?: Exclude<ResultRange, "all">; archived?: "hidden" };
 
 /** A range for the address and the API: none for the default, since the survey started. */
 function rangeOf(value: unknown) {
@@ -30,22 +38,40 @@ function rangeOf(value: unknown) {
   return range === "all" ? undefined : range;
 }
 
+async function resultsOf(projectId: string, survey: Survey, scope: ResultScope) {
+  try {
+    const [stats, pages, archived] = await Promise.all([
+      api.surveyStats(projectId, survey.id, {
+        date_from: scope.since,
+        exclude_archived: scope.hideArchived ? "true" : undefined,
+      }),
+      firstPages(projectId, survey, scope),
+      api.archivedSurveyResponses(projectId, survey.id),
+    ]);
+    return { stats, pages, archived, failure: null };
+  } catch (error) {
+    if (!(error instanceof ApiError) || ![400, 429].includes(error.status)) throw error;
+    return { stats: null, pages: null, archived: [], failure: failureOf(error) };
+  }
+}
+
 export const Route = createFileRoute("/_app/project/$projectId/surveys/$surveyId/")({
   head: () => ({ meta: [{ title: "Survey · Oxtrail" }] }),
   validateSearch: (search: Record<string, unknown>): SurveySearch => ({
     range: rangeOf(search.range),
+    archived: search.archived === "hidden" ? "hidden" : undefined,
   }),
   loaderDeps: ({ search }) => search,
   loader: async ({ params, deps }) => {
-    const since = deps.range;
     const survey = await api.survey(params.projectId, params.surveyId);
-    if (!survey.start_date) return { survey, stats: null, answers: {}, responses: 0 };
-    const [stats, answers, counts] = await Promise.all([
-      api.surveyStats(params.projectId, survey.id, since),
-      openAnswers(params.projectId, survey, since),
-      api.surveyResponseCounts(params.projectId, [survey.id]),
-    ]);
-    return { survey, stats, answers, responses: counts[survey.id] ?? 0 };
+    // The delete confirmation's count; null when it can't be read now.
+    const responses = api.surveyResponseCounts(params.projectId, [survey.id]).then(
+      (counts) => counts[survey.id] ?? 0,
+      () => null,
+    );
+    const scope = { since: deps.range, hideArchived: deps.archived === "hidden" };
+    const results = survey.start_date ? await resultsOf(params.projectId, survey, scope) : null;
+    return { survey, results, responses: await responses };
   },
   component: SurveyPage,
 });
@@ -57,22 +83,24 @@ const numberFormat = new Intl.NumberFormat();
 function since(survey: Survey) {
   switch (statusOf(survey)) {
     case "running":
-      return `Running since ${formatTime(survey.start_date ?? "")}`;
+      return `since ${formatTime(survey.start_date ?? "")}`;
     case "stopped":
-      return `Ran from ${formatTime(survey.start_date ?? "")} to ${formatTime(survey.end_date ?? "")}`;
+      return `ran from ${formatTime(survey.start_date ?? "")} to ${formatTime(survey.end_date ?? "")}`;
     case "archived":
-      return "Archived: no app shows it, and it's kept out of the list";
+      return "no app shows it, and it's kept out of the list";
     default:
-      return "Draft: no app shows it until you launch it";
+      return "no app shows it until you launch it";
   }
 }
 
 function SurveyPage() {
-  const { survey, stats, answers, responses } = Route.useLoaderData();
+  const { survey, results, responses } = Route.useLoaderData();
   const search = Route.useSearch();
   const { projectId } = Route.useParams();
   const navigate = useNavigate({ from: Route.fullPath });
+  const router = useRouter();
   const status = statusOf(survey);
+  const scope = { since: search.range, hideArchived: search.archived === "hidden" };
 
   return (
     <article className="grid grid-cols-[minmax(0,1fr)] gap-8">
@@ -114,52 +142,152 @@ function SurveyPage() {
           <h2 id="results-heading" className="text-lg font-semibold">
             Results
           </h2>
-          {stats ? (
-            <div className="grid gap-1">
-              <Label htmlFor="results-range">Date range</Label>
-              <NativeSelect
-                id="results-range"
-                value={search.range ?? "all"}
-                onChange={(change) =>
-                  void navigate({
-                    search: { range: rangeOf(change.target.value) },
-                  })
-                }
-                className="w-44"
-              >
-                {RESULT_RANGES.map(([value, label]) => (
-                  <NativeSelectOption key={value} value={value}>
-                    {label}
-                  </NativeSelectOption>
-                ))}
-              </NativeSelect>
+          {results ? (
+            <div className="flex flex-wrap items-end gap-4">
+              <Label className="h-8">
+                <Switch
+                  checked={scope.hideArchived}
+                  onCheckedChange={(checked) =>
+                    void navigate({
+                      search: (previous) => ({
+                        ...previous,
+                        archived: checked ? "hidden" : undefined,
+                      }),
+                    })
+                  }
+                />
+                Hide archived responses
+              </Label>
+              <div className="grid gap-1">
+                <Label htmlFor="results-range">Date range</Label>
+                <NativeSelect
+                  id="results-range"
+                  value={search.range ?? "all"}
+                  onChange={(change) =>
+                    void navigate({
+                      search: (previous) => ({ ...previous, range: rangeOf(change.target.value) }),
+                    })
+                  }
+                  className="w-44"
+                >
+                  {RESULT_RANGES.map(([value, label]) => (
+                    <NativeSelectOption key={value} value={value}>
+                      {label}
+                    </NativeSelectOption>
+                  ))}
+                </NativeSelect>
+              </div>
             </div>
           ) : null}
         </div>
-        {stats ? (
-          <>
-            <p className="text-sm text-muted-foreground">
-              {stats.start_date && stats.end_date
-                ? `${formatTime(stats.start_date)} to ${formatTime(stats.end_date)}. `
-                : ""}
-              A partial response, closed before the end, counts as sent.
-            </p>
-            <SurveyTotals stats={stats} />
-            <QuestionResults
-              projectId={projectId}
-              survey={survey}
-              stats={stats.per_question_stats ?? []}
-              answers={answers}
-              since={search.range}
-            />
-          </>
-        ) : (
+        {results === null ? (
           <p className="text-sm text-muted-foreground">
             Launch the survey to collect responses; they show here.
           </p>
+        ) : results.failure ? (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center gap-3 rounded-lg border border-destructive p-3 text-sm text-destructive"
+          >
+            <CircleAlert aria-hidden className="size-4 shrink-0" />
+            <span className="min-w-0 flex-1">{results.failure.message}</span>
+            {results.failure.busy ? (
+              <Button variant="outline" size="sm" onClick={() => void router.invalidate()}>
+                Try again
+              </Button>
+            ) : null}
+          </div>
+        ) : (
+          <Results
+            key={`${search.range ?? ""}:${scope.hideArchived}`}
+            survey={survey}
+            results={results}
+            scope={scope}
+          />
         )}
       </section>
     </article>
+  );
+}
+
+/** Totals, each question's results and every response, with the archive kept here for all of them. */
+function Results({
+  survey,
+  results,
+  scope,
+}: {
+  survey: Survey;
+  results: Awaited<ReturnType<typeof resultsOf>>;
+  scope: ResultScope;
+}) {
+  const { projectId } = Route.useParams();
+  const router = useRouter();
+  const heading = useRef<HTMLHeadingElement>(null);
+  const [uuids, setUuids] = useState<ReadonlySet<string>>(() => new Set(results.archived));
+  const [note, setNote] = useState("");
+  const [failure, setFailure] = useState("");
+  if (!results.stats || !results.pages) return null;
+
+  async function toggle(row: SurveyResponse) {
+    const archiving = !uuids.has(row.uuid);
+    const who = row.person?.name ?? row.distinct_id;
+    setNote("");
+    setFailure("");
+    try {
+      await api.archiveSurveyResponse(projectId, survey.id, row.uuid, archiving);
+    } catch (error) {
+      setFailure(failureOf(error).message);
+      return;
+    }
+    const next = new Set(uuids);
+    if (archiving) next.add(row.uuid);
+    else next.delete(row.uuid);
+    setUuids(next);
+    if (archiving && scope.hideArchived) {
+      heading.current?.focus();
+      await router.invalidate();
+      setNote(`The response from ${who} is archived; the results leave it out.`);
+    } else {
+      setNote(
+        archiving
+          ? `The response from ${who} is archived.`
+          : `The response from ${who} is no longer archived.`,
+      );
+    }
+  }
+
+  const archive: Archive = { uuids, toggle };
+  return (
+    <>
+      <p className="text-sm text-muted-foreground">
+        {results.stats.start_date && results.stats.end_date
+          ? `${formatTime(results.stats.start_date)} to ${formatTime(results.stats.end_date)}. `
+          : ""}
+        A partial response, closed before the end, counts as sent.
+        {scope.hideArchived
+          ? " Archived responses are left out of the totals and the lists; the counts by question still include them."
+          : ""}
+      </p>
+      <SurveyTotals stats={results.stats} />
+      <QuestionResults
+        projectId={projectId}
+        survey={survey}
+        stats={results.stats.per_question_stats ?? []}
+        pages={results.pages}
+        scope={scope}
+        archive={archive}
+      />
+      <ResponseList
+        projectId={projectId}
+        surveyId={survey.id}
+        first={results.pages.all}
+        scope={scope}
+        archive={archive}
+        headingRef={heading}
+        note={note}
+        failure={failure}
+      />
+    </>
   );
 }
 
@@ -168,11 +296,14 @@ function Confirm({
   label,
   question,
   children,
+  failure,
   onCancel,
 }: {
   label: string;
   question: ReactNode;
   children: ReactNode;
+  /** Shown under the buttons, where the person who pressed one looks. */
+  failure?: ReactNode;
   onCancel: () => void;
 }) {
   return (
@@ -184,12 +315,22 @@ function Confirm({
           Cancel
         </Button>
       </div>
+      {failure}
     </div>
   );
 }
 
+function Failure({ id, children }: { id?: string; children: ReactNode }) {
+  return (
+    <p id={id} role="alert" className="flex items-center gap-1 text-sm text-destructive">
+      <CircleAlert aria-hidden className="size-4 shrink-0" />
+      {children}
+    </p>
+  );
+}
+
 /** Launch, stop, resume, archive and delete, as the survey's status allows. */
-function Actions({ survey, responses }: { survey: Survey; responses: number }) {
+function Actions({ survey, responses }: { survey: Survey; responses: number | null }) {
   const { project: current } = project.useLoaderData();
   const { projectId } = Route.useParams();
   const router = useRouter();
@@ -208,11 +349,9 @@ function Actions({ survey, responses }: { survey: Survey; responses: number }) {
       await router.invalidate();
       setNote(done);
     } catch (error) {
-      setFailure(
-        error instanceof ApiError
-          ? error.message
-          : "Oxtrail can't be reached. Check your connection and try again.",
-      );
+      setFailure(failureOf(error).message);
+      // A step that went through before the failure, such as turning surveys on, shows.
+      await router.invalidate();
     }
   }
 
@@ -231,10 +370,11 @@ function Actions({ survey, responses }: { survey: Survey; responses: number }) {
       await api.deleteSurvey(projectId, survey.id);
       await navigate({ to: "/project/$projectId/surveys", params: { projectId } });
     } catch (error) {
-      setFailure(error instanceof ApiError ? error.message : "Not deleted. Try again.");
+      setFailure(failureOf(error).message);
     }
   }
 
+  const launchFailure = asking === "launch" && failure ? "launch-failure" : undefined;
   return (
     <section aria-label="Survey actions" className="grid gap-3">
       <div className="flex flex-wrap gap-2">
@@ -319,14 +459,26 @@ function Actions({ survey, responses }: { survey: Survey; responses: number }) {
               )}
             </>
           }
-          onCancel={() => setAsking(null)}
+          failure={launchFailure ? <Failure id={launchFailure}>{failure}</Failure> : null}
+          onCancel={() => {
+            setAsking(null);
+            setFailure("");
+          }}
         >
           {current.surveys_opt_in ? (
-            <Button onClick={() => void launch(false)}>Yes, launch</Button>
+            <Button onClick={() => void launch(false)} aria-describedby={launchFailure}>
+              Yes, launch
+            </Button>
           ) : (
             <>
-              <Button onClick={() => void launch(true)}>Turn surveys on and launch</Button>
-              <Button variant="outline" onClick={() => void launch(false)}>
+              <Button onClick={() => void launch(true)} aria-describedby={launchFailure}>
+                Turn surveys on and launch
+              </Button>
+              <Button
+                variant="outline"
+                onClick={() => void launch(false)}
+                aria-describedby={launchFailure}
+              >
                 Launch only
               </Button>
             </>
@@ -341,9 +493,11 @@ function Actions({ survey, responses }: { survey: Survey; responses: number }) {
             <>
               <p className="font-medium">Delete this survey?</p>
               <p>
-                {responses === 0
-                  ? "It has no responses yet."
-                  : `Its ${numberFormat.format(responses)} ${responses === 1 ? "response is" : "responses are"} deleted with it: its results can't be shown again.`}{" "}
+                {responses === null
+                  ? "Its responses are deleted with it: its results can't be shown again."
+                  : responses === 0
+                    ? "It has no responses yet."
+                    : `Its ${numberFormat.format(responses)} ${responses === 1 ? "response is" : "responses are"} deleted with it: its results can't be shown again.`}{" "}
                 The events stay in Events. This can't be undone.
               </p>
             </>
@@ -356,12 +510,7 @@ function Actions({ survey, responses }: { survey: Survey; responses: number }) {
         </Confirm>
       ) : null}
 
-      {failure ? (
-        <p role="alert" className="flex items-center gap-1 text-sm text-destructive">
-          <CircleAlert aria-hidden className="size-4 shrink-0" />
-          {failure}
-        </p>
-      ) : null}
+      {failure && !launchFailure ? <Failure>{failure}</Failure> : null}
       <p role="status" className="text-sm text-muted-foreground">
         {note}
       </p>

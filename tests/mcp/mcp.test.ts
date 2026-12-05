@@ -855,6 +855,26 @@ describe("feature flags", () => {
   }) =>
     (filters.groups[0] as { aggregation_group_type_index?: number | null })
       .aggregation_group_type_index ?? filters.aggregation_group_type_index;
+  /** Oxtrail's API for the seeded "Shop" project, with the seeded personal key. */
+  const shop = (path = "") => `${harness.oxtrail}/api/projects/${harness.seed.project}/${path}`;
+  const auth = () => ({ authorization: `Bearer ${harness.seed.key}` });
+  const read = async (path: string) => (await fetch(shop(path), { headers: auth() })).json();
+  /** Sends `batch` through Oxtrail's `/batch/` with the Shop project's token. */
+  async function capture(batch: object[]) {
+    const { api_token } = await read("");
+    const sent = await fetch(`${harness.oxtrail}/batch/`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ api_key: api_token, batch }),
+    });
+    expect(sent.status).toBe(200);
+  }
+  /** Waits up to 10 s for the writer: until `done` holds. */
+  async function until(done: () => Promise<boolean>) {
+    for (let attempt = 0; attempt < 200 && !(await done()); attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
 
   test("create-feature-flag, whose follow-up lookup of releases 404s harmlessly", async () => {
     for (const flag of [checkout, beta]) {
@@ -983,6 +1003,111 @@ describe("feature flags", () => {
     });
     const changed = oxtrailSaid(answer, flagPath("company-beta", "set_release_condition_rollout"));
     expect(changed.filters.groups[0].rollout_percentage).toBe(30);
+  });
+
+  test("feature-flags-evaluation-reasons-retrieve", async () => {
+    const keys = ["new-checkout", "company-beta"];
+    const alone = await answers("feature-flags-evaluation-reasons-retrieve", {
+      distinct_id: "alice",
+      flag_keys: keys,
+    });
+    expect(oxtrailSaid(alone, /\/evaluation_reasons\/\?/)).toMatchObject({
+      "new-checkout": {
+        value: true,
+        evaluation: { reason: "condition_match", condition_index: 0 },
+      },
+      "company-beta": { value: false, evaluation: { reason: "no_group_type" } },
+    });
+    // The groups tests deleted acme's `plan`; it comes back so the stored group decides.
+    await capture([
+      {
+        event: "$groupidentify",
+        distinct_id: "alice",
+        timestamp: new Date().toISOString(),
+        properties: { $group_type: "company", $group_key: "acme", $group_set: { plan: "pro" } },
+      },
+    ]);
+    await until(
+      async () =>
+        (await read("groups/find/?group_type_index=0&group_key=acme")).group_properties?.plan ===
+        "pro",
+    );
+    const grouped = await answers("feature-flags-evaluation-reasons-retrieve", {
+      distinct_id: "alice",
+      flag_keys: ["company-beta"],
+      groups: JSON.stringify({ company: "acme" }),
+    });
+    // sha1("company-beta.acme") puts acme at 41%, past the 30% rollout.
+    expect(oxtrailSaid(grouped, /\/evaluation_reasons\/\?/)).toEqual({
+      "company-beta": {
+        value: false,
+        evaluation: expect.objectContaining({ reason: "out_of_rollout_bound", condition_index: 0 }),
+      },
+    });
+  });
+
+  test("feature-flags-test-evaluation-create", async () => {
+    const person = await answers("feature-flags-test-evaluation-create", {
+      id: flags["new-checkout"],
+      distinct_id: "alice",
+    });
+    expect(oxtrailSaid(person, flagPath("new-checkout", "test_evaluation"))).toMatchObject({
+      flag_key: "new-checkout",
+      result: true,
+      reason: "condition_match",
+      condition_index: 0,
+      person_properties: { email: "alice@example.com" },
+      evaluation_distinct_id: "alice",
+    });
+    const group = await answers("feature-flags-test-evaluation-create", {
+      id: flags["company-beta"],
+      person_id: harness.seed.person,
+      groups: { company: "acme" },
+    });
+    expect(oxtrailSaid(group, flagPath("company-beta", "test_evaluation"))).toMatchObject({
+      flag_key: "company-beta",
+      result: false,
+      reason: "out_of_rollout_bound",
+      condition_index: 0,
+    });
+  });
+
+  test("feature-flags-my-flags-retrieve", async () => {
+    const answer = await answers(
+      "feature-flags-my-flags-retrieve",
+      { flag_keys: ["new-checkout"] },
+      "new-checkout",
+    );
+    expect(oxtrailSaid(answer, /\/my_flags\/\?/)).toEqual([
+      { feature_flag: expect.objectContaining({ key: "new-checkout" }), value: true },
+    ]);
+  });
+
+  test("feature-flags-status-retrieve, before and after a $feature_flag_called", async () => {
+    const unused = await answers("feature-flags-status-retrieve", { id: flags["new-checkout"] });
+    expect(oxtrailSaid(unused, flagPath("new-checkout", "status"))).toMatchObject({
+      status: "active",
+      reason: "Flag has no usage data yet",
+    });
+    await capture([
+      {
+        event: "$feature_flag_called",
+        distinct_id: "alice",
+        timestamp: new Date().toISOString(),
+        properties: { $feature_flag: "new-checkout", $feature_flag_response: true },
+      },
+    ]);
+    const status = `feature_flags/${flags["new-checkout"]}/status/`;
+    await until(async () => (await read(status)).reason === "Flag was called today");
+    const called = await answers(
+      "feature-flags-status-retrieve",
+      { id: flags["new-checkout"] },
+      "Flag was called today",
+    );
+    expect(oxtrailSaid(called, flagPath("new-checkout", "status")).status).toBe("active");
+    const listed = await answers("feature-flag-get-all", { search: "new-checkout" });
+    const [row] = oxtrailSaid(listed, /\/feature_flags\/\?/).results;
+    expect(Date.now() - Date.parse(row.last_called_at)).toBeLessThan(60_000);
   });
 
   test("feature-flag-archive and feature-flag-unarchive", async () => {
@@ -1247,18 +1372,6 @@ describe("tools Oxtrail has no endpoint for", () => {
       "feature-flag-restore-version",
       { id, version_number: 1, version: 1 },
       "feature flags versions restore",
-    ],
-    ["feature-flags-status-retrieve", { id }, "feature flags status"],
-    [
-      "feature-flags-evaluation-reasons-retrieve",
-      { distinct_id: "alice" },
-      "feature flags evaluation reasons",
-    ],
-    ["feature-flags-my-flags-retrieve", {}, "feature flags my flags"],
-    [
-      "feature-flags-test-evaluation-create",
-      { id, distinct_id: "alice" },
-      "feature flags test evaluation",
     ],
     [
       "feature-flags-user-blast-radius-create",
