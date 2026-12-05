@@ -1,4 +1,5 @@
 import type { Annotation } from "@/lib/annotations";
+import { namesSurveyAnswers, rememberQuestionLabels } from "@/lib/property-names";
 
 export type User = { id: string; email: string; name: string; is_admin: boolean };
 
@@ -459,12 +460,29 @@ export type SurveyStats = {
 export type SurveyResponse = {
   uuid: string;
   distinct_id: string;
+  /** The person behind `distinct_id`, null when none is stored. */
+  person: { id: string; name: string } | null;
   submitted_at: string;
   outcome: "completed" | "dismissed" | "abandoned";
-  answers: { question_id: string; question_index: number; answer: string | string[] }[];
+  answers: {
+    question_id: string;
+    question_index: number;
+    question_text: string;
+    question_type: QuestionType;
+    answer: string | string[];
+  }[];
 };
 
+/** A page may hold fewer rows than asked for: the next one starts at the rows taken. */
 export type SurveyResponsePage = { results: SurveyResponse[]; has_more: boolean };
+
+export type SurveyQuestionLabel = {
+  question_id: string;
+  question_index: number;
+  question_text: string;
+  survey_id: string;
+  survey_name: string;
+};
 
 /** One filter of a condition set: a person or group property, or another flag by its id. */
 export type FlagProperty = {
@@ -616,26 +634,51 @@ export const api = {
     request<Survey>("POST", `/api/projects/${project}/surveys/${id}/launch/`),
   stopSurvey: (project: string, id: string) =>
     request<Survey>("POST", `/api/projects/${project}/surveys/${id}/stop/`),
-  /** Submissions with a response, by survey id; surveys without one are left out. */
+  /** Submissions with a response since the project's first launch, by survey id; surveys without one are left out. */
   surveyResponseCounts: (project: string, ids: string[]) =>
     request<Record<string, number>>(
       "GET",
       `/api/projects/${project}/surveys/responses_count/${query({ survey_ids: ids.join(",") })}`,
     ),
-  surveyStats: (project: string, id: string, dateFrom?: string) =>
+  /** Per-question stats count archived responses even with `exclude_archived`. */
+  surveyStats: (
+    project: string,
+    id: string,
+    filters: { date_from?: string; exclude_archived?: string },
+  ) =>
     request<SurveyStats>(
       "GET",
-      `/api/projects/${project}/surveys/${id}/stats/${query({ include_per_question_stats: "true", date_from: dateFrom })}`,
+      `/api/projects/${project}/surveys/${id}/stats/${query({ include_per_question_stats: "true", ...filters })}`,
     ),
-  /** One row per submission that answered `question_id`, newest first. */
+  /** One row per submission, newest first; with `question_id`, those that answered it. */
   surveyResponses: (
     project: string,
     id: string,
-    filters: { question_id: string; since?: string; limit: string; offset: string },
+    filters: {
+      question_id?: string;
+      since?: string;
+      exclude_archived?: string;
+      limit: string;
+      offset: string;
+    },
   ) =>
     request<SurveyResponsePage>(
       "GET",
       `/api/projects/${project}/surveys/${id}/responses/${query(filters)}`,
+    ),
+  archivedSurveyResponses: (project: string, id: string) =>
+    request<string[]>("GET", `/api/projects/${project}/surveys/${id}/archived-response-uuids/`),
+  /** Archives a response, or brings it back with `archived` false. */
+  archiveSurveyResponse: (project: string, id: string, uuid: string, archived: boolean) =>
+    request<unknown>(
+      "POST",
+      `/api/projects/${project}/surveys/${id}/responses/${uuid}/${archived ? "archive" : "unarchive"}/`,
+    ),
+  /** Each survey question with an id, its text cut at 200 bytes. */
+  surveyQuestionLabels: (project: string) =>
+    request<{ labels: SurveyQuestionLabel[] }>(
+      "GET",
+      `/api/projects/${project}/surveys/question_labels/`,
     ),
   /** Newest first; survey flags never show, archived ones only with `archived`. */
   featureFlags: (project: string, filters: FlagListFilters) =>
@@ -753,16 +796,24 @@ export const api = {
       "GET",
       `/api/projects/${project}/event_definitions/${query({ limit: "500", exclude_hidden: "true" })}`,
     ),
-  /** A `group` type names its group type by `groupTypeIndex`. */
-  propertyDefinitions: (
+  /** A `group` type names its group type by `groupTypeIndex`; survey answers' names are loaded for `propertyName`. */
+  propertyDefinitions: async (
     project: string,
     type: "event" | "person" | "group",
     groupTypeIndex?: number,
-  ) =>
-    request<OffsetPage<Definition>>(
+  ) => {
+    const page = await request<OffsetPage<Definition>>(
       "GET",
       `/api/projects/${project}/property_definitions/${query({ type, group_type_index: groupTypeIndex?.toString(), limit: "500", exclude_hidden: "true" })}`,
-    ),
+    );
+    if (namesSurveyAnswers(page.results.map((definition) => definition.name))) {
+      await api.surveyQuestionLabels(project).then(
+        (answer) => rememberQuestionLabels(project, answer.labels),
+        () => undefined,
+      );
+    }
+    return page;
+  },
   /** Runs one of PostHog's typed queries, such as a `TrendsQuery`. */
   query: <T>(project: string, body: Record<string, unknown>) =>
     request<T>("POST", `/api/projects/${project}/query/`, { query: body }),

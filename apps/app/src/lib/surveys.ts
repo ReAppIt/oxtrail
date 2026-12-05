@@ -1,4 +1,12 @@
-import type { QuestionType, Survey, SurveyConditions, SurveyQuestion, SurveyType } from "@/lib/api";
+import {
+  ApiError,
+  type QuestionType,
+  type Survey,
+  type SurveyConditions,
+  type SurveyQuestion,
+  type SurveyResponse,
+  type SurveyType,
+} from "@/lib/api";
 
 export const SURVEY_TYPES = [
   ["popover", "Popover"],
@@ -378,4 +386,72 @@ export function isNps(question: SurveyQuestion) {
     question.scale === 10 &&
     question.isNpsQuestion !== false
   );
+}
+
+/** The value posthog-js sends for a link question's click. */
+export const LINK_CLICKED = "link clicked";
+
+/** An answer as a response row shows it: a list joined, a link's click in words. */
+export function answerText(
+  answer: Pick<SurveyResponse["answers"][number], "answer" | "question_type">,
+) {
+  if (Array.isArray(answer.answer)) return answer.answer.join(", ");
+  return answer.question_type === "link" && answer.answer === LINK_CLICKED
+    ? "Clicked the link"
+    : answer.answer;
+}
+
+/** Each typed answer to a choice question's open choice in `rows`: what isn't one of its fixed choices. */
+export function typedAnswers<R extends Pick<SurveyResponse, "answers">>(
+  question: Pick<SurveyQuestion, "id" | "choices" | "hasOpenChoice">,
+  rows: R[],
+): { row: R; text: string }[] {
+  if (!question.hasOpenChoice) return [];
+  const fixed = new Set((question.choices ?? []).slice(0, -1));
+  return rows.flatMap((row) => {
+    const answer = row.answers.find((item) => item.question_id === question.id)?.answer;
+    const items = Array.isArray(answer) ? answer : answer === undefined ? [] : [answer];
+    return items
+      .filter((item) => item.trim() !== "" && !fixed.has(item))
+      .map((text) => ({ row, text }));
+  });
+}
+
+/** The rows a list shows: with archived ones hidden, one archived since it loaded goes too. */
+export function listed<R extends { uuid: string }>(
+  rows: readonly R[],
+  archived: ReadonlySet<string>,
+  hideArchived: boolean,
+) {
+  return hideArchived ? rows.filter((row) => !archived.has(row.uuid)) : [...rows];
+}
+
+/** The next page's offset: the rows the list shows, as a page may stop before its limit. */
+export function nextOffset(
+  pages: readonly { results: readonly { uuid: string }[] }[],
+  archived: ReadonlySet<string>,
+  hideArchived: boolean,
+) {
+  return listed(
+    pages.flatMap((page) => page.results),
+    archived,
+    hideArchived,
+  ).length;
+}
+
+/** A results request's failure in words: busy for a 429, the server's sentence for a refusal. */
+export function failureOf(error: unknown): { busy: boolean; message: string } {
+  if (error instanceof ApiError && error.status === 429) {
+    return {
+      busy: true,
+      message: "Oxtrail is busy answering other requests, so this can't be read now. Try again.",
+    };
+  }
+  return {
+    busy: false,
+    message:
+      error instanceof ApiError
+        ? error.message
+        : "Oxtrail can't be reached. Check your connection and try again.",
+  };
 }

@@ -66,7 +66,10 @@ function InsightPage() {
         </Button>
       </div>
       {insight.query_status?.error ? (
-        <p role="alert" className="border border-destructive p-3 text-sm text-destructive">
+        <p
+          role="alert"
+          className="rounded-lg border border-destructive p-3 text-sm text-destructive"
+        >
           {insight.query_status.error_message}
         </p>
       ) : (

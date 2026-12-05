@@ -14,6 +14,7 @@ import { SaveInsight } from "@/components/save-insight";
 import { MAX_LINES } from "@/components/trends-chart";
 import { ApiError, type TrendsResponse, api } from "@/lib/api";
 import { plural } from "@/lib/groups";
+import { propertyName } from "@/lib/property-names";
 import {
   type DateRange,
   RANGES,
@@ -423,7 +424,7 @@ function Trends() {
             <NativeSelectOption value="">Nothing</NativeSelectOption>
             {[...new Set([...properties, search.breakdown ?? ""].filter(Boolean))].map((name) => (
               <NativeSelectOption key={name} value={name}>
-                {name}
+                {propertyName(name)}
               </NativeSelectOption>
             ))}
           </NativeSelect>
@@ -455,7 +456,7 @@ function Trends() {
             </h2>
             <p className="text-sm text-muted-foreground">
               {rangeLabel(shown.search.range)}, by {shown.search.interval}
-              {shown.search.breakdown ? `, by ${shown.search.breakdown}` : ""}
+              {shown.search.breakdown ? `, by ${propertyName(shown.search.breakdown)}` : ""}
               {shown.search.compare ? ", against the previous period" : ""}
             </p>
             {result ? null : (

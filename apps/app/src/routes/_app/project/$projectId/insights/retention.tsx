@@ -179,7 +179,10 @@ function Retention() {
       </div>
 
       {error ? (
-        <p role="alert" className="border border-destructive p-3 text-sm text-destructive">
+        <p
+          role="alert"
+          className="rounded-lg border border-destructive p-3 text-sm text-destructive"
+        >
           {error}
         </p>
       ) : null}
