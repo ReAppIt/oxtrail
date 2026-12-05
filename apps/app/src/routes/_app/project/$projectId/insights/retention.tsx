@@ -185,7 +185,7 @@ function Retention() {
       ) : null}
 
       {rows ? (
-        <section aria-labelledby="retention-heading" className="grid gap-3 border p-4">
+        <section aria-labelledby="retention-heading" className="grid gap-3 rounded-lg border p-4">
           <div>
             <h2 id="retention-heading" className="font-medium">
               {search.start || "Any event"}, then {search.back || "any event"}

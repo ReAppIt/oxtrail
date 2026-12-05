@@ -425,6 +425,34 @@ describe("queries", () => {
     expect(oxtrailSaid(answer, /\/query\/$/).results.length).toBeGreaterThan(0);
   });
 
+  // Alice, Bob and Carol are created 6 days ago and view pages 6, 3 and 1 days ago.
+  test("query-lifecycle", async () => {
+    const answer = await answers(
+      "query-lifecycle",
+      { series: [{ kind: "EventsNode", event: "$pageview" }], dateRange: week, interval: "day" },
+      "$pageview - resurrecting",
+    );
+    const rows = oxtrailSaid(answer, /\/query\/$/).results;
+    expect(rows.map((row: { status: string; count: number }) => [row.status, row.count])).toEqual([
+      ["new", 3],
+      ["returning", 0],
+      ["resurrecting", 6],
+      ["dormant", -9],
+    ]);
+  });
+
+  test("query-stickiness", async () => {
+    const answer = await answers(
+      "query-stickiness",
+      { series: [{ kind: "EventsNode", event: "$pageview" }], dateRange: week, interval: "day" },
+      "3 days",
+    );
+    const [row] = oxtrailSaid(answer, /\/query\/$/).results;
+    expect(row.labels).toHaveLength(8);
+    expect(row.data[2]).toBe(3);
+    expect(row.count).toBe(3);
+  });
+
   test("query-web-overview", async () => {
     const answer = await answers("query-web-overview", { dateRange: week }, "visitors");
     const visitors = oxtrailSaid(answer, /\/query\/$/).results.find(
@@ -1136,6 +1164,23 @@ describe("surveys", () => {
     expect(results.map((row: { distinct_id: string }) => row.distinct_id)).toEqual(["bob"]);
   });
 
+  test("surveys-responses-list with exclude_archived leaves out an archived response", async () => {
+    const listed = oxtrailSaid(
+      await answers("surveys-responses-list", { id: survey }),
+      /\/responses\//,
+    );
+    const bob = listed.results.find((row: { distinct_id: string }) => row.distinct_id === "bob");
+    const at = `${harness.oxtrail}/api/projects/${harness.seed.project}/surveys/${survey}`;
+    const archived = await fetch(`${at}/responses/${bob.uuid}/archive/`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${harness.seed.key}` },
+    });
+    expect([archived.status, await archived.json()]).toEqual([200, 200]);
+    const answer = await answers("surveys-responses-list", { id: survey, exclude_archived: true });
+    const { results } = oxtrailSaid(answer, /\/responses\//);
+    expect(results.map((row: { distinct_id: string }) => row.distinct_id)).toEqual(["alice"]);
+  });
+
   test("survey-stop", async () => {
     const answer = await answers("survey-stop", { id: survey });
     expect(oxtrailSaid(answer, /\/stop\/$/).end_date).not.toBeNull();
@@ -1146,6 +1191,51 @@ describe("surveys", () => {
     expect(oxtrailSaid(answer, surveyPath()).archived).toBe(true);
     const listed = await answers("surveys-get-all", { archived: false });
     expect(oxtrailSaid(listed, /\/surveys\/\?/).results).toEqual([]);
+  });
+});
+
+describe("annotations", () => {
+  let id = 0;
+
+  test("annotation-create", async () => {
+    const answer = await answers(
+      "annotation-create",
+      { content: "Shipped the MCP release", date_marker: "2026-12-01T09:30:00Z", scope: "project" },
+      "Shipped the MCP release",
+    );
+    const created = oxtrailSaid(answer, /\/annotations\/$/);
+    expect(created).toMatchObject({ date_marker: "2026-12-01T09:30:00Z", creation_type: "USR" });
+    id = created.id;
+  });
+  test("annotations-list finds it by its words, 100 a page", async () => {
+    const answer = await answers("annotations-list", { search: "MCP release" }, "Shipped");
+    expect(answer.exchanges.some(({ path }) => /limit=100/.test(path))).toBe(true);
+    expect(
+      oxtrailSaid(answer, /\/annotations\/\?/).results.map((row: { id: number }) => row.id),
+    ).toEqual([id]);
+  });
+  test("annotation-retrieve", () =>
+    answers("annotation-retrieve", { id }, "Shipped the MCP release"));
+  test("annotations-partial-update", async () => {
+    const answer = await answers(
+      "annotations-partial-update",
+      { id, content: "Shipped the MCP release to everyone", scope: "organization" },
+      "to everyone",
+    );
+    expect(oxtrailSaid(answer, /\/annotations\/\d+\/$/).scope).toBe("organization");
+  });
+  test("annotation-create with the recording scope is refused as PostHog refuses it", async () => {
+    const answer = await call("annotation-create", { content: "x", scope: "recording" });
+    expect(answer.isError).toBe(true);
+    expect(answer.text).toMatch("Recording scope is deprecated");
+  });
+  test("annotation-delete soft-deletes it", async () => {
+    await answers("annotation-delete", { id });
+    const listed = await answers("annotations-list", { search: "MCP release" });
+    expect(oxtrailSaid(listed, /\/annotations\/\?/).results).toEqual([]);
+    const gone = await call("annotation-retrieve", { id });
+    expect(gone.isError).toBe(true);
+    expect(gone.text).toMatch("No Annotation matches the given query.");
   });
 });
 
@@ -1176,6 +1266,7 @@ describe("tools Oxtrail has no endpoint for", () => {
       "feature flags user blast radius",
     ],
     ["scheduled-changes-list", {}, "scheduled changes"],
+    ["change-feed-list", {}, "the change feed"],
   ] as const) {
     test(`${tool} says Oxtrail doesn't serve ${feature}`, async () => {
       const answer = await call(tool, args);

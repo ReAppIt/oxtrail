@@ -509,7 +509,7 @@ fn to_new_event(
         .geoip
         .map_or(0, |geoip| geoip.enrich(&mut properties, ip.as_deref()));
     let mut person = persons::prepare(&event.event, &mut properties);
-    crate::surveys::last_seen(&event.event, &mut person, timestamp_ms);
+    crate::surveys::last_seen(&event.event, &mut properties, &mut person, timestamp_ms);
     let exception = crate::errors::prepare_with(
         &event.event,
         &mut properties,
@@ -607,6 +607,25 @@ mod tests {
         let properties: Value = serde_json::from_str(&stored[0].properties).unwrap();
         assert_eq!(properties["$session_id"], "s1");
         assert_eq!(properties["$process_person_profile"], false);
+    }
+
+    #[test]
+    fn survey_shown_keeps_its_last_seen_date_in_its_own_set() {
+        let mut shown = event(uuid::Uuid::now_v7(), "survey shown", "user-1");
+        shown.options = None;
+        let (_, stored) = process(
+            vec![shown],
+            Some(uuid::Uuid::now_v7()),
+            NOW,
+            NOW,
+            None,
+            Lookups::default(),
+        );
+        let properties: Value = serde_json::from_str(&stored[0].properties).unwrap();
+        assert_eq!(
+            properties["$set"]["$survey_last_seen_date"],
+            "2025-12-01T09:59:58.000Z"
+        );
     }
 
     #[test]

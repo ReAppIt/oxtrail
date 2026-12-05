@@ -8,11 +8,10 @@ Point `posthog-js`, `posthog-flutter`, `posthog-ios`, `posthog-android`,
 PostHog's MCP server or Convex's PostHog log streams at Oxtrail's address,
 and they work unchanged.
 
-> **Status:** early development. Events, persons, groups, trends, funnels, retention,
-> dashboards, web analytics, error issues (with source maps and dSYMs uploaded by PostHog's
-> CLI), logs and web session replay work, in the dashboard and through PostHog's API. Feature flags are served to
-> every SDK and through PostHog's API and MCP tools, without dashboard screens yet; surveys reach the SDKs and their
-> results are in PostHog's API, with their dashboard screens to come.
+> **Status:** early development. Events, persons, groups, trends, funnels, retention, lifecycle,
+> stickiness, dashboards, annotations, web analytics, error issues (with source maps and dSYMs uploaded by PostHog's
+> CLI), logs and web session replay work, in the dashboard and through PostHog's API. Feature flags and surveys are
+> served to every SDK and managed in the dashboard and through PostHog's API and MCP tools.
 > Mobile replays are checked on devices in CI: Android, Flutter and React Native on an emulator, iOS on a simulator.
 
 Oxtrail is not affiliated with PostHog. It implements the API that PostHog's
@@ -172,7 +171,7 @@ at a time.
 | `OXTRAIL_TRUSTED_PROXIES` | `auto` | How many proxies append to `X-Forwarded-For`; `auto`: one when the peer is on this machine or a private network, none otherwise |
 | `OXTRAIL_SYMBOL_SETS_MAX_GB` | `10` | GiB that uploaded source maps and dSYMs, with the dSYMs' indexes, may take on disk, all projects together |
 | `OXTRAIL_GEOIP_DB` | unset | A MaxMind-format `.mmdb` file (GeoLite, GeoIP or DB-IP Lite, City or Country) events get their location from; none when unset |
-| `OXTRAIL_CONCURRENT_QUERIES` | half the cores, at most one per GiB of memory | Insight queries (trends, funnels, retention, web analytics, web vitals) that run at once; the rest wait in order up to 30 s, then answer 429. Keep it at most half the cores, or lists wait behind them |
+| `OXTRAIL_CONCURRENT_QUERIES` | half the cores, at most one per GiB of memory | Insight queries (trends, funnels, retention, lifecycle, stickiness, web analytics, web vitals) that run at once; the rest wait in order up to 30 s, then answer 429. Keep it at most half the cores, or lists wait behind them |
 | `RUST_LOG` | `info` | Log filter |
 
 Set the SDK's host to Oxtrail's address and its API key to the project token.
@@ -287,8 +286,9 @@ need a session.
 | `.../logs/query/`, `count/`, `count-ranges/`, `sparkline/`, `attributes/`, `values/`, `has_logs/` | Logs ([docs/compat/logs.md](docs/compat/logs.md)) |
 | `.../session_recordings/`, `.../:id/`, `snapshots/`, `console_logs/`, `bulk_delete/` | Session recordings, filtered by their session's events, persons and console logs ([docs/compat/replay.md](docs/compat/replay.md)) |
 | `.../feature_flags/` and its actions, `bulk_keys/`, `bulk_delete/`, `bulk_update_tags/` | Feature flags ([docs/compat/flags.md](docs/compat/flags.md)) |
-| `.../surveys/`, `.../:id/`, `launch/`, `stop/`, `stats/`, `responses/`, `GET .../surveys/stats/`, `.../responses_count/` | Surveys, their launch and stop, and their results ([docs/compat/surveys.md](docs/compat/surveys.md)) |
-| `POST /api/projects/:id/query/` | PostHog's typed queries: trends, funnels, retention, web analytics and web vitals, and recordings ([docs/compat/query.md](docs/compat/query.md)) |
+| `.../surveys/`, `.../:id/`, `launch/`, `stop/`, `stats/`, `responses/`, `responses/:uuid/archive/`, `GET .../surveys/stats/`, `.../responses_count/`, `.../question_labels/` | Surveys, their launch and stop, their results, archived responses and question labels ([docs/compat/surveys.md](docs/compat/surveys.md)) |
+| `.../annotations/`, `.../annotations/:id/` | Notes pinned to a date that show on charts ([docs/compat/annotations.md](docs/compat/annotations.md)) |
+| `POST /api/projects/:id/query/` | PostHog's typed queries: trends, funnels, retention, lifecycle, stickiness, web analytics and web vitals, and recordings ([docs/compat/query.md](docs/compat/query.md)) |
 
 A project's `id` is its number (1, 2, …), as PostHog's are, and the one in its Sentry DSN; its
 `uuid` stays too. Every `/api/projects/:id/` path takes either, or `@current` for the first
@@ -301,7 +301,7 @@ PostHog's MCP server, built from its source (`services/mcp`) with
 `POSTHOG_API_BASE_URL` set to Oxtrail's address and a personal API key, answers
 its organization, project (switching projects too), persons, groups, event and property
 definitions, `read-data-schema`, insights, dashboards, trends, funnels,
-retention, web analytics, error tracking, logs, session recordings, feature flags and surveys tools;
+retention, lifecycle, stickiness, web analytics, error tracking, logs, session recordings, feature flags and surveys tools;
 `tests/mcp` checks each against PostHog's own server (its group tools need a build
 from 2026-12-01 or later; an older one skips those checks). Its tools for what Oxtrail
 doesn't have yet, such as survey summaries, tell the agent so.

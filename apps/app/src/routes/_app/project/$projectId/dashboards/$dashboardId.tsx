@@ -3,6 +3,7 @@ import { Label } from "@oxtrail/ui/components/label";
 import { NativeSelect, NativeSelectOption } from "@oxtrail/ui/components/native-select";
 import { Link, createFileRoute, useNavigate, useRouter } from "@tanstack/react-router";
 
+import { AnnotationsPlace } from "@/components/annotations";
 import { InsightResult } from "@/components/insight-result";
 import { api } from "@/lib/api";
 import { RANGES, describeQuery } from "@/lib/insights";
@@ -91,7 +92,7 @@ function DashboardPage() {
               return (
                 <section
                   key={tile.id}
-                  className="border p-4 text-sm whitespace-pre-wrap lg:col-span-2"
+                  className="rounded-lg border p-4 text-sm whitespace-pre-wrap lg:col-span-2"
                 >
                   {tile.text.body}
                 </section>
@@ -104,7 +105,7 @@ function DashboardPage() {
               <section
                 key={tile.id}
                 aria-label={title}
-                className="grid content-start gap-3 border p-4"
+                className="grid content-start gap-3 rounded-lg border p-4"
               >
                 <div className="flex items-start justify-between gap-3">
                   <h3 className="font-medium">
@@ -125,7 +126,9 @@ function DashboardPage() {
                     {insight.query_status.error_message}
                   </p>
                 ) : (
-                  <InsightResult query={insight.query} result={insight.result} label={title} />
+                  <AnnotationsPlace place={{ insightId: insight.id, dashboardId: dashboard.id }}>
+                    <InsightResult query={insight.query} result={insight.result} label={title} />
+                  </AnnotationsPlace>
                 )}
               </section>
             );

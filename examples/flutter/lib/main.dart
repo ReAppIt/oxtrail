@@ -7,6 +7,7 @@ import 'package:sentry_flutter/sentry_flutter.dart';
 import 'shop.dart';
 
 // `flutter run --dart-define=OXTRAIL_HOST=… --dart-define=OXTRAIL_TOKEN=phc_… --dart-define=SENTRY_DSN=… --dart-define=RUN_ID=…` points the app at your server.
+// `--dart-define=FLAGS_USER=…` makes it read tests/e2e/flags.ts' flags as that user at launch.
 const _host = String.fromEnvironment(
   'OXTRAIL_HOST',
   defaultValue: 'http://localhost:8000',
@@ -14,6 +15,7 @@ const _host = String.fromEnvironment(
 const _token = String.fromEnvironment('OXTRAIL_TOKEN');
 const _sentryDsn = String.fromEnvironment('SENTRY_DSN');
 const _run = String.fromEnvironment('RUN_ID', defaultValue: 'manual');
+const _flagsUser = String.fromEnvironment('FLAGS_USER');
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -50,6 +52,20 @@ class _ShopPageState extends State<ShopPage> {
   var _cart = 0;
   var _status = '';
   String? _user;
+  var _flags = '';
+
+  @override
+  void initState() {
+    super.initState();
+    // Built with FLAGS_USER, the app reads tests/e2e/flags.ts' flags as that user: maestro/flags.yaml waits for it.
+    if (_flagsUser.isNotEmpty) unawaited(_readFlags());
+  }
+
+  Future<void> _readFlags() async {
+    await Shop.loadFlags(_flagsUser);
+    await Shop.reportFlags();
+    if (mounted) setState(() => _flags = 'Flags read.');
+  }
 
   @override
   void dispose() {
@@ -115,6 +131,7 @@ class _ShopPageState extends State<ShopPage> {
             crossAxisAlignment: CrossAxisAlignment.start,
             spacing: 12,
             children: [
+              if (_flags.isNotEmpty) Text(_flags),
               const Text('Oxtrail mug, 12 €'),
               // Each id is the button's resource-id on Android, for the Maestro flow.
               _button('add_to_cart', 'Add to cart', _addToCart),

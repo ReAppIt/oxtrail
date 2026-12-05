@@ -321,6 +321,15 @@ const CONDITION_FIELDS = [
 ] as const;
 
 export function placeOf(attr: string | undefined, message: string): ErrorPlace {
+  const question = /^questions\.(\d+)\b/.exec(attr ?? "")?.[1];
+  if (question !== undefined) return { field: "questions", question: Number(question) };
+  const condition = /^conditions\.(\w+)/.exec(attr ?? "")?.[1];
+  if (condition !== undefined) {
+    return {
+      field: "conditions",
+      condition: CONDITION_FIELDS.find(([name]) => name === condition)?.[1],
+    };
+  }
   switch (attr) {
     case "name":
     case "description":

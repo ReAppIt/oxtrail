@@ -1,0 +1,8 @@
+# The app built with -PflagsUser reads tests/e2e/flags.ts' flags at launch: 15-android-replay.spec.ts runs this
+# twice, the second time over the first launch's data. The app stays open, sending what it captured.
+appId: com.oxtrail.shop
+---
+- launchApp
+- extendedWaitUntil:
+    visible: "Flags read."
+    timeout: 120000

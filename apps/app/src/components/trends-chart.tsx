@@ -6,12 +6,15 @@ import {
   ChartTooltip,
   ChartTooltipContent,
 } from "@oxtrail/ui/components/chart";
+import { useState } from "react";
 import { CartesianGrid, Line, LineChart, XAxis, YAxis } from "recharts";
 
+import { AnnotateChart, ChartAnnotations } from "@/components/annotations";
+import type { Interval } from "@/lib/annotations";
 import type { TrendsRow } from "@/lib/api";
 
 /** The validated categorical order (dataviz reference palette), light and dark; never cycled. */
-const SERIES_COLORS = [
+export const SERIES_COLORS = [
   { light: "#257de0", dark: "#338ced" },
   { light: "#f47230", dark: "#e76624" },
   { light: "#00b894", dark: "#00a888" },
@@ -27,12 +30,23 @@ export const MAX_LINES = SERIES_COLORS.length;
 
 const numberFormat = new Intl.NumberFormat();
 
-export function TrendsChart({ rows, names }: { rows: TrendsRow[]; names: string[] }) {
+/** With `interval`, the chart shows the annotations of its range and can add one. */
+export function TrendsChart({
+  rows,
+  names,
+  interval,
+}: {
+  rows: TrendsRow[];
+  names: string[];
+  interval?: Interval;
+}) {
+  const [picked, setPicked] = useState<number>();
   const shown = rows.slice(0, MAX_LINES);
   const config: ChartConfig = Object.fromEntries(
     shown.map((_, index) => [`s${index}`, { label: names[index], theme: SERIES_COLORS[index] }]),
   );
   const labels = shown[0]?.labels ?? [];
+  const days = shown[0]?.days ?? [];
   // A formula's null (not a finite number) stays null, a gap in its line.
   const points = labels.map((label, at) => ({
     label,
@@ -47,9 +61,16 @@ export function TrendsChart({ rows, names }: { rows: TrendsRow[]; names: string[
   // Few whole counts get one tick each; formulas can go below zero or between whole numbers.
   const few = bottom === 0 && top < 4 && values.every(Number.isInteger);
 
-  return (
+  const chart = (
     <ChartContainer config={config} className="aspect-auto h-72 w-full">
-      <LineChart data={points} margin={{ top: 8, right: 16, bottom: 0, left: 0 }}>
+      <LineChart
+        data={points}
+        margin={{ top: 8, right: 16, bottom: 0, left: 0 }}
+        onClick={(state) => {
+          const index = state.activeIndex === null ? NaN : Number(state.activeIndex);
+          if (interval && Number.isInteger(index) && index >= 0) setPicked(index);
+        }}
+      >
         <CartesianGrid vertical={false} />
         <XAxis dataKey="label" tickLine={false} axisLine={false} minTickGap={24} />
         <YAxis
@@ -75,7 +96,21 @@ export function TrendsChart({ rows, names }: { rows: TrendsRow[]; names: string[
             isAnimationActive={false}
           />
         ))}
+        {interval ? <ChartAnnotations days={days} labels={labels} interval={interval} /> : null}
       </LineChart>
     </ChartContainer>
+  );
+  if (!interval) return chart;
+  return (
+    <div className="grid gap-2">
+      {chart}
+      <AnnotateChart
+        days={days}
+        labels={labels}
+        interval={interval}
+        at={picked}
+        onClose={() => setPicked(undefined)}
+      />
+    </div>
   );
 }

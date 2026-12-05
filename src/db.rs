@@ -549,6 +549,103 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Responses stored before submissions were kept fill them on migration: each at its latest response, ties by uuid.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stored_survey_responses_fill_their_submissions_once_migrated() {
+        use crate::api::rows::Binds;
+        let (dir, url) = temporary_url("submissions");
+        let all = MIGRATIONS.migrations();
+        let at = all
+            .iter()
+            .position(|m| m.name().ends_with("_survey_responses.sql"))
+            .unwrap();
+        let (project, survey, quiet) = (
+            uuid::Uuid::now_v7(),
+            uuid::Uuid::now_v7(),
+            uuid::Uuid::now_v7(),
+        );
+        let id = |n: u8| uuid::Uuid::from_bytes([n; 16]);
+        {
+            let mut db = connect(&url).await.unwrap();
+            migrate(&db, &all[..at]).await.unwrap();
+            for survey in [survey, quiet] {
+                let mut binds = Binds::new(project);
+                binds.uuid(survey);
+                let sql = "INSERT INTO surveys (project_id, id, name, description, type, questions, archived, \
+                    created_at_ms, updated_at_ms) VALUES (?1, ?2, hex(?2), '', 'popover', '[]', 0, 0, 0)";
+                binds.execute_on(&mut db, sql).await.unwrap();
+            }
+            let events = [
+                (survey, 1, "sent", 10, "a", "NULL"),
+                (survey, 2, "dismissed", 20, "a", "1"),
+                (survey, 4, "sent", 30, "b", "NULL"),
+                (survey, 3, "sent", 30, "b", "NULL"),
+                (survey, 5, "dismissed", 40, "c", "0"),
+                (survey, 7, "abandoned", -5, "d", "1"),
+                (survey, 6, "abandoned", 1, "d", "1"),
+                (survey, 11, "abandoned", -5, "g", "1"),
+                (survey, 10, "abandoned", -1, "g", "1"),
+                (survey, 8, "shown", 50, "e", "NULL"),
+                (quiet, 9, "dismissed", 60, "f", "1"),
+            ];
+            for (survey, n, kind, ms, submission, partial) in events {
+                let mut binds = Binds::new(project);
+                let (uuid, survey) = (binds.uuid(id(n)), binds.uuid(survey));
+                let (kind, ms, submission) =
+                    (binds.text(kind), binds.int(ms), binds.text(submission));
+                let sql = format!(
+                    "INSERT INTO survey_events (project_id, uuid, survey_id, kind, timestamp_ms, distinct_id, \
+                     submission, partially_completed) VALUES (?1, {uuid}, {survey}, {kind}, {ms}, 'v', {submission}, {partial})"
+                );
+                binds.execute_on(&mut db, &sql).await.unwrap();
+            }
+        }
+        let db = open(&url).await.unwrap();
+        let types = [
+            Type::Bytes,
+            Type::String,
+            Type::I64,
+            Type::Bytes,
+            Type::Bool,
+        ];
+        let sql = "SELECT survey_id, submission, latest_ms, latest_uuid, sent FROM survey_submissions \
+            WHERE project_id = ?1 ORDER BY survey_id, submission";
+        let rows = Binds::new(project).query(&db, sql, &types).await.unwrap();
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.uuid(0),
+                    row.text(1),
+                    row.int(2),
+                    row.uuid(3),
+                    row.flag(4),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (survey, "a".to_owned(), 20, id(2), true),
+                (survey, "b".to_owned(), 30, id(4), true),
+                (survey, "d".to_owned(), 1, id(6), false),
+                (survey, "g".to_owned(), -1, id(10), false),
+                (quiet, "f".to_owned(), 60, id(9), false),
+            ]
+        );
+        let sql = "SELECT id, submissions FROM surveys WHERE project_id = ?1 ORDER BY id";
+        let counts = Binds::new(project)
+            .query(&db, sql, &[Type::Bytes, Type::I64])
+            .await
+            .unwrap();
+        let counts: Vec<_> = counts
+            .iter()
+            .map(|row| (row.uuid(0), row.optional_int(1)))
+            .collect();
+        assert_eq!(counts, [(survey, Some(2)), (quiet, None)]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Without the turn, the second write failed at once with "database is locked".
     #[tokio::test(flavor = "multi_thread")]
     async fn a_write_waits_for_an_open_transaction() {

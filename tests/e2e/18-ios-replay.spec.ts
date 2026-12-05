@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { type ServerResponse, createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -7,11 +7,13 @@ import { fileURLToPath } from "node:url";
 import { type Page, expect, test } from "@playwright/test";
 
 import { createProject, signIn } from "./admin.ts";
+import { expectFlagsReachApp } from "./flags.ts";
 import {
   expectCheckoutReports,
   expectLifecycle,
   expectRecording,
   expectShop,
+  runCommand,
 } from "./mobile-shop.ts";
 
 const example = fileURLToPath(new URL("../../examples/ios/", import.meta.url));
@@ -76,16 +78,12 @@ async function checkpoint() {
   };
 }
 
-/** Runs the shop's Maestro flow with `env` as its variables; rejects unless it passes. */
-function maestro(env: Record<string, string>) {
+/** Runs one of the app's Maestro flows with `env` as its variables; rejects unless it passes. */
+function maestro(env: Record<string, string>, flow = "maestro/shop.yaml") {
   return new Promise<void>((done, failed) => {
     const child = spawn(
       "maestro",
-      [
-        "test",
-        ...Object.entries(env).flatMap(([key, value]) => ["-e", `${key}=${value}`]),
-        "maestro/shop.yaml",
-      ],
+      ["test", ...Object.entries(env).flatMap(([key, value]) => ["-e", `${key}=${value}`]), flow],
       { cwd: example, stdio: "inherit", timeout: 900_000 },
     );
     child.on("error", failed);
@@ -109,29 +107,7 @@ async function shopOnSimulator(page: Page, host: string, { signedIn = false } = 
   await page.getByRole("checkbox", { name: "Record sessions" }).click();
   await expect(page.getByRole("status")).toHaveText("Saved.");
 
-  // The same build as CI's devices workflow, so there it only checks that the app is up to date.
-  execFileSync(
-    "xcodebuild",
-    [
-      "build",
-      "-quiet",
-      "-project",
-      "App/Shop.xcodeproj",
-      "-scheme",
-      "Shop",
-      "-destination",
-      "generic/platform=iOS Simulator",
-      "-derivedDataPath",
-      ".build/xcode",
-      `ARCHS=${process.arch === "x64" ? "x86_64" : "arm64"}`,
-    ],
-    { cwd: example, stdio: "inherit", timeout: 600_000 },
-  );
-  execFileSync(
-    "xcrun",
-    ["simctl", "install", "booted", ".build/xcode/Build/Products/Debug-iphonesimulator/Shop.app"],
-    { cwd: example, stdio: "inherit", timeout: 120_000 },
-  );
+  await installShop();
   // The simulator shares this machine's network: the app reaches Oxtrail where the browser does.
   const run = Date.now().toString(36);
   const env = { OXTRAIL_HOST: host, OXTRAIL_TOKEN: token, SENTRY_DSN: dsn.trim(), RUN_ID: run };
@@ -155,6 +131,32 @@ async function shopOnSimulator(page: Page, host: string, { signedIn = false } = 
     await gate.close();
   }
   return run;
+}
+
+/** Builds the app as CI's devices workflow does, which leaves the spec only the check that it is up to date, and installs it. */
+async function installShop() {
+  await runCommand(
+    "xcodebuild",
+    [
+      "build",
+      "-quiet",
+      "-project",
+      "App/Shop.xcodeproj",
+      "-scheme",
+      "Shop",
+      "-destination",
+      "generic/platform=iOS Simulator",
+      "-derivedDataPath",
+      ".build/xcode",
+      `ARCHS=${process.arch === "x64" ? "x86_64" : "arm64"}`,
+    ],
+    { cwd: example, timeout: 600_000 },
+  );
+  await runCommand(
+    "xcrun",
+    ["simctl", "install", "booted", ".build/xcode/Build/Products/Debug-iphonesimulator/Shop.app"],
+    { cwd: example, timeout: 120_000 },
+  );
 }
 
 /** Polls until the shopper's recording counts `signedInTaps` clicks; throws with its numbers if Maestro ends or the wait runs out. */
@@ -316,4 +318,24 @@ test.fixme("posthog-ios on a simulator: the recording lists sentry-cocoa's repor
   await expectRecording(page, { email, sentBy: "posthog-ios" });
   const requests = page.getByRole("list", { name: "Network requests" }).getByRole("listitem");
   await expect(requests.filter({ hasText: /\/api\/\d+\/envelope\// })).toHaveCount(1);
+});
+
+test("posthog-ios on a simulator: flags made in the portal reach the app, and one turned off there reads off after a relaunch", async ({
+  page,
+  baseURL,
+}) => {
+  test.setTimeout(900_000); // CI built the app already; two launches and the Events page between them
+  await signIn(page);
+  await expectFlagsReachApp(page, baseURL ?? local, {
+    name: "posthog-ios simulator",
+    property: "plan",
+    value: "pro",
+    relaunch: "kept",
+    run: async (env, launch) => {
+      // posthog-ios keeps its state per project token, and the token is new: the first launch is a new install's.
+      if (launch === 1) await installShop();
+      const values = { OXTRAIL_HOST: env.OXTRAIL_HOST, OXTRAIL_TOKEN: env.OXTRAIL_TOKEN };
+      await maestro({ ...values, FLAGS_USER: env.DISTINCT_ID }, "maestro/flags.yaml");
+    },
+  });
 });

@@ -63,6 +63,20 @@ const APPEARANCE_HTML: [&str; 7] = [
     "introScreenButtonText",
     "backButtonText",
 ];
+/// Appearance texts older SDKs also put in a page as HTML, which translations don't carry.
+const APPEARANCE_RENDERED: [&str; 2] = ["submitButtonText", "widgetLabel"];
+/// Appearance fields, besides the colors, that the SDKs write into CSS as they are.
+const APPEARANCE_CSS: [&str; 7] = [
+    "fontFamily",
+    "maxWidth",
+    "zIndex",
+    "boxPadding",
+    "borderRadius",
+    "boxShadow",
+    "disabledButtonOpacity",
+];
+/// Characters of an appearance CSS value.
+pub const MAX_CSS: usize = 200;
 const RESERVED_LANGUAGES: [&str; 3] = ["default", "original", "base"];
 pub const DEFAULT_LANGUAGE: &str = "en";
 
@@ -72,21 +86,35 @@ static MAILTO: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^mailto:[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$").expect("a valid pattern")
 });
 
-/// A 400: the field it's about and why.
+/// A 400: the field it's about, such as `questions.2` or `conditions.url`, and why.
 #[derive(Debug, PartialEq)]
 pub struct Refusal {
-    pub attr: &'static str,
+    pub attr: String,
     pub code: &'static str,
     pub detail: String,
 }
 
 impl Refusal {
-    pub fn new(attr: &'static str, detail: impl Into<String>) -> Self {
+    pub fn new(attr: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
-            attr,
+            attr: attr.into(),
             code: "invalid_input",
             detail: detail.into(),
         }
+    }
+
+    /// The refusal of question `index`: its attr names it, and its text starts with "Question N".
+    fn at_question(mut self, index: usize) -> Self {
+        let number = format!("Question {}", index + 1);
+        let named = self
+            .detail
+            .strip_prefix(&number)
+            .is_some_and(|rest| rest.starts_with([':', ' ']));
+        if !named {
+            self.detail = format!("{number}: {}", self.detail);
+        }
+        self.attr = format!("questions.{index}");
+        self
     }
 }
 
@@ -349,7 +377,8 @@ fn responses_limit(value: &Value) -> Checked<Option<i64>> {
 }
 
 /// The text of `value` at `field`, checked for its bound and, for text rendered as HTML, its markup.
-fn text(attr: &'static str, at: &str, value: &Value, rendered: bool) -> Checked<String> {
+fn text(attr: impl Into<String>, at: &str, value: &Value, rendered: bool) -> Checked<String> {
+    let attr = attr.into();
     let Value::String(text) = value else {
         return Err(Refusal::new(attr, format!("{at} must be a string")));
     };
@@ -397,22 +426,25 @@ fn questions(value: &Value, base: &str) -> Checked<Vec<Map<String, Value>>> {
     let mut cleaned = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
         let Value::Object(question) = item else {
-            return Err(Refusal::new(
-                "questions",
-                "Questions must be a list of objects",
-            ));
+            return Err(
+                Refusal::new("questions", "a question must be an object.").at_question(index)
+            );
         };
-        cleaned.push(self::question(question, index, items.len(), base)?);
+        cleaned.push(
+            self::question(question, index, items.len(), base)
+                .map_err(|refusal| refusal.at_question(index))?,
+        );
     }
-    let mut ids = std::collections::HashSet::new();
-    for question in &cleaned {
+    let mut ids = std::collections::HashMap::new();
+    for (index, question) in cleaned.iter().enumerate() {
         if let Some(Value::String(id)) = question.get("id")
-            && !ids.insert(id.as_str())
+            && let Some(first) = ids.insert(id.as_str(), index)
         {
             return Err(Refusal::new(
                 "questions",
-                format!("Two questions have the id {id}."),
-            ));
+                format!("its id {id} is question {}'s too.", first + 1),
+            )
+            .at_question(index));
         }
     }
     Ok(cleaned)
@@ -554,7 +586,9 @@ fn choices(choices: &[Value], at: &str) -> Checked<Vec<String>> {
                 "Question choices cannot be empty",
             ));
         }
-        cleaned.push(self::text("questions", at, choice, true)?);
+        let text = self::text("questions", at, choice, true)?;
+        unquoted("questions", at, &text)?;
+        cleaned.push(text);
     }
     Ok(cleaned)
 }
@@ -916,13 +950,14 @@ fn conditions(value: &Value) -> Checked<Option<Map<String, Value>>> {
         Value::Object(conditions) => conditions,
         _ => return Err(Refusal::new("conditions", "Conditions must be an object")),
     };
-    let refuse = |why: String| Err(Refusal::new("conditions", why));
+    let refuse = |field: &str, why: String| Err(Refusal::new(format!("conditions.{field}"), why));
     if let Some(wait) = conditions
         .get("seenSurveyWaitPeriodInDays")
         .filter(|value| !value.is_null())
         && !wait.as_i64().is_some_and(|days| days > 0 && wait.is_i64())
     {
         return refuse(
+            "seenSurveyWaitPeriodInDays",
             "seenSurveyWaitPeriodInDays must be a whole number of days, at least 1.".into(),
         );
     }
@@ -930,15 +965,19 @@ fn conditions(value: &Value) -> Checked<Option<Map<String, Value>>> {
         && truthy(actions.get("values")).is_some()
     {
         return refuse(
+            "actions",
             "Oxtrail has no actions, so a survey can't be shown on one: leave conditions.actions empty.".into(),
         );
     }
     if truthy(conditions.get("linkedFlagVariant")).is_some() {
-        return refuse("Oxtrail doesn't link surveys to feature flag variants yet.".into());
+        return refuse(
+            "linkedFlagVariant",
+            "Oxtrail doesn't link surveys to feature flag variants yet.".into(),
+        );
     }
     for field in ["url", "selector"] {
         if let Some(value) = conditions.get(field).filter(|value| !value.is_null()) {
-            text("conditions", field, value, false)?;
+            text(format!("conditions.{field}"), field, value, false)?;
         }
     }
     for field in ["urlMatchType", "deviceTypesMatchType"] {
@@ -947,11 +986,23 @@ fn conditions(value: &Value) -> Checked<Option<Map<String, Value>>> {
                 .as_str()
                 .is_some_and(|kind| MATCH_TYPES.contains(&kind))
         {
-            return refuse(format!(
-                "{field} must be one of {}.",
-                MATCH_TYPES.join(", ")
-            ));
+            return refuse(
+                field,
+                format!("{field} must be one of {}.", MATCH_TYPES.join(", ")),
+            );
         }
+    }
+    if let Some(Value::String(url)) = conditions.get("url")
+        && matches!(
+            conditions.get("urlMatchType").and_then(Value::as_str),
+            Some("regex" | "not_regex")
+        )
+        && let Err(why) = pattern(url)
+    {
+        return refuse(
+            "url",
+            format!("url is not a regular expression the SDKs can match pages with: {why}"),
+        );
     }
     if let Some(value) = conditions
         .get("deviceTypes")
@@ -959,31 +1010,45 @@ fn conditions(value: &Value) -> Checked<Option<Map<String, Value>>> {
     {
         match value {
             Value::Array(types) if types.len() > MAX_CONDITION_VALUES => {
-                return refuse(format!(
-                    "deviceTypes has at most {MAX_CONDITION_VALUES} values; it has {}.",
-                    types.len()
-                ));
+                return refuse(
+                    "deviceTypes",
+                    format!(
+                        "deviceTypes has at most {MAX_CONDITION_VALUES} values; it has {}.",
+                        types.len()
+                    ),
+                );
             }
             Value::Array(types) if types.iter().all(Value::is_string) => {}
-            _ => return refuse("deviceTypes must be a list of strings.".into()),
+            _ => {
+                return refuse(
+                    "deviceTypes",
+                    "deviceTypes must be a list of strings.".into(),
+                );
+            }
         }
     }
     if let Some(value) = conditions.get("events").filter(|value| !value.is_null()) {
         let Value::Object(events) = value else {
-            return refuse("events must be an object.".into());
+            return refuse("events", "events must be an object.".into());
         };
         if let Some(repeated) = events.get("repeatedActivation")
             && !matches!(repeated, Value::Null | Value::Bool(_))
         {
-            return refuse("events.repeatedActivation must be a boolean.".into());
+            return refuse(
+                "events",
+                "events.repeatedActivation must be a boolean.".into(),
+            );
         }
         match events.get("values") {
             None | Some(Value::Null) => {}
             Some(Value::Array(values)) if values.len() > MAX_CONDITION_VALUES => {
-                return refuse(format!(
-                    "events.values has at most {MAX_CONDITION_VALUES} events; it has {}.",
-                    values.len()
-                ));
+                return refuse(
+                    "events",
+                    format!(
+                        "events.values has at most {MAX_CONDITION_VALUES} events; it has {}.",
+                        values.len()
+                    ),
+                );
             }
             Some(Value::Array(values))
                 if values.iter().all(|event| {
@@ -993,11 +1058,61 @@ fn conditions(value: &Value) -> Checked<Option<Map<String, Value>>> {
                         .is_some_and(|name| !name.is_empty() && name.chars().count() <= MAX_NAME)
                 }) => {}
             Some(_) => {
-                return refuse("events.values must be a list of events, each with a name.".into());
+                return refuse(
+                    "events",
+                    "events.values must be a list of events, each with a name.".into(),
+                );
             }
         }
     }
     Ok(Some(conditions.clone()))
+}
+
+/// Compiles a URL condition's pattern, its lone braces read as JavaScript reads them; the error says why it can't.
+fn pattern(source: &str) -> Result<(), String> {
+    fancy_regex::RegexBuilder::new(&js_braces(source))
+        .build()
+        .map(drop)
+        .map_err(|error| error.to_string())
+}
+
+/// `source` with each `{` or `}` that doesn't belong to a `{n}`, `{n,}` or `{n,m}` quantifier escaped.
+fn js_braces(source: &str) -> String {
+    static QUANTIFIER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\{\d+(,\d*)?\}").expect("a valid pattern"));
+    let mut out = String::with_capacity(source.len());
+    let mut chars = source.char_indices();
+    let mut in_class = false;
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\\' => {
+                out.push(c);
+                if let Some((_, next)) = chars.next() {
+                    out.push(next);
+                }
+            }
+            '[' if !in_class => {
+                in_class = true;
+                out.push(c);
+            }
+            ']' if in_class => {
+                in_class = false;
+                out.push(c);
+            }
+            '{' if !in_class => match QUANTIFIER.find(&source[at..]) {
+                Some(found) => {
+                    out.push_str(found.as_str());
+                    for _ in 1..found.as_str().chars().count() {
+                        chars.next();
+                    }
+                }
+                None => out.push_str("\\{"),
+            },
+            '}' if !in_class => out.push_str("\\}"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn appearance(value: &Value) -> Checked<Option<Map<String, Value>>> {
@@ -1047,12 +1162,95 @@ fn appearance(value: &Value) -> Checked<Option<Map<String, Value>>> {
     {
         return Err(Refusal::new("appearance", "whiteLabel must be a boolean"));
     }
-    for field in APPEARANCE_HTML {
+    for field in APPEARANCE_HTML.into_iter().chain(APPEARANCE_RENDERED) {
         if let Some(value) = appearance.get(field).filter(|value| !value.is_null()) {
             text("appearance", field, value, true)?;
         }
     }
+    if let Some(value) = appearance
+        .get("placeholder")
+        .filter(|value| !value.is_null())
+    {
+        let placeholder = text("appearance", "placeholder", value, false)?;
+        unquoted("appearance", "placeholder", &placeholder)?;
+    }
+    if let Some(kind) = appearance
+        .get("widgetType")
+        .filter(|value| !value.is_null())
+        && !matches!(kind.as_str(), Some("button" | "tab" | "selector"))
+    {
+        return Err(Refusal::new(
+            "appearance",
+            "widgetType must be one of button, tab, selector.",
+        ));
+    }
+    for (field, value) in &appearance {
+        if value.is_null() {
+            continue;
+        }
+        if field.ends_with("Color") || field.ends_with("Background") {
+            if !value.as_str().is_some_and(color) {
+                return Err(Refusal::new(
+                    "appearance",
+                    format!(
+                        "{field} must be a CSS color: #rgb, #rrggbb (with or without alpha), a color name, \
+                         rgb(), rgba(), hsl(), hsla(), hwb(), lab(), lch(), oklab(), oklch(), color() or var(--name)."
+                    ),
+                ));
+            }
+        } else if APPEARANCE_CSS.contains(&field.as_str()) {
+            let plain = match value {
+                Value::Number(_) => true,
+                Value::String(css) => {
+                    let lower = css.to_ascii_lowercase();
+                    css.chars().count() <= MAX_CSS
+                        && !css.contains([';', '{', '}', '<', '>'])
+                        && !html::LOADERS.iter().any(|loader| lower.contains(loader))
+                }
+                _ => false,
+            };
+            if !plain {
+                return Err(Refusal::new(
+                    "appearance",
+                    format!(
+                        "{field} must be a number or a CSS value of at most {MAX_CSS} characters without ; {{ }} < > \\ \
+                         and without anything that loads a resource, such as url()."
+                    ),
+                ));
+            }
+        }
+    }
     Ok(Some(appearance))
+}
+
+/// A CSS color as the SDKs write it into a style sheet: one that can't end its declaration or load anything.
+fn color(text: &str) -> bool {
+    static FUNCTION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)^(?:(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\([0-9a-z.,%/+\- ]{1,100}\)|var\(--[a-z0-9_-]{1,100}\))$",
+        )
+        .expect("a valid pattern")
+    });
+    let text = text.trim();
+    if let Some(hex) = text.strip_prefix('#') {
+        return matches!(hex.len(), 3 | 4 | 6 | 8)
+            && hex.bytes().all(|byte| byte.is_ascii_hexdigit());
+    }
+    (1..=40).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_alphabetic())
+        || FUNCTION.is_match(text)
+}
+
+/// Older posthog-js versions write placeholders and choices into a `"`-quoted attribute, which a `"` would end.
+fn unquoted(attr: &str, at: &str, text: &str) -> Checked<()> {
+    if text.contains('"') {
+        return Err(Refusal::new(
+            attr,
+            format!(
+                "{at} can't contain \" (older posthog-js versions put it in an attribute); use “ ” instead."
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// `_carry_over_question_ids`: an id-less question takes the id of the one stored question with the same type and
@@ -1166,7 +1364,10 @@ mod tests {
                 json!({"name": "n", "type": "external_survey"}),
                 "Oxtrail doesn't serve hosted surveys (external_survey) yet.",
             ),
-            (survey(json!({"type": "open"})), "Question text is required"),
+            (
+                survey(json!({"type": "open"})),
+                "Question 1: Question text is required",
+            ),
             (
                 survey(json!({"type": "nps", "question": "q"})),
                 "Question 1: type must be one of open, link, rating, single_choice, multiple_choice.",
@@ -1185,7 +1386,7 @@ mod tests {
             ),
             (
                 survey(json!({"type": "single_choice", "question": "q", "choices": ["a", ""]})),
-                "Question choices cannot be empty",
+                "Question 1: Question choices cannot be empty",
             ),
             (
                 survey(json!({"type": "link", "question": "q", "link": "http://x.com"})),
@@ -1199,7 +1400,7 @@ mod tests {
                 survey(
                     json!({"type": "open", "question": "q", "validation": [{"type": "min_length", "value": 5}, {"type": "max_length", "value": 2}]}),
                 ),
-                "Minimum length cannot be greater than maximum length",
+                "Question 1: Minimum length cannot be greater than maximum length",
             ),
             (
                 survey(
@@ -1234,6 +1435,160 @@ mod tests {
         ] {
             assert_eq!(refused(body.clone()), why, "{body}");
         }
+    }
+
+    fn refusal(value: Value) -> Refusal {
+        read(&body(value), true, DEFAULT_LANGUAGE).unwrap_err()
+    }
+
+    #[test]
+    fn refusals_name_their_question_and_condition() {
+        let survey =
+            |questions: Value| json!({"name": "n", "type": "popover", "questions": questions});
+        let open = json!({"type": "open", "question": "q"});
+        for (body, attr, why) in [
+            (
+                survey(json!([open, {"type": "rating", "question": "q", "scale": 5}])),
+                "questions.1",
+                "Question 2: a rating's display must be number or emoji.",
+            ),
+            (
+                survey(
+                    json!([open, open, {"type": "single_choice", "question": "q", "choices": ["a", ""]}]),
+                ),
+                "questions.2",
+                "Question 3: Question choices cannot be empty",
+            ),
+            (
+                survey(json!([open, 7])),
+                "questions.1",
+                "Question 2: a question must be an object.",
+            ),
+            (
+                survey(
+                    json!([{"id": "x", "type": "open", "question": "q"}, open, {"id": "x", "type": "open", "question": "r"}]),
+                ),
+                "questions.2",
+                "Question 3: its id x is question 1's too.",
+            ),
+            (
+                survey(
+                    json!([{"type": "open", "question": "q", "translations": {"en": {"question": "r"}}}]),
+                ),
+                "questions.0",
+                "Question 1 translation: 'en' matches the survey's base language ('en'); remove this translation.",
+            ),
+            (
+                json!({"name": "n", "type": "popover", "conditions": {"seenSurveyWaitPeriodInDays": 0}}),
+                "conditions.seenSurveyWaitPeriodInDays",
+                "seenSurveyWaitPeriodInDays must be a whole number of days, at least 1.",
+            ),
+            (
+                json!({"name": "n", "type": "popover", "conditions": {"url": "/a", "urlMatchType": "glob"}}),
+                "conditions.urlMatchType",
+                "urlMatchType must be one of regex, not_regex, exact, is_not, icontains, not_icontains.",
+            ),
+            (
+                json!({"name": "n", "type": "popover", "conditions": {"deviceTypes": "Mobile"}}),
+                "conditions.deviceTypes",
+                "deviceTypes must be a list of strings.",
+            ),
+            (
+                json!({"name": "n", "type": "popover", "conditions": {"events": {"values": [{}]}}}),
+                "conditions.events",
+                "events.values must be a list of events, each with a name.",
+            ),
+        ] {
+            let refusal = refusal(body.clone());
+            assert_eq!(
+                (refusal.attr.as_str(), refusal.detail.as_str()),
+                (attr, why),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn url_patterns_are_read_as_the_sdks_read_them() {
+        let conditions = |url: &str, kind: &str| json!({"name": "n", "type": "popover", "conditions": {"url": url, "urlMatchType": kind}});
+        for url in [
+            r"^/checkout(/\d+)?$",
+            "a{",
+            "a{1,",
+            "x}",
+            "{}",
+            "a{2}",
+            r"\{",
+            "[{]",
+            "(?<=a)b",
+            "/",
+        ] {
+            assert!(
+                read(&body(conditions(url, "regex")), true, DEFAULT_LANGUAGE).is_ok(),
+                "{url}"
+            );
+        }
+        for url in ["(", "[a", "a**", "a)", "(?<x)"] {
+            for kind in ["regex", "not_regex"] {
+                let refusal = refusal(conditions(url, kind));
+                assert_eq!(refusal.attr, "conditions.url", "{url}");
+                assert!(
+                    refusal.detail.starts_with(
+                        "url is not a regular expression the SDKs can match pages with: "
+                    ),
+                    "{}",
+                    refusal.detail
+                );
+            }
+            assert!(read(&body(conditions(url, "icontains")), true, DEFAULT_LANGUAGE).is_ok());
+        }
+        assert_eq!(js_braces("a{x}{1,2}[{]"), r"a\{x\}{1,2}[{]");
+    }
+
+    #[test]
+    fn appearance_can_neither_run_nor_load_anything() {
+        let appearance =
+            |appearance: Value| json!({"name": "n", "type": "popover", "appearance": appearance});
+        for allowed in [
+            json!({"backgroundColor": "#eeeded", "borderColor": "#c9c6c6ff", "textColor": "black"}),
+            json!({"ratingButtonColor": "rgba(0, 0, 0, 0.5)", "widgetColor": "hsl(120 50% 50% / 0.5)"}),
+            json!({"submitButtonColor": "var(--brand-1)", "inputBackground": "oklch(70% 0.1 200)"}),
+            json!({"maxWidth": "320px", "zIndex": 99999, "boxShadow": "0 4px 12px rgba(0,0,0,.2)"}),
+            json!({"fontFamily": "\"Inter\", sans-serif", "placeholder": "Tell us more", "submitButtonText": "<b>Send</b>"}),
+            json!({"widgetType": "tab", "widgetLabel": "Feedback", "backgroundColor": null}),
+        ] {
+            assert!(
+                read(&body(appearance(allowed.clone())), true, DEFAULT_LANGUAGE).is_ok(),
+                "{allowed}"
+            );
+        }
+        for refused in [
+            json!({"backgroundColor": "red; background-image: url(https://x.test/p)"}),
+            json!({"backgroundColor": "white} * {background: url(https://x.test/p)"}),
+            json!({"textColor": "image-set(\"https://x.test/p\" 1x)"}),
+            json!({"borderColor": "#12"}),
+            json!({"widgetColor": "rgb(url(x))"}),
+            json!({"ratingButtonColor": 3}),
+            json!({"boxShadow": "0 0 1px url(https://x.test/p)"}),
+            json!({"fontFamily": "a; } body { color: red"}),
+            json!({"borderRadius": "\\75rl(x)"}),
+            json!({"maxWidth": true}),
+            json!({"placeholder": "\" autofocus onfocus=\"alert(1)"}),
+            json!({"submitButtonText": "<img src=x onerror=alert(1)>"}),
+            json!({"widgetLabel": "<script>alert(1)</script>"}),
+            json!({"widgetType": "popup"}),
+        ] {
+            let refusal = refusal(appearance(refused.clone()));
+            assert_eq!(refusal.attr, "appearance", "{refused}");
+        }
+        let choice = json!({"name": "n", "type": "popover", "questions": [
+            {"type": "single_choice", "question": "q", "choices": ["a\" onclick=\"alert(1)"]}
+        ]});
+        assert_eq!(refusal(choice).attr, "questions.0");
+        let translated = json!({"name": "n", "type": "popover", "questions": [
+            {"type": "single_choice", "question": "q", "choices": ["a"], "translations": {"fr": {"choices": ["\""]}}}
+        ]});
+        assert_eq!(refusal(translated).attr, "questions.0");
     }
 
     #[test]

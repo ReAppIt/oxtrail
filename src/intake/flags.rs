@@ -281,7 +281,7 @@ pub async fn flags(
     let Some(distinct_id) = distinct_id.filter(|_| !flags_disabled && !snapshot.flags().is_empty())
     else {
         drop((request, held));
-        let raw = surveys.as_deref().map(|running| &*running.json);
+        let raw = surveys.as_deref().and_then(raw_surveys);
         return answer_built(
             &state,
             raw.map_or(0, |raw| raw.get().len()),
@@ -489,7 +489,7 @@ fn answer(matcher: Matcher, job: Job) -> Vec<u8> {
     let evaluation = matcher.evaluate();
     drop(job.held);
     let answered: Vec<Answered> = evaluation.iter().collect();
-    let surveys = job.surveys.as_deref().map(|running| &*running.json);
+    let surveys = job.surveys.as_deref().and_then(raw_surveys);
     encode(job.shape, &answered, evaluation.errors, job.config, surveys)
 }
 
@@ -690,6 +690,11 @@ async fn read_continuity(
         found.assume_stored(anon, continuity_keys);
     }
     Ok(found.overrides())
+}
+
+/// The running surveys' array as raw JSON for [`encode`], borrowed from the cache's text.
+fn raw_surveys(running: &Running) -> Option<&RawValue> {
+    serde_json::from_str(running.json.get()).ok()
 }
 
 /// One evaluated flag and its result.

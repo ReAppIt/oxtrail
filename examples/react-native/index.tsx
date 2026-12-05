@@ -12,4 +12,4 @@ const client = connect(
 
 void startSentry(process.env.EXPO_PUBLIC_SENTRY_DSN ?? "", client);
 
-registerRootComponent(() => <App client={client} />);
+registerRootComponent(() => <App client={client} flagsUser={process.env.EXPO_PUBLIC_FLAGS_USER} />);

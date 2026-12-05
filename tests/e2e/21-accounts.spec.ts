@@ -101,6 +101,7 @@ test("resetting a project token stops the old one at once", async ({ page, reque
   await page.getByRole("button", { name: "Reset token" }).click();
   await page.getByRole("button", { name: "Yes, reset the token" }).click();
   await expect(page.getByText("The token was reset.")).toBeVisible();
+  await expect(page.locator("code").first()).not.toHaveText(old);
   const fresh = (await page.locator("code").first().textContent())?.trim() ?? "";
   expect(fresh).toMatch(/^phc_/);
   expect(fresh).not.toBe(old);

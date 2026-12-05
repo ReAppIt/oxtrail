@@ -40,9 +40,16 @@ impl Project {
 
 impl Setup {
     async fn new() -> Self {
+        Self::with(|_| {}).await
+    }
+
+    /// A server whose state `adjust` changed first.
+    async fn with(adjust: impl FnOnce(&mut AppState)) -> Self {
         let db = oxtrail::db::open("turso::memory:").await.unwrap();
         let (events, _writer) = EventWriter::start(db.clone(), 10_000);
-        let app = router(AppState::new(db.clone(), events));
+        let mut state = AppState::new(db.clone(), events);
+        adjust(&mut state);
+        let app = router(state);
         let request = Request::post("/api/signup")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
@@ -100,6 +107,14 @@ impl Setup {
         .unwrap();
         let (status, _, text) = self.raw(request).await;
         (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
+    /// Runs `sql` on the database as is.
+    async fn sql(&self, sql: &str) {
+        toasty::sql::statement(sql)
+            .exec(&mut self.db.clone())
+            .await
+            .unwrap();
     }
 
     async fn get(&self, path: &str) -> Value {
@@ -424,10 +439,27 @@ async fn a_delete_removes_every_row_step_by_step() {
     let mut stored = 0;
     for (survey, rows) in surveys.iter().zip([5_000, 5_001, 1]) {
         let events = (0..rows)
-            .map(|at| event("survey shown", &format!("u{at}"), survey, 1, json!({})))
+            .map(|at| event("survey sent", &format!("u{at}"), survey, 1, json!({})))
             .collect();
         stored += rows;
         setup.ingest(&project, events, stored).await;
+        let survey_id = uuid::Uuid::parse_str(survey).unwrap();
+        let archived: Vec<String> = (0..rows)
+            .map(|_| {
+                format!(
+                    "(X'{}', X'{}', X'{}', 0)",
+                    hex(project.id.as_bytes()),
+                    hex(survey_id.as_bytes()),
+                    hex(uuid::Uuid::now_v7().as_bytes())
+                )
+            })
+            .collect();
+        setup
+            .sql(&format!(
+                "INSERT INTO survey_archived_responses (project_id, survey_id, response_uuid, archived_at_ms) VALUES {}",
+                archived.join(", ")
+            ))
+            .await;
     }
     for survey in &surveys[..2] {
         let (status, _) = setup
@@ -440,6 +472,13 @@ async fn a_delete_removes_every_row_step_by_step() {
         1,
         "only the kept survey's row is left"
     );
+    for table in ["survey_submissions", "survey_archived_responses"] {
+        assert_eq!(
+            setup.count(&format!("SELECT count(*) FROM {table}")).await,
+            1,
+            "{table}: only the kept survey's row is left"
+        );
+    }
     let (status, _) = setup
         .call(Method::DELETE, &project.survey(&surveys[0]), None)
         .await;
@@ -465,47 +504,47 @@ async fn surveys_ios_cannot_decode_are_refused() {
         ),
         (
             question(json!({ "type": "matrix", "question": "q" })),
-            "questions",
+            "questions.0",
             None,
         ),
         (
             question(json!({ "type": "rating", "question": "q", "display": "number", "scale": 4 })),
-            "questions",
+            "questions.0",
             None,
         ),
         (
             question(json!({ "type": "rating", "question": "q", "display": "emoji", "scale": 10 })),
-            "questions",
+            "questions.0",
             None,
         ),
         (
             question(json!({ "type": "rating", "question": "q", "scale": 5 })),
-            "questions",
+            "questions.0",
             None,
         ),
         (
             question(json!({ "type": "single_choice", "question": "q" })),
-            "questions",
+            "questions.0",
             None,
         ),
         (
             question(json!({ "type": "open", "question": "<script>alert(1)</script>" })),
-            "questions",
+            "questions.0",
             None,
         ),
         (
             question(json!({ "type": "link", "question": "q", "link": "javascript:alert(1)" })),
-            "questions",
+            "questions.0",
             None,
         ),
         (
             json!({ "name": "x", "type": "popover", "conditions": { "actions": { "values": [{ "id": 1 }] } } }),
-            "conditions",
+            "conditions.actions",
             None,
         ),
         (
             json!({ "name": "x", "type": "popover", "conditions": { "seenSurveyWaitPeriodInDays": 1.5 } }),
-            "conditions",
+            "conditions.seenSurveyWaitPeriodInDays",
             None,
         ),
         (
@@ -991,6 +1030,7 @@ async fn intake_keeps_survey_rows_and_the_last_seen_date() {
         3,
         json!({
             "$survey_submission_id": "s1", "$survey_response": 4, "$set": { format!("$survey_responded/{survey}"): true },
+            "$survey_response_2": "no third question", "$survey_response_k99": "no question reads this",
         }),
     );
     let first_shown = event("survey shown", "u1", &survey, 1, json!({}));
@@ -1030,6 +1070,13 @@ async fn intake_keeps_survey_rows_and_the_last_seen_date() {
         4,
         "the repeated uuids and the bad ids add none"
     );
+    assert_eq!(
+        setup
+            .count(r#"SELECT count(*) FROM survey_events WHERE kind = 'sent' AND answers = '{"$survey_response":4}'"#)
+            .await,
+        1,
+        "only the answers a question reads are kept"
+    );
     let persons = setup
         .get(&format!("/api/projects/{}/persons/", project.number))
         .await;
@@ -1057,6 +1104,33 @@ async fn intake_keeps_survey_rows_and_the_last_seen_date() {
         person("u2")["$survey_last_seen_date"],
         "mine",
         "the event's own $set wins"
+    );
+    let mut kept = Vec::new();
+    for who in ["u1", "u2"] {
+        let rows = toasty::sql::query(format!(
+            "SELECT json_extract(properties, '$.\"$set\".\"$survey_last_seen_date\"') FROM events \
+             WHERE event = 'survey shown' AND distinct_id = '{who}' ORDER BY timestamp_ms"
+        ))
+        .column_types([Type::String])
+        .exec(&mut setup.db.clone())
+        .await
+        .unwrap();
+        for row in rows {
+            if let Sql::Record(record) = row
+                && let Some(Sql::String(date)) = record.fields.first()
+            {
+                kept.push(date.clone());
+            }
+        }
+    }
+    assert_eq!(
+        kept,
+        [
+            "2026-01-01T00:01:00.000Z",
+            "2026-01-01T00:02:00.000Z",
+            "mine"
+        ],
+        "each stored `survey shown` keeps the date in its own $set, as PostHog's"
     );
 }
 
@@ -1208,7 +1282,13 @@ async fn responses_are_one_row_per_submission() {
         .get(&format!("{}responses/", project.survey(&survey)))
         .await;
     let rows = page["results"].as_array().unwrap();
-    assert_eq!(rows.len(), 3, "{page}");
+    assert_eq!(
+        rows.len(),
+        2,
+        "since defaults to the start, as PostHog's: {page}"
+    );
+    assert_eq!(rows[0]["person"]["name"], "c", "{page}");
+    assert!(rows[0]["person"]["id"].is_string(), "{page}");
     assert_eq!(
         (&rows[0]["outcome"], &rows[0]["answers"][0]["answer"]),
         (&json!("dismissed"), &json!("2"))
@@ -1235,9 +1315,15 @@ async fn responses_are_one_row_per_submission() {
             { "question_id": ids[1], "question_index": 1, "question_text": "What could be better?", "question_type": "open", "answer": "Fast" },
         ])
     );
+    let early = setup
+        .get(&format!(
+            "{}responses/?since=2025-12-31T00:00:00Z",
+            project.survey(&survey)
+        ))
+        .await;
     assert_eq!(
-        rows[2]["submitted_at"], "2025-12-31T23:55:00Z",
-        "the list isn't clamped to the start"
+        early["results"][2]["submitted_at"], "2025-12-31T23:55:00Z",
+        "since reaches before the start: {early}"
     );
 
     let scored = setup
@@ -1276,7 +1362,11 @@ async fn responses_are_one_row_per_submission() {
     let count = setup
         .get(&format!("{}responses_count/", project.surveys()))
         .await;
-    assert_eq!(count, json!({ survey.clone(): 3 }));
+    assert_eq!(
+        count,
+        json!({ survey.clone(): 2 }),
+        "submissions since the first launch, as PostHog's"
+    );
     assert_eq!(
         setup
             .get(&format!(
@@ -1314,9 +1404,18 @@ async fn the_responses_limit_ends_the_survey() {
             json!({ "$survey_response": 5 }),
         )
     };
-    setup.ingest(&project, vec![sent("a", 1)], 1).await;
-    assert!(setup.get(&project.survey(&survey)).await["end_date"].is_null());
-    setup.ingest(&project, vec![sent("b", 2)], 2).await;
+    let again = |minute: i64| {
+        let mut event = sent("a", minute);
+        event["properties"]["$survey_submission_id"] = json!("s-a");
+        event
+    };
+    setup.ingest(&project, vec![again(1)], 1).await;
+    setup.ingest(&project, vec![again(2), again(3)], 3).await;
+    assert!(
+        setup.get(&project.survey(&survey)).await["end_date"].is_null(),
+        "one submission sent three times counts once"
+    );
+    setup.ingest(&project, vec![sent("b", 4)], 4).await;
     let ended = setup.get(&project.survey(&survey)).await;
     assert!(ended["end_date"].is_string(), "{ended}");
     assert_eq!(ended["responses_limit"], Value::Null);
@@ -1461,7 +1560,7 @@ async fn bounds_hold_at_their_value_and_refuse_one_past() {
         ),
         (
             json!({ "name": "c2", "type": "api", "questions": choices(101) }),
-            Some("questions"),
+            Some("questions.0"),
         ),
         (
             json!({ "name": "l1", "type": "api", "responses_limit": 100_000 }),
@@ -1472,9 +1571,12 @@ async fn bounds_hold_at_their_value_and_refuse_one_past() {
             Some("responses_limit"),
         ),
         (text("t1", "x".repeat(5_000), "q".into()), None),
-        (text("t2", "x".repeat(5_001), "q".into()), Some("questions")),
+        (
+            text("t2", "x".repeat(5_001), "q".into()),
+            Some("questions.0"),
+        ),
         (text("i1", "q".into(), "i".repeat(100)), None),
-        (text("i2", "q".into(), "i".repeat(101)), Some("questions")),
+        (text("i2", "q".into(), "i".repeat(101)), Some("questions.0")),
         (
             json!({ "name": "s1", "type": "api", "translations": languages(50, "name") }),
             None,
@@ -1489,7 +1591,7 @@ async fn bounds_hold_at_their_value_and_refuse_one_past() {
         ),
         (
             json!({ "name": "u2", "type": "api", "questions": [{ "type": "open", "question": "q", "translations": languages(51, "question") }] }),
-            Some("questions"),
+            Some("questions.0"),
         ),
         (
             json!({ "name": "e1", "type": "popover", "conditions": { "events": { "values": listed(50, "name") } } }),
@@ -1497,7 +1599,7 @@ async fn bounds_hold_at_their_value_and_refuse_one_past() {
         ),
         (
             json!({ "name": "e2", "type": "popover", "conditions": { "events": { "values": listed(51, "name") } } }),
-            Some("conditions"),
+            Some("conditions.events"),
         ),
         (
             json!({ "name": "v1", "type": "popover", "conditions": { "deviceTypes": listed(50, "") } }),
@@ -1505,7 +1607,7 @@ async fn bounds_hold_at_their_value_and_refuse_one_past() {
         ),
         (
             json!({ "name": "v2", "type": "popover", "conditions": { "deviceTypes": listed(51, "") } }),
-            Some("conditions"),
+            Some("conditions.deviceTypes"),
         ),
     ] {
         let (status, answer) = setup
@@ -1729,7 +1831,7 @@ async fn a_project_runs_fifty_surveys_and_keeps_a_thousand() {
 }
 
 #[tokio::test]
-async fn results_read_at_most_a_hundred_thousand_events() {
+async fn results_read_at_most_a_hundred_thousand_responses() {
     let setup = Setup::new().await;
     let project = setup.project("Shop").await;
     let survey = id(&setup.create(&project, feedback("Checkout")).await);
@@ -1737,8 +1839,9 @@ async fn results_read_at_most_a_hundred_thousand_events() {
         .patch(&project, &survey, json!({ "start_date": START }))
         .await;
     let survey_id = uuid::Uuid::parse_str(&survey).unwrap();
-    let insert = |from: usize, count: usize| {
-        let rows: Vec<String> = (from..from + count)
+    let limit = oxtrail::surveys::MAX_RESULT_EVENTS;
+    for from in (0..=limit).step_by(1_000) {
+        let rows: Vec<String> = (from..(from + 1_000).min(limit + 1))
             .map(|at| {
                 let uuid = uuid::Uuid::now_v7();
                 format!(
@@ -1750,26 +1853,22 @@ async fn results_read_at_most_a_hundred_thousand_events() {
                 )
             })
             .collect();
-        format!(
-            "INSERT INTO survey_events (project_id, uuid, survey_id, kind, timestamp_ms, distinct_id, submission) VALUES {}",
-            rows.join(", ")
-        )
-    };
-    let limit = oxtrail::surveys::MAX_RESULT_EVENTS;
-    for from in (0..limit).step_by(1_000) {
-        toasty::sql::statement(insert(from, 1_000))
-            .exec(&mut setup.db.clone())
-            .await
-            .unwrap();
+        setup
+            .sql(&format!(
+                "INSERT INTO survey_events (project_id, uuid, survey_id, kind, timestamp_ms, distinct_id, submission) \
+                 VALUES {}",
+                rows.join(", ")
+            ))
+            .await;
     }
     let stats = setup
         .get(&format!("{}stats/", project.survey(&survey)))
         .await;
-    assert_eq!(stats["stats"]["survey shown"]["total_count"], 100_000);
-    toasty::sql::statement(insert(limit, 1))
-        .exec(&mut setup.db.clone())
-        .await
-        .unwrap();
+    assert_eq!(
+        stats["stats"]["survey shown"]["total_count"], 100_001,
+        "shown events are counted, not held"
+    );
+    setup.sql("UPDATE survey_events SET kind = 'sent'").await;
     let (status, body) = setup
         .call(
             Method::GET,
@@ -1782,12 +1881,555 @@ async fn results_read_at_most_a_hundred_thousand_events() {
         (
             StatusCode::BAD_REQUEST,
             Some(
-                "This range holds more than 100000 survey events; ask for a shorter one with date_from and date_to."
+                "This range holds more than 100000 survey responses; ask for a shorter one with date_from and date_to."
+            )
+        )
+    );
+    setup
+        .sql("DELETE FROM survey_events WHERE rowid = (SELECT max(rowid) FROM survey_events)")
+        .await;
+    let stats = setup
+        .get(&format!("{}stats/", project.survey(&survey)))
+        .await;
+    assert_eq!(stats["stats"]["survey sent"]["total_count"], 100_000);
+}
+
+/// A survey without an end, asked without `date_to`, counts an event a client's clock stamped ahead, as PostHog's.
+#[tokio::test]
+async fn stats_without_an_end_count_events_stamped_ahead() {
+    let setup = Setup::new().await;
+    let project = setup.project("Shop").await;
+    let survey = id(&setup.create(&project, feedback("Checkout")).await);
+    setup
+        .patch(&project, &survey, json!({ "start_date": START }))
+        .await;
+    let survey_id = uuid::Uuid::parse_str(&survey).unwrap();
+    let ahead = jiff::Timestamp::now().as_millisecond() + 3_600_000;
+    let rows: Vec<String> = [T0 + 60_000, ahead]
+        .iter()
+        .map(|ms| {
+            format!(
+                "(X'{}', X'{}', X'{}', 'shown', {ms}, 'd', 's{ms}')",
+                hex(project.id.as_bytes()),
+                hex(uuid::Uuid::now_v7().as_bytes()),
+                hex(survey_id.as_bytes()),
+            )
+        })
+        .collect();
+    setup
+        .sql(&format!(
+            "INSERT INTO survey_events (project_id, uuid, survey_id, kind, timestamp_ms, distinct_id, submission) \
+             VALUES {}",
+            rows.join(", ")
+        ))
+        .await;
+    let stats = setup
+        .get(&format!("{}stats/", project.survey(&survey)))
+        .await;
+    assert_eq!(stats["stats"]["survey shown"]["total_count"], 2);
+}
+
+#[tokio::test]
+async fn results_hold_at_most_sixty_four_mebibytes() {
+    let setup = Setup::new().await;
+    let project = setup.project("Shop").await;
+    let survey = id(&setup.create(&project, feedback("Checkout")).await);
+    setup
+        .patch(&project, &survey, json!({ "start_date": START }))
+        .await;
+    let survey_id = uuid::Uuid::parse_str(&survey).unwrap();
+    // Each row costs 256 bytes plus its distinct id (5), submission (36) and answers: 16 KiB, 4,096 rows to the bound.
+    let row = 16_384;
+    let rows = oxtrail::surveys::MAX_RESULT_BYTES / row;
+    let blank = json!({ "$survey_response": "" }).to_string().len();
+    let answers = json!({ "$survey_response": "x".repeat(row - 256 - 5 - 36 - blank) }).to_string();
+    for from in (0..rows).step_by(256) {
+        let values: Vec<String> = (from..from + 256)
+            .map(|at| {
+                let uuid = uuid::Uuid::now_v7();
+                format!(
+                    "(X'{}', X'{}', X'{}', 'sent', {}, 'd{at:04}', '{uuid}', '{answers}')",
+                    hex(project.id.as_bytes()),
+                    hex(uuid.as_bytes()),
+                    hex(survey_id.as_bytes()),
+                    T0 + at as i64
+                )
+            })
+            .collect();
+        setup
+            .sql(&format!(
+                "INSERT INTO survey_events (project_id, uuid, survey_id, kind, timestamp_ms, distinct_id, submission, \
+                 answers) VALUES {}",
+                values.join(", ")
+            ))
+            .await;
+    }
+    let path = format!("{}responses/?limit=1", project.survey(&survey));
+    assert_eq!(setup.get(&path).await["has_more"], true);
+    setup
+        .sql("UPDATE survey_events SET distinct_id = 'd00000' WHERE distinct_id = 'd0000'")
+        .await;
+    let (status, body) = setup.call(Method::GET, &path, None).await;
+    assert_eq!(
+        (status, body["detail"].as_str()),
+        (
+            StatusCode::BAD_REQUEST,
+            Some(
+                "This range's survey responses hold more than 64 MiB, the most one request reads; ask for a shorter \
+                 one with since and until."
             )
         )
     );
 }
 
+#[tokio::test]
+async fn archived_responses_leave_the_results_that_ask() {
+    let setup = Setup::new().await;
+    let project = setup.project("Shop").await;
+    let survey = answered(&setup, &project).await;
+    let rows = setup
+        .get(&format!("{}responses/", project.survey(&survey)))
+        .await["results"]
+        .clone();
+    let c = rows[0]["uuid"].as_str().unwrap().to_owned();
+    let archive =
+        |uuid: &str, action: &str| format!("{}responses/{uuid}/{action}/", project.survey(&survey));
+    assert_eq!(
+        setup
+            .call(Method::POST, &archive(&c, "archive"), None)
+            .await,
+        (StatusCode::OK, json!(200))
+    );
+    assert_eq!(
+        setup
+            .get(&format!(
+                "{}archived-response-uuids/",
+                project.survey(&survey)
+            ))
+            .await,
+        json!([c])
+    );
+    let kept = |query: &'static str| {
+        let path = format!("{}responses/{query}", project.survey(&survey));
+        let setup = &setup;
+        async move { setup.get(&path).await["results"].as_array().unwrap().len() }
+    };
+    assert_eq!(
+        (kept("").await, kept("?exclude_archived=true").await),
+        (2, 1)
+    );
+    let sent = |query: &'static str| {
+        let path = format!("{}stats/{query}", project.survey(&survey));
+        let setup = &setup;
+        async move { setup.get(&path).await["stats"]["survey sent"]["total_count"].clone() }
+    };
+    assert_eq!(
+        (sent("").await, sent("?exclude_archived=true").await),
+        (json!(2), json!(1))
+    );
+    let counted = |query: &'static str| {
+        let path = format!("{}responses_count/{query}", project.surveys());
+        let setup = &setup;
+        async move { setup.get(&path).await }
+    };
+    assert_eq!(
+        (counted("").await, counted("?exclude_archived=true").await),
+        (json!({ survey.clone(): 2 }), json!({ survey.clone(): 1 }))
+    );
+    let (status, body) = setup
+        .call(Method::POST, &archive("nope", "archive"), None)
+        .await;
+    assert_eq!(
+        (status, body),
+        (
+            StatusCode::BAD_REQUEST,
+            json!({ "detail": "Invalid UUID format" })
+        )
+    );
+    let (status, _) = setup
+        .call(
+            Method::POST,
+            &archive(&c, "archive").replace(&survey, &uuid::Uuid::now_v7().to_string()),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        setup
+            .call(Method::POST, &archive(&c, "unarchive"), None)
+            .await,
+        (StatusCode::OK, json!(200))
+    );
+    assert_eq!(kept("?exclude_archived=true").await, 2);
+
+    // A survey keeps 100,000 archived responses: the last one fits, one more is refused, a repeat is no change.
+    let survey_id = uuid::Uuid::parse_str(&survey).unwrap();
+    let max = oxtrail::surveys::api::MAX_ARCHIVED;
+    for from in (0..max - 1).step_by(1_000) {
+        let values: Vec<String> = (from..(from + 1_000).min(max - 1))
+            .map(|_| {
+                format!(
+                    "(X'{}', X'{}', X'{}', 0)",
+                    hex(project.id.as_bytes()),
+                    hex(survey_id.as_bytes()),
+                    hex(uuid::Uuid::now_v7().as_bytes())
+                )
+            })
+            .collect();
+        setup
+            .sql(&format!(
+                "INSERT INTO survey_archived_responses (project_id, survey_id, response_uuid, archived_at_ms) VALUES {}",
+                values.join(", ")
+            ))
+            .await;
+    }
+    assert_eq!(
+        setup
+            .call(Method::POST, &archive(&c, "archive"), None)
+            .await,
+        (StatusCode::OK, json!(200))
+    );
+    let other = rows[1]["uuid"].as_str().unwrap();
+    let (status, body) = setup
+        .call(Method::POST, &archive(other, "archive"), None)
+        .await;
+    assert_eq!(
+        (status, body["detail"].as_str()),
+        (
+            StatusCode::BAD_REQUEST,
+            Some("A survey keeps at most 100000 archived responses: unarchive one first.")
+        )
+    );
+    assert_eq!(
+        setup
+            .call(Method::POST, &archive(&c, "archive"), None)
+            .await,
+        (StatusCode::OK, json!(200))
+    );
+}
+
+#[tokio::test]
+async fn question_labels_name_each_question_with_an_id() {
+    let setup = Setup::new().await;
+    let project = setup.project("Shop").await;
+    let max = oxtrail::surveys::api::MAX_LABEL;
+    let checkout = setup.create(&project, feedback("Checkout")).await;
+    let long = setup
+        .create(
+            &project,
+            json!({ "name": "Long", "type": "api", "questions": [
+                { "type": "open", "question": "é".repeat(max / 2) },
+                { "type": "open", "question": format!("{}é", "x".repeat(max - 1)) },
+            ] }),
+        )
+        .await;
+    let labels = setup
+        .get(&format!("{}question_labels/", project.surveys()))
+        .await;
+    let ids = question_ids(&checkout);
+    assert_eq!(
+        labels["labels"][0],
+        json!({ "question_id": ids[0], "question_text": "How was checkout?", "question_index": 0, "survey_id": id(&checkout), "survey_name": "Checkout" })
+    );
+    assert_eq!(labels["labels"][1]["question_index"], 1);
+    assert_eq!(
+        labels["labels"][2]["question_text"],
+        "é".repeat(max / 2),
+        "{max} bytes are kept whole"
+    );
+    assert_eq!(
+        labels["labels"][3]["question_text"],
+        format!("{}…", "x".repeat(max - 3)),
+        "one byte more is cut, the cut marked"
+    );
+    assert_eq!(labels["labels"][3]["survey_id"], id(&long));
+    assert_eq!(labels["labels"].as_array().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn running_surveys_are_served_in_at_most_a_mebibyte() {
+    let setup = Setup::new().await;
+    let project = setup.project("Shop").await;
+    let max = oxtrail::surveys::MAX_RUNNING_BYTES;
+    let served = |survey: &Value| {
+        survey["name"].as_str().unwrap().len()
+            + ["questions", "conditions", "appearance", "translations"]
+                .iter()
+                .filter(|key| !survey[**key].is_null())
+                .map(|key| survey[*key].to_string().len())
+                .sum::<usize>()
+    };
+    let questions = |texts: &[usize]| -> Value {
+        texts
+            .iter()
+            .map(|length| json!({ "type": "open", "question": "x".repeat(*length) }))
+            .collect()
+    };
+    let mut total = 0;
+    for at in 0..17 {
+        let survey = setup
+            .create(
+                &project,
+                json!({ "name": format!("s{at:02}"), "type": "api", "questions": questions(&[5_000; 12]) }),
+            )
+            .await;
+        let (status, launched) = setup.action(&project, &id(&survey), "launch").await;
+        assert_eq!(status, StatusCode::OK, "{launched}");
+        total += served(&launched);
+    }
+    let last = setup
+        .create(
+            &project,
+            json!({ "name": "last", "type": "api", "questions": questions(&[1; 5]) }),
+        )
+        .await;
+    // Each text grows by what is left, up to 5,000 characters, until the project's texts are exactly the bound.
+    let mut left = max - total - served(&last);
+    let lengths: Vec<usize> = (0..5)
+        .map(|_| {
+            let grown = left.min(4_999);
+            left -= grown;
+            1 + grown
+        })
+        .collect();
+    assert_eq!(left, 0);
+    let (status, last) = setup
+        .patch(
+            &project,
+            &id(&last),
+            json!({ "questions": questions(&lengths) }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{last}");
+    assert_eq!(total + served(&last), max);
+    let (status, body) = setup.action(&project, &id(&last), "launch").await;
+    assert_eq!(status, StatusCode::OK, "exactly {max} bytes run: {body}");
+    let (status, body) = setup
+        .patch(&project, &id(&last), json!({ "name": "last!" }))
+        .await;
+    assert_eq!(
+        (status, body["detail"].as_str()),
+        (
+            StatusCode::BAD_REQUEST,
+            Some(
+                "A project's running surveys are served in at most 1048576 bytes of names, questions, conditions, \
+                 appearance and translations; with this one they would take 1048577. Stop a survey or shorten this one."
+            )
+        )
+    );
+    let (status, _) = setup
+        .patch(&project, &id(&last), json!({ "name": "lst" }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "a running survey may shrink");
+    let one = setup
+        .create(
+            &project,
+            json!({ "name": "xy", "type": "api", "questions": [] }),
+        )
+        .await;
+    let (status, _) = setup.action(&project, &id(&one), "launch").await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "1 byte of room, {} asked",
+        served(&one)
+    );
+    assert_eq!(
+        setup.public(&project.token).await["surveys"]
+            .as_array()
+            .unwrap()
+            .len(),
+        18
+    );
+}
+
+#[tokio::test]
+async fn answers_in_flight_hold_their_bytes_until_sent() {
+    let answer = json!({ "surveys": [] }).to_string().len();
+    let setup = Setup::with(|state| {
+        state.surveys = std::sync::Arc::new(oxtrail::surveys::Cache::with_answer_bytes(2 * answer));
+    })
+    .await;
+    let project = setup.project("Shop").await;
+    let fetch = || {
+        let request = Request::get(format!("/api/surveys/?token={}", project.token))
+            .body(Body::empty())
+            .unwrap();
+        setup.app.clone().oneshot(request)
+    };
+    let first = fetch().await.unwrap();
+    let second = fetch().await.unwrap();
+    assert_eq!(
+        (first.status(), second.status()),
+        (StatusCode::OK, StatusCode::OK)
+    );
+    let refused = fetch().await.unwrap();
+    assert_eq!(
+        (
+            refused.status(),
+            refused.headers()[header::RETRY_AFTER].to_str().unwrap()
+        ),
+        (StatusCode::SERVICE_UNAVAILABLE, "1"),
+        "both answers are unsent"
+    );
+    let body = first.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"{\"surveys\":[]}");
+    drop(body);
+    assert_eq!(
+        fetch().await.unwrap().status(),
+        StatusCode::OK,
+        "a sent answer gives its bytes back"
+    );
+}
+
+#[tokio::test]
+async fn a_list_page_stops_at_eight_mebibytes_and_next_continues() {
+    let setup = Setup::new().await;
+    let project = setup.project("Shop").await;
+    let max = oxtrail::surveys::api::MAX_PAGE_BYTES;
+    let questions: Vec<Value> = (0..12)
+        .map(|at| json!({ "type": "open", "question": format!("{at:02}{}", "x".repeat(4_998)) }))
+        .collect();
+    let mut created = Vec::new();
+    while created.len() < 150 {
+        let body = json!({ "name": format!("s{:03}", created.len()), "type": "api", "description": "d".repeat(1_000), "questions": questions });
+        created.push(id(&setup.create(&project, body).await));
+    }
+    let (status, headers, text) = setup
+        .raw(
+            Request::get(format!("{}?limit=1000", project.surveys()))
+                .header(header::COOKIE, &setup.cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+    let first: Value = serde_json::from_str(&text).unwrap();
+    let results = first["results"].as_array().unwrap();
+    assert!(
+        results.len() < created.len(),
+        "{} of {}",
+        results.len(),
+        created.len()
+    );
+    assert!(first["results"].to_string().len() - 2 <= max);
+    assert_eq!(first["count"], 150);
+    let next = first["next"].as_str().unwrap();
+    assert!(
+        next.contains(&format!("offset={}", results.len())),
+        "{next}"
+    );
+    let second = setup.get(next).await;
+    assert_eq!(second["next"], Value::Null);
+    let listed: Vec<&str> = results
+        .iter()
+        .chain(second["results"].as_array().unwrap())
+        .map(|survey| survey["id"].as_str().unwrap())
+        .collect();
+    let newest_first: Vec<&str> = created.iter().rev().map(String::as_str).collect();
+    assert_eq!(listed, newest_first);
+}
+
+#[tokio::test]
+async fn a_responses_page_stops_at_eight_mebibytes() {
+    let setup = Setup::new().await;
+    let project = setup.project("Shop").await;
+    let survey = id(&setup.create(&project, feedback("Checkout")).await);
+    setup
+        .patch(&project, &survey, json!({ "start_date": START }))
+        .await;
+    let survey_id = uuid::Uuid::parse_str(&survey).unwrap();
+    let insert = |at: i64, length: usize| {
+        let uuid = uuid::Uuid::now_v7();
+        let answers = json!({ "$survey_response_1": "x".repeat(length) }).to_string();
+        format!(
+            "INSERT INTO survey_events (project_id, uuid, survey_id, kind, timestamp_ms, distinct_id, submission, answers) \
+             VALUES (X'{}', X'{}', X'{}', 'sent', {}, 'd{at}', '{uuid}', '{answers}')",
+            hex(project.id.as_bytes()),
+            hex(uuid.as_bytes()),
+            hex(survey_id.as_bytes()),
+            T0 + at * 1_000
+        )
+    };
+    let path = |query: &str| format!("{}responses/{query}", project.survey(&survey));
+    setup.sql(&insert(0, 1_000)).await;
+    let probe = setup.get(&path("")).await["results"][0].to_string().len();
+    setup.sql("DELETE FROM survey_events").await;
+    // Three rows of equal size and their two commas fill the page exactly.
+    let max = oxtrail::surveys::api::MAX_PAGE_BYTES;
+    let row = (max - 2) / 3;
+    assert_eq!(3 * row + 2, max);
+    for at in 1..=3 {
+        setup.sql(&insert(at, 1_000 + row - probe)).await;
+    }
+    let page = setup.get(&path("")).await;
+    assert_eq!(
+        (page["results"].as_array().unwrap().len(), &page["has_more"]),
+        (3, &json!(false))
+    );
+    assert_eq!(page["results"].to_string().len() - 2, max);
+    setup
+        .sql(&format!(
+            "UPDATE survey_events SET answers = '{}' WHERE distinct_id = 'd2'",
+            json!({ "$survey_response_1": "x".repeat(1_001 + row - probe) })
+        ))
+        .await;
+    let page = setup.get(&path("")).await;
+    assert_eq!(
+        (page["results"].as_array().unwrap().len(), &page["has_more"]),
+        (2, &json!(true)),
+        "one byte past"
+    );
+    let next = page["next"].as_str().unwrap();
+    assert!(next.contains("offset=2"), "{next}");
+    assert_eq!(
+        setup.get(next).await["results"].as_array().unwrap().len(),
+        1
+    );
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02X}")).collect()
+}
+
+#[tokio::test]
+async fn a_widget_without_a_type_gets_the_tab() {
+    let setup = Setup::new().await;
+    let project = setup.project("Widgets").await;
+    let survey = setup
+        .create(
+            &project,
+            json!({"name": "w", "type": "widget", "appearance": {"widgetColor": "black"}}),
+        )
+        .await;
+    assert_eq!(survey["appearance"]["widgetType"], "tab");
+    assert_eq!(survey["appearance"]["widgetLabel"], "Feedback");
+    assert_eq!(survey["appearance"]["widgetColor"], "black");
+    let (status, changed) = setup
+        .patch(
+            &project,
+            &id(&survey),
+            json!({"appearance": {"widgetType": null, "widgetLabel": "Ideas?"}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(changed["appearance"]["widgetType"], "tab");
+    assert_eq!(changed["appearance"]["widgetLabel"], "Ideas?");
+    let (_, chosen) = setup
+        .patch(
+            &project,
+            &id(&survey),
+            json!({"appearance": {"widgetType": "button"}}),
+        )
+        .await;
+    assert_eq!(chosen["appearance"]["widgetType"], "button");
+    assert!(chosen["appearance"].get("widgetLabel").is_none());
+    let popover = setup
+        .create(
+            &project,
+            json!({"name": "p", "type": "popover", "appearance": {}}),
+        )
+        .await;
+    assert!(popover["appearance"].get("widgetType").is_none());
 }

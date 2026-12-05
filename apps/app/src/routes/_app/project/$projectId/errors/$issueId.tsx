@@ -197,7 +197,7 @@ function IssuePage() {
           ["First seen", issue.first_seen ? formatTime(issue.first_seen) : "—"],
           ["Last seen", issue.last_seen ? formatTime(issue.last_seen) : "—"],
         ].map(([term, value]) => (
-          <div key={term} className="border p-3">
+          <div key={term} className="rounded-lg border p-3">
             <dt className="text-sm text-muted-foreground">{term}</dt>
             <dd className="font-medium">{value}</dd>
           </div>
@@ -292,7 +292,7 @@ function StackTrace({
   const frames = shownFrames(exception, contexts).reverse();
   const opened = frames.findIndex((frame) => frame.inApp && frame.context);
   return (
-    <div className="grid grid-cols-[minmax(0,1fr)] gap-2 border p-3">
+    <div className="grid grid-cols-[minmax(0,1fr)] gap-2 rounded-lg border p-3">
       <p className="font-mono text-sm break-words">
         <span className="font-semibold">{exception.type}</span>
         {exception.value ? `: ${exception.value}` : ""}

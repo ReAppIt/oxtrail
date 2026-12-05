@@ -82,7 +82,7 @@ function Team() {
             </Button>
           </form>
           {link ? (
-            <div className="grid gap-2 border p-3 text-sm">
+            <div className="grid gap-2 rounded-lg border p-3 text-sm">
               <p>Send this link to {link.email}. It won't be shown again.</p>
               <code className="block bg-muted px-2 py-1 text-xs break-all">{link.url}</code>
               <div>

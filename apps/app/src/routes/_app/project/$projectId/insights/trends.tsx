@@ -468,6 +468,7 @@ function Trends() {
             rows={shown.result.results}
             names={trendsNames(shownQuery)}
             label="Trends"
+            interval={shown.search.interval}
           />
         </section>
       ) : null}

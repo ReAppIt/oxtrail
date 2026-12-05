@@ -213,6 +213,23 @@ impl Row {
         }
     }
 
+    /// Moves a text column out, leaving NULL; anything else reads as empty.
+    pub fn take_text(&mut self, index: usize) -> String {
+        self.take_optional_text(index).unwrap_or_default()
+    }
+
+    /// Moves a text column out, leaving NULL; NULL reads as `None`.
+    pub fn take_optional_text(&mut self, index: usize) -> Option<String> {
+        match self
+            .0
+            .get_mut(index)
+            .map(|cell| std::mem::replace(cell, Cell::Null))
+        {
+            Some(Cell::String(text)) => Some(text),
+            _ => None,
+        }
+    }
+
     /// A text column; NULL reads as `None`.
     pub fn optional_text(&self, index: usize) -> Option<String> {
         match self.cell(index) {

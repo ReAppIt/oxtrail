@@ -5,6 +5,8 @@ const VIEWS = [
   { to: "/project/$projectId/insights/trends", label: "Trends", exact: false },
   { to: "/project/$projectId/insights/funnels", label: "Funnels", exact: false },
   { to: "/project/$projectId/insights/retention", label: "Retention", exact: false },
+  { to: "/project/$projectId/insights/lifecycle", label: "Lifecycle", exact: false },
+  { to: "/project/$projectId/insights/stickiness", label: "Stickiness", exact: false },
 ] as const;
 
 export const Route = createFileRoute("/_app/project/$projectId/insights")({

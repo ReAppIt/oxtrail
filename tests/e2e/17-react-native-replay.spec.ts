@@ -4,15 +4,57 @@ import { fileURLToPath } from "node:url";
 import { expect, test } from "@playwright/test";
 
 import { createProject, signIn } from "./admin.ts";
+import { expectFlagsReachApp } from "./flags.ts";
 import {
   expectCheckoutReports,
   expectLifecycle,
   expectRecording,
   expectShop,
+  onEmulator,
+  runCommand,
 } from "./mobile-shop.ts";
 
 const project = fileURLToPath(new URL("../../examples/react-native/", import.meta.url));
 const email = "react-native-device@example.com";
+const sdk = process.env.ANDROID_HOME;
+const adb = sdk ? join(sdk, "platform-tools", "adb") : "adb";
+
+/** Bundles the app with these `EXPO_PUBLIC_*` values, builds the release APK for the emulator and installs it. */
+async function installShop(values: Record<string, string>) {
+  const env = {
+    ...process.env,
+    PATH: `${dirname(process.execPath)}${delimiter}${process.env.PATH}`,
+    ...Object.fromEntries(
+      Object.entries(values).map(([name, value]) => [`EXPO_PUBLIC_${name}`, value]),
+    ),
+  };
+  const abi = execFileSync(adb, ["shell", "getprop", "ro.product.cpu.abi"], { encoding: "utf8" });
+  await runCommand(
+    process.execPath,
+    ["node_modules/expo/bin/cli", "prebuild", "--platform", "android", "--no-install"],
+    { cwd: project, env, timeout: 120_000 },
+  );
+  // Gradle doesn't see the variables change, so the JS bundle is made again every time.
+  await runCommand(
+    "./gradlew",
+    [
+      "--quiet",
+      ":app:createBundleReleaseJsAndAssets",
+      "--rerun",
+      ":app:assembleRelease",
+      `-PreactNativeArchitectures=${abi.trim()}`,
+    ],
+    { cwd: join(project, "android"), env, timeout: 1_080_000 },
+  );
+  await runCommand(
+    adb,
+    ["install", "-r", "android/app/build/outputs/apk/release/app-release.apk"],
+    {
+      cwd: project,
+      timeout: 120_000,
+    },
+  );
+}
 
 test.skip(
   process.env.OXTRAIL_DEVICE !== "react-native-android",
@@ -38,44 +80,13 @@ test("posthog-react-native and Sentry's React Native SDK on an emulator: the sho
   const dsn = new URL(shown?.trim() ?? "");
   dsn.host = `10.0.2.2:${port}`;
   const run = Date.now().toString(36);
-  const env = {
-    ...process.env,
-    PATH: `${dirname(process.execPath)}${delimiter}${process.env.PATH}`,
-    EXPO_PUBLIC_OXTRAIL_HOST: `http://10.0.2.2:${port}`,
-    EXPO_PUBLIC_OXTRAIL_TOKEN: token,
-    EXPO_PUBLIC_SENTRY_DSN: dsn.href,
-    EXPO_PUBLIC_RUN_ID: run,
-  };
-  const sdk = process.env.ANDROID_HOME;
-  const adb = sdk ? join(sdk, "platform-tools", "adb") : "adb";
-  const abi = execFileSync(adb, ["shell", "getprop", "ro.product.cpu.abi"], { encoding: "utf8" });
-  execFileSync(
-    process.execPath,
-    ["node_modules/expo/bin/cli", "prebuild", "--platform", "android", "--no-install"],
-    { cwd: project, env, stdio: "inherit", timeout: 120_000 },
-  );
-  // Gradle doesn't see the variables change, so the JS bundle is made again every time.
-  execFileSync(
-    "./gradlew",
-    [
-      "--quiet",
-      ":app:createBundleReleaseJsAndAssets",
-      "--rerun",
-      ":app:assembleRelease",
-      `-PreactNativeArchitectures=${abi.trim()}`,
-    ],
-    { cwd: join(project, "android"), env, stdio: "inherit", timeout: 1_080_000 },
-  );
-  execFileSync(adb, ["install", "-r", "android/app/build/outputs/apk/release/app-release.apk"], {
-    cwd: project,
-    stdio: "inherit",
-    timeout: 120_000,
+  await installShop({
+    OXTRAIL_HOST: `http://10.0.2.2:${port}`,
+    OXTRAIL_TOKEN: token,
+    SENTRY_DSN: dsn.href,
+    RUN_ID: run,
   });
-  execFileSync("maestro", ["test", "maestro/shop.yaml"], {
-    cwd: project,
-    stdio: "inherit",
-    timeout: 300_000,
-  });
+  await runCommand("maestro", ["test", "maestro/shop.yaml"], { cwd: project, timeout: 300_000 });
 
   await expectShop(page, {
     platform: "react-native",
@@ -113,4 +124,37 @@ test("posthog-react-native and Sentry's React Native SDK on an emulator: the sho
   await expectCheckoutReports(page);
   await expect(page.getByRole("heading", { name: "Error", exact: true })).toBeVisible();
   await expect(page.getByRole("list", { name: "Error stack trace" })).toBeVisible();
+});
+
+test("posthog-react-native on an emulator: flags made in the portal reach the app, and one turned off there reads off after a relaunch", async ({
+  page,
+  baseURL,
+}) => {
+  test.setTimeout(1_200_000); // a JS bundle and a release build, two launches and the Events page between them
+  await signIn(page);
+  await expectFlagsReachApp(page, baseURL ?? "", {
+    name: "posthog-react-native emulator",
+    property: "plan",
+    value: "pro",
+    relaunch: "kept",
+    run: async (env, launch) => {
+      if (launch === 1) {
+        await installShop({
+          OXTRAIL_HOST: onEmulator(env.OXTRAIL_HOST),
+          OXTRAIL_TOKEN: env.OXTRAIL_TOKEN,
+          RUN_ID: "flags",
+          FLAGS_USER: env.DISTINCT_ID,
+        });
+        // adb install -r keeps the shop test's data: the first launch is a new install's.
+        await runCommand(adb, ["shell", "pm", "clear", "com.oxtrail.shop.rn"], {
+          cwd: project,
+          timeout: 60_000,
+        });
+      }
+      await runCommand("maestro", ["test", "maestro/flags.yaml"], {
+        cwd: project,
+        timeout: 300_000,
+      });
+    },
+  });
 });

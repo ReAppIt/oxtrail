@@ -8,9 +8,7 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use serde::Serialize;
-use serde_json::value::RawValue;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use toasty::stmt::Type;
 
 use super::{Running, iso3};
@@ -39,8 +37,9 @@ pub(super) const RUNNING: &str = "SELECT id, name, type, questions, conditions, 
      WHERE project_id = ?1 AND NOT archived AND start_date_ms IS NOT NULL AND end_date_ms IS NULL \
      ORDER BY start_date_ms, created_at_ms, id";
 
-/// The running surveys of `project`, read by one statement through `index_surveys_by_project_id_and_created_at_ms`.
-/// It takes no statement slot, as intake's reads don't: a project's surveys are bounded.
+/// The running surveys of `project`, read by one statement over an index that leads with `project_id` and a sorter,
+/// then written out on intake's blocking slots. It takes no statement slot, as intake's reads don't: a project's
+/// surveys are bounded.
 pub async fn load(db: &toasty::Db, project: uuid::Uuid) -> toasty::Result<Running> {
     let mut db = db.clone();
     let rows = crate::db::detached(async move {
@@ -49,13 +48,11 @@ pub async fn load(db: &toasty::Db, project: uuid::Uuid) -> toasty::Result<Runnin
             .await
     })
     .await?;
-    let surveys: Vec<Value> = rows.iter().map(payload).collect();
-    let json = RawValue::from_string(Value::Array(surveys).to_string())
-        .unwrap_or_else(|_| RawValue::from_string("[]".into()).expect("valid JSON"));
-    Ok(Running {
-        json,
-        count: rows.len(),
+    Ok(crate::intake::cpu::run(move || {
+        let surveys: Vec<Value> = rows.iter().map(payload).collect();
+        Running::new(&Value::Array(surveys).to_string(), rows.len())
     })
+    .await)
 }
 
 /// One survey as PostHog's `SurveyAPISerializer` gives it: no description, no `isNpsQuestion`, three-digit dates.
@@ -106,23 +103,23 @@ pub async fn remote(state: &AppState, project: &Project) -> toasty::Result<Optio
     Ok((running.count > 0).then_some(running))
 }
 
-#[derive(Serialize)]
-struct Spliced<'a> {
-    #[serde(flatten)]
-    body: &'a Map<String, Value>,
-    surveys: &'a RawValue,
-}
-
-/// `body` as JSON text with `surveys` set to the running surveys, written as kept, when there are any.
+/// `body` as JSON text with `surveys` set last to the running surveys, copied as kept, when there are any.
 pub fn with_surveys(body: Value, surveys: Option<&Running>) -> String {
     match (body, surveys) {
         (Value::Object(mut body), Some(running)) => {
             body.remove("surveys");
-            serde_json::to_string(&Spliced {
-                body: &body,
-                surveys: &running.json,
-            })
-            .unwrap_or_default()
+            let empty = body.is_empty();
+            let mut text = Value::Object(body).to_string();
+            let surveys = running.json.get();
+            text.reserve(surveys.len() + 12);
+            text.pop();
+            if !empty {
+                text.push(',');
+            }
+            text.push_str("\"surveys\":");
+            text.push_str(surveys);
+            text.push('}');
+            text
         }
         (body, _) => body.to_string(),
     }
@@ -191,11 +188,14 @@ pub async fn surveys(
         return axum::Json(json!({ "surveys": [] })).into_response();
     };
     match state.surveys.running(&state.db, project).await {
-        Ok(running) => (
-            [(header::CONTENT_TYPE, "application/json")],
-            with_surveys(json!({}), Some(&running)),
-        )
-            .into_response(),
+        Ok(running) => match state.surveys.hold_answer(running.answer_len()) {
+            Some(held) => (
+                [(header::CONTENT_TYPE, "application/json")],
+                running.answer(held),
+            )
+                .into_response(),
+            None => crate::intake::budget::busy(),
+        },
         Err(error) => {
             tracing::error!(%error, "reading the running surveys failed");
             StatusCode::SERVICE_UNAVAILABLE.into_response()
@@ -209,15 +209,15 @@ mod tests {
 
     #[test]
     fn surveys_are_spliced_in_as_kept() {
-        let running = Running {
-            json: RawValue::from_string("[{\"id\":\"x\"}]".into()).unwrap(),
-            count: 1,
-        };
+        let running = Running::new("[{\"id\":\"x\"}]", 1);
         let body = json!({"a": 1, "surveys": false});
-        let text = with_surveys(body.clone(), Some(&running));
         assert_eq!(
-            serde_json::from_str::<Value>(&text).unwrap(),
-            json!({"a": 1, "surveys": [{"id": "x"}]})
+            with_surveys(body.clone(), Some(&running)),
+            "{\"a\":1,\"surveys\":[{\"id\":\"x\"}]}"
+        );
+        assert_eq!(
+            with_surveys(json!({}), Some(&running)),
+            "{\"surveys\":[{\"id\":\"x\"}]}"
         );
         assert_eq!(with_surveys(body.clone(), None), body.to_string());
     }

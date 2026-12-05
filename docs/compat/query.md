@@ -3,7 +3,8 @@
 Taken from PostHog's query endpoint (`posthog/api/query.py`), its trends runner
 (`products/product_analytics/backend/hogql_queries/trends/`), its date helpers (`posthog/utils.py`,
 `posthog/hogql_queries/utils/query_date_range.py`, `timestamp_utils.py`) and its MCP server (`services/mcp`), all MIT,
-read on 2026-12-01. Oxtrail's code: `src/query/` (`dates.rs`, `filters.rs`, `trends.rs`). Checked with PostHog's MCP server in `tests/mcp`.
+read on 2026-12-01. Oxtrail's code: `src/query/` (`dates.rs`, `filters.rs`, `trends.rs`, `lifecycle.rs`,
+`stickiness.rs`). Checked with PostHog's MCP server in `tests/mcp`.
 
 ## 1. The endpoint
 
@@ -12,9 +13,10 @@ read on 2026-12-01. Oxtrail's code: `src/query/` (`dates.rs`, `filters.rs`, `tre
 - Signed in by session or by a personal API key (`Authorization: Bearer phx_…`).
 - Body `{"query": {...}}`; `refresh` and the other `QueryRequest` fields are accepted and ignored: every query is
   computed now, never cached, and answered with 200.
-- `query` is a `TrendsQuery` (§2 to §6), `FunnelsQuery` (§8), `RetentionQuery` (§9), `WebOverviewQuery` or
-  `WebStatsTableQuery` (§10), `WebVitalsQuery` or `WebVitalsPathBreakdownQuery` (§11), a `RecordingsQuery`
-  ([replay.md](replay.md) §5), or an `InsightVizNode` whose `source` is one (saved insights store that wrapper).
+- `query` is a `TrendsQuery` (§2 to §6), `FunnelsQuery` (§8), `RetentionQuery` (§9), `LifecycleQuery` (§14),
+  `StickinessQuery` (§15), `WebOverviewQuery` or `WebStatsTableQuery` (§10), `WebVitalsQuery` or
+  `WebVitalsPathBreakdownQuery` (§11), a `RecordingsQuery` ([replay.md](replay.md) §5), or an `InsightVizNode` whose
+  `source` is one (saved insights store that wrapper).
 - Errors: 400 `{"type": "validation_error", "code": "invalid_input", "detail": "...", "attr": null}`, the shape the
   MCP server maps. `HogQLQuery` and every other kind answer 400 for now. §12 lists the bounds past which a query
   answers 400; §13 the 429 of a query that found too many others running.
@@ -369,12 +371,18 @@ queries, the events list, logs' `filterGroup` and the recordings list (`properti
 | Funnel steps; exclusions | 32; 32 | §8 |
 | Retention intervals; cohorts | 100; 10,000 | §9 |
 | Counts in one retention answer: breakdown values kept and Other × cohorts × intervals | 250,000 | §9 |
+| Lifecycle series; stickiness series | 50; 50 | §14, §15 |
+| Lifecycle periods; stickiness intervals of one range | 50,000; 50,000 | §14, §15 |
+| Numbers in one lifecycle answer (4 × periods) or stickiness answer (rows × intervals) | 1,000,000 | §14, §15 |
+| Stickiness `intervalCount`; criteria `value`; `daysOfWeek` values | 1 to 365; 1 to 1,000,000; 1 to 7 | §15 |
+| (actor, period) pairs one lifecycle or stickiness statement holds, counted before they are walked | 5,000,000 | §14, §15 |
 | Web statistics rows (`limit`, cut to it, not refused) | 50,000 | §10 |
 | Recordings `events` and `actions` together; event and group property filters; `session_ids`; `distinct_ids` | 32; 32; 1,000; 1,000 | [replay.md](replay.md) §4.1 |
 | Logs `severityLevels`; `serviceNames` | 1,000; 1,000 | [logs.md](logs.md) §2 |
 | Surveys: questions, choices, texts, a survey's size, surveys per project, result pages and ranges | see table | [surveys.md](surveys.md) §7 |
 | Error tracking: ids of a merge, split or bulk change, fingerprints, issue texts, the issue queries' filters, words and pages | see table | [errors.md](errors.md) §8 |
 | Error tracking: uploaded dSYMs and the Apple frames one event resolves | see table | [errors.md](errors.md) §7 |
+| Annotations: a note, an emoji, live annotations a project, the list's `limit` and `search` | see table | [annotations.md](annotations.md) §5 |
 
 A funnel's `time_to_convert` answer has at most 91 bins, and a web overview five numbers.
 
@@ -419,8 +427,8 @@ a statement that has started keeps its slot until it ends. Turns are taken first
   longer, each taking a turn only if one is free at once and otherwise answering `rate_limited`; once one of them
   found no turn, the rest answer `rate_limited` without asking. Those that got turns keep their results. They run
   one after another, so the request holds one turn at a time.
-- **Checked first.** A trends, funnels, retention or web analytics query is parsed and its bounds checked before it
-  waits for a turn, so a malformed one answers 400 at once, even when every turn is taken.
+- **Checked first.** A trends, funnels, retention, lifecycle, stickiness or web analytics query is parsed and its
+  bounds checked before it waits for a turn, so a malformed one answers 400 at once, even when every turn is taken.
 - **Past the wait**, PostHog's answer to a team over its query concurrency limit (`posthog/api/query.py`): 429,
   `Retry-After: 5`, and
 
@@ -434,3 +442,51 @@ a statement that has started keeps its slot until it ends. Turns are taken first
   tile in place (its `error_message` there is the marker `concurrency_limit_exceeded`). posthog-js never sends
   `/query/`, and the CLI sends only `HogQLQuery` and `HogQLMetadata`, which answer 400 first.
 
+
+## 14. `LifecycleQuery`
+
+Taken from PostHog's lifecycle runner (`products/product_analytics/backend/hogql_queries/lifecycle/`).
+
+- `series`: 1 to 50 `EventsNode`s, `event` null for all events, with `custom_name` and `properties`; their `math` is
+  ignored, as PostHog ignores it. Every series' event and filters must match, as PostHog's runner ANDs them; the
+  answer is named after the first. Other node kinds (actions, data warehouse) answer 400.
+- `dateRange` and `interval` as §2 (default `day`); `properties` as §4; `filterTestAccounts` as §4.
+  `aggregation_group_type_index` (0 to 4) makes the actor the event's group of that type, new in the period the group
+  was created; events without one don't count. `customAggregationTarget: true` answers PostHog's 400. `samplingFactor`
+  other than 1 answers 400: Oxtrail reads every event. `lifecycleFilter` (`toggledLifecycles`, `showLegend`, …) only
+  steers the chart and is accepted as it is; the portal hides the statuses `toggledLifecycles` leaves out.
+- Periods run from the one holding `date_from` to the one holding `date_to`; with `explicitDate`, only those that
+  start within the range, at whole seconds. `"all"` starts at the first matching event's own time, not its day.
+  Events are read from one period before the first to the end of one after the last.
+- The actor is the person, whatever distinct IDs it used, or the group. Personless events
+  (`$process_person_profile: false`) don't count. For each period an actor is active in: **new** when it is the
+  actor's first active period read and the person (group) was created in it, **returning** when it was active the
+  period before, **resurrecting** otherwise; **dormant**, counted below zero, in the period after an active one
+  without activity.
+- `results`: four rows, new, returning, resurrecting, dormant: `{"count": 3.0, "data": [0.0, 2.0, 1.0], "days":
+  ["2020-01-09", …], "labels": ["9-Jan-2020", …], "label": "$pageview - new", "order": 0, "custom_name": null,
+  "status": "new"}`; `days` adds the time to hours only (`2020-01-09 13:00:00`).
+- Envelope: as trends (§7), with `resolved_date_range.read_from`, the start of the period before the first.
+
+## 15. `StickinessQuery`
+
+Taken from PostHog's stickiness runner (`products/product_analytics/backend/hogql_queries/stickiness/`).
+
+- `series`: 1 to 50 `EventsNode`s as §14, each counted on its own. `math: "unique_group"` with
+  `math_group_type_index` (0 to 4) counts the event's groups; `math: "hogql"` answers 400; any other math counts
+  persons.
+- `dateRange` as §2 with `daysOfWeek` (1 Monday to 7 Sunday; none or all seven keep every day), `interval`,
+  `properties`, `filterTestAccounts` and `samplingFactor` as §14, `compareFilter` as trends (§6),
+  `intervalCount` (1 to 365), and `stickinessFilter`: `computedAs: "cumulative"` and `stickinessCriteria`
+  `{operator: "gte" | "lte" | "exact", value: 1 to 1,000,000}`. Its display fields are accepted as they are.
+- Events count from the start of the range to `date_to` at whole seconds, both included. An actor's interval counts
+  when it has an event of the series, or as many events as the criteria ask; the answer gives, for each number of
+  intervals, the actors with that many. Intervals are calendar ones (weeks from Sunday) without `intervalCount`;
+  with it, whole intervals counted back from `date_to` as ClickHouse's `age` counts them, `intervalCount` to each.
+- `results`: per series, and with a comparison the previous period's row after each (`compare: true`,
+  `compare_label` `current` or `previous`): `{"count": 3, "data": [1, 0, 2], "days": [1, 2, 3], "labels": ["1 day",
+  "2 days", "3 days"], "label": "$pageview", "custom_name": null, "order": 0}`. `days` runs from 1 to the range's
+  intervals (divided by `intervalCount`, rounded up), and on to any larger number seen. `count` is the actors;
+  cumulative turns each number into the actors with that many or more and labels it `"2 days or more"`. Rows have no
+  `action` key, as PostHog's runner gives none.
+- Envelope: as trends (§7); `resolved_compare_date_range` is null.

@@ -11,4 +11,5 @@
     <item name="link_card" type="id" />
     <item name="shop_for_company" type="id" />
     <item name="sign_out" type="id" />
+    <item name="flags" type="id" />
 </resources>
