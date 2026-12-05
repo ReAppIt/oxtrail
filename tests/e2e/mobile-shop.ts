@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { createServer, request } from "node:http";
 import type { AddressInfo } from "node:net";
 import { gunzipSync } from "node:zlib";
@@ -275,15 +276,17 @@ function parsed(encoding: string | undefined, body: Buffer) {
  * Oxtrail at `target` behind a proxy that answers event batches 503, as an unreachable server would, for `outageMs`
  * from the first, and `HELD_MS` past any event's first refusal and the runner's first ask. `delivered` answers
  * "delivered" once Oxtrail has accepted `sends` (events by name) and, with `logs`, the shop's log lines, else what
- * it still waits for: a runner asks it once it has captured everything, and until delivered.
+ * it still waits for: a runner asks it once it has captured everything, and until delivered. It listens on `port`, or
+ * on any free one.
  */
 export async function oxtrailProxy(
   target: string,
   {
     logs = false,
     outageMs = 0,
+    port = 0,
     sends,
-  }: { logs?: boolean; outageMs?: number; sends: Record<string, number> },
+  }: { logs?: boolean; outageMs?: number; port?: number; sends: Record<string, number> },
 ) {
   const upstream = new URL(target);
   let downAt: number | undefined;
@@ -381,7 +384,7 @@ export async function oxtrailProxy(
       forwarded.end(raw);
     });
   });
-  await new Promise<void>((listening) => server.listen(0, "127.0.0.1", listening));
+  await new Promise<void>((listening) => server.listen(port, "127.0.0.1", listening));
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   return {
     url,
@@ -400,6 +403,32 @@ export async function oxtrailProxy(
         server.close(() => closed());
       }),
   };
+}
+
+/** `url` on this machine as an Android emulator reaches it: the host's loopback is 10.0.2.2 there. */
+export function onEmulator(url: string) {
+  const reached = new URL(url);
+  reached.hostname = "10.0.2.2";
+  return reached.origin;
+}
+
+/** Runs `command` without blocking this process, whose proxies keep answering the app; rejects unless it exits 0. */
+export function runCommand(
+  command: string,
+  args: string[],
+  options: { cwd: string; env?: NodeJS.ProcessEnv; timeout: number },
+) {
+  return new Promise<void>((done, failed) => {
+    const child = spawn(command, args, { ...options, stdio: "inherit" });
+    child.on("error", failed);
+    child.on("close", (code, signal) =>
+      code === 0
+        ? done()
+        : failed(
+            new Error(`${command} ${args.join(" ")} ended with ${signal ?? `exit code ${code}`}`),
+          ),
+    );
+  });
 }
 
 /** `oxtrailProxy` for a shop run: down at first, at least 5 s; delivered once the shop's events and logs are. */

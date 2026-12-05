@@ -7,9 +7,13 @@ struct ShopView: View {
     @State private var status = ""
     @State private var email = ""
     @State private var signedInAs: String?
+    @State private var flags = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if !flags.isEmpty {
+                Text(flags)
+            }
             Button("Add to cart") {
                 Shop.addToCart()
                 cart += 1
@@ -69,5 +73,11 @@ struct ShopView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         // The keyboard covers the bottom of the screen; the shop stays where it is.
         .ignoresSafeArea(.keyboard)
+        // Launched with -flagsUser, the app reads tests/e2e/flags.ts' flags as that user: maestro/flags.yaml waits for it.
+        .task {
+            guard let user = UserDefaults.standard.string(forKey: "flagsUser") else { return }
+            await Shop.readFlags(userId: user)
+            flags = "Flags read."
+        }
     }
 }

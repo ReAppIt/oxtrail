@@ -1,17 +1,31 @@
-import { execFileSync } from "node:child_process";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "@playwright/test";
 
 import { createProject, signIn } from "./admin.ts";
+import { expectFlagsReachApp } from "./flags.ts";
 import {
   expectCheckoutReports,
   expectLifecycle,
   expectRecording,
   expectShop,
+  onEmulator,
+  runCommand,
 } from "./mobile-shop.ts";
 
 const project = fileURLToPath(new URL("../../examples/android/", import.meta.url));
 const email = "android-device@example.com";
+const sdk = process.env.ANDROID_HOME;
+const adb = sdk ? join(sdk, "platform-tools", "adb") : "adb";
+
+/** Builds the app with these Gradle properties (`-Pname=value`) and installs it on the emulator. */
+function installShop(properties: Record<string, string>) {
+  const set = Object.entries(properties).map(([name, value]) => `-P${name}=${value}`);
+  return runCommand("./gradlew", ["--quiet", ":app:installDebug", ...set], {
+    cwd: project,
+    timeout: 840_000,
+  });
+}
 
 test.skip(
   process.env.OXTRAIL_DEVICE !== "android",
@@ -37,23 +51,13 @@ test("posthog-android and Sentry's Android SDK on an emulator: the shop's data, 
   const dsn = new URL(shown?.trim() ?? "");
   dsn.host = `10.0.2.2:${port}`;
   const run = Date.now().toString(36);
-  execFileSync(
-    "./gradlew",
-    [
-      "--quiet",
-      ":app:installDebug",
-      `-PoxtrailHost=http://10.0.2.2:${port}`,
-      `-PoxtrailToken=${token}`,
-      `-PsentryDsn=${dsn.href}`,
-      `-PrunId=${run}`,
-    ],
-    { cwd: project, stdio: "inherit", timeout: 840_000 },
-  );
-  execFileSync("maestro", ["test", "maestro/shop.yaml"], {
-    cwd: project,
-    stdio: "inherit",
-    timeout: 300_000,
+  await installShop({
+    oxtrailHost: `http://10.0.2.2:${port}`,
+    oxtrailToken: token,
+    sentryDsn: dsn.href,
+    runId: run,
   });
+  await runCommand("maestro", ["test", "maestro/shop.yaml"], { cwd: project, timeout: 300_000 });
 
   await expectShop(page, {
     platform: "android",
@@ -95,4 +99,37 @@ test("posthog-android and Sentry's Android SDK on an emulator: the shop's data, 
   await expect(page.getByRole("list", { name: "IllegalStateException stack trace" })).toContainText(
     "chargeCard",
   );
+});
+
+test("posthog-android on an emulator: flags made in the portal reach the app, and one turned off there reads off after a relaunch", async ({
+  page,
+  baseURL,
+}) => {
+  test.setTimeout(900_000); // a build, two launches and the Events page between them
+  await signIn(page);
+  await expectFlagsReachApp(page, baseURL ?? "", {
+    name: "posthog-android emulator",
+    property: "plan",
+    value: "pro",
+    relaunch: "kept",
+    run: async (env, launch) => {
+      if (launch === 1) {
+        await installShop({
+          oxtrailHost: onEmulator(env.OXTRAIL_HOST),
+          oxtrailToken: env.OXTRAIL_TOKEN,
+          runId: "flags",
+          flagsUser: env.DISTINCT_ID,
+        });
+        // installDebug keeps the shop test's data: the first launch is a new install's.
+        await runCommand(adb, ["shell", "pm", "clear", "com.oxtrail.shop"], {
+          cwd: project,
+          timeout: 60_000,
+        });
+      }
+      await runCommand("maestro", ["test", "maestro/flags.yaml"], {
+        cwd: project,
+        timeout: 300_000,
+      });
+    },
+  });
 });

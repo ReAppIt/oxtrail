@@ -1,35 +1,49 @@
 import PostHog, { PostHogProvider, usePostHog } from "posthog-react-native";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Button, Keyboard, KeyboardAvoidingView, StyleSheet, Text, TextInput } from "react-native";
 
 import {
   addToCart,
   checkOut,
   linkLoyaltyCard,
+  loadFlags,
+  reportFlags,
   shopForCompany,
   signIn,
   signOut,
   viewCart,
 } from "./src/shop";
 
-export default function App({ client }: { client: PostHog }) {
+/** The shop; with `flagsUser` (EXPO_PUBLIC_FLAGS_USER) it reads tests/e2e/flags.ts' flags as that user at launch. */
+export default function App({ client, flagsUser }: { client: PostHog; flagsUser?: string }) {
   return (
     <PostHogProvider client={client}>
-      <Shop />
+      <Shop flagsUser={flagsUser} />
     </PostHogProvider>
   );
 }
 
-function Shop() {
+function Shop({ flagsUser }: { flagsUser?: string }) {
   const posthog = usePostHog();
   const [cart, setCart] = useState(0);
   const [status, setStatus] = useState("");
   const [email, setEmail] = useState("");
   const [user, setUser] = useState<string>();
+  const [flags, setFlags] = useState("");
+
+  // maestro/flags.yaml waits for "Flags read.".
+  useEffect(() => {
+    if (!flagsUser) return;
+    void loadFlags(posthog, flagsUser).then(() => {
+      reportFlags(posthog);
+      setFlags("Flags read.");
+    });
+  }, [posthog, flagsUser]);
 
   // Android 15 draws apps under the system bars and the keyboard: centred and lifted, the shop stays clear.
   return (
     <KeyboardAvoidingView behavior="padding" style={styles.screen}>
+      {flags ? <Text>{flags}</Text> : null}
       <Text style={styles.title}>Example shop</Text>
       <Text>Oxtrail mug, 12 €</Text>
       <Button

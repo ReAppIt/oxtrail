@@ -1,7 +1,7 @@
 import { execFile, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -15,6 +15,42 @@ test.skip(process.platform !== "darwin", "posthog-ios runs on macOS: this runs i
 
 const example = fileURLToPath(new URL("../../examples/ios/", import.meta.url));
 const exec = promisify(execFile);
+const build = { cwd: example, maxBuffer: 64 * 1024 * 1024, timeout: 540_000 };
+
+/** Where posthog-ios on macOS keeps a project's state, under a home's Library. */
+const POSTHOG_STATE = "Library/Application Support/com.posthog.unknown";
+
+/**
+ * Runs a built runner as a fresh install: `CFFIXED_USER_HOME` gives it a Library of its own, removed afterwards.
+ * posthog-ios, sentry-cocoa and URLSession all keep their files there; Foundation ignores `HOME`.
+ */
+async function runInstalled(runner: string, env: Record<string, string>) {
+  const home = mkdtempSync(join(tmpdir(), "oxtrail-ios-home-"));
+  try {
+    await exec(join(await binPath(), runner), [], {
+      ...build,
+      env: { ...process.env, ...env, CFFIXED_USER_HOME: home },
+    });
+    const kept = join(home, POSTHOG_STATE, env.OXTRAIL_TOKEN ?? "");
+    expect(existsSync(kept), `${runner} kept posthog-ios's state in its own home`).toBe(true);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+  const left = join(homedir(), POSTHOG_STATE, env.OXTRAIL_TOKEN ?? "");
+  expect(existsSync(left), `${runner} left nothing in the user's Library`).toBe(false);
+}
+
+/** Builds `product` with SwiftPM into `binPath()`. */
+async function swiftBuild(product: string) {
+  await exec("swift", ["build", "--package-path", ".", "--product", product], build);
+}
+
+/** SwiftPM's folder of built products. */
+async function binPath() {
+  return (
+    await exec("swift", ["build", "--package-path", ".", "--show-bin-path"], build)
+  ).stdout.trim();
+}
 
 /** Runs PostHog's CLI, pinned in examples/react, failing the test unless it exits 0. */
 function posthogCli(args: string[], env: NodeJS.ProcessEnv) {
@@ -96,11 +132,8 @@ test("posthog-ios and sentry-cocoa: the shop's events, person, group, screens, l
   const { value: key } = (await created.json()) as { value: string };
 
   // shop-runner built, its dSYM made by dsymutil and uploaded by PostHog's CLI, as an app's Xcode build would.
-  const build = { cwd: example, maxBuffer: 64 * 1024 * 1024, timeout: 540_000 };
-  await exec("swift", ["build", "--package-path", ".", "--product", "shop-runner"], build);
-  const bin = (
-    await exec("swift", ["build", "--package-path", ".", "--show-bin-path"], build)
-  ).stdout.trim();
+  await swiftBuild("shop-runner");
+  const bin = await binPath();
   const dsyms = mkdtempSync(join(tmpdir(), "oxtrail-dsym-"));
   const dsym = join(dsyms, "shop-runner.dSYM");
   let debugId = "";
@@ -133,16 +166,12 @@ test("posthog-ios and sentry-cocoa: the shop's events, person, group, screens, l
   const run = Date.now().toString(36);
   const oxtrail = await unreachableAtFirst(baseURL ?? "");
   try {
-    await exec("swift", ["run", "--package-path", ".", "shop-runner"], {
-      ...build,
-      env: {
-        ...process.env,
-        OXTRAIL_HOST: oxtrail.url,
-        OXTRAIL_TOKEN: token,
-        SENTRY_DSN: dsn.trim(),
-        RUN_ID: run,
-        OXTRAIL_DELIVERED: oxtrail.delivered,
-      },
+    await runInstalled("shop-runner", {
+      OXTRAIL_HOST: oxtrail.url,
+      OXTRAIL_TOKEN: token,
+      SENTRY_DSN: dsn.trim(),
+      RUN_ID: run,
+      OXTRAIL_DELIVERED: oxtrail.delivered,
     });
   } finally {
     await oxtrail.close();
@@ -208,17 +237,11 @@ test("posthog-ios: flags made in the portal reach the app, and one turned off th
 }) => {
   test.setTimeout(600_000); // `swift build` links flags-runner, and builds the package when the shop's run didn't
   await signIn(page);
-  const build = { cwd: example, maxBuffer: 64 * 1024 * 1024, timeout: 540_000 };
-  await exec("swift", ["build", "--package-path", ".", "--product", "flags-runner"], build);
+  await swiftBuild("flags-runner");
   await expectFlagsReachApp(page, baseURL ?? "", {
     name: "iOS",
     property: "plan",
     value: "pro",
-    run: async (env) => {
-      await exec("swift", ["run", "--package-path", ".", "flags-runner"], {
-        ...build,
-        env: { ...process.env, ...env },
-      });
-    },
+    run: (env) => runInstalled("flags-runner", env),
   });
 });

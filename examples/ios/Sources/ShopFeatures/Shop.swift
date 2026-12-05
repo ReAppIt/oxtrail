@@ -116,6 +116,14 @@ public enum Shop {
         PostHogSDK.shared.reloadFeatureFlags { _ in loaded() }
     }
 
+    /// `loadFlags`, then `reportFlags`: for an app's async code.
+    public static func readFlags(userId: String) async {
+        await withCheckedContinuation { (loaded: CheckedContinuation<Void, Never>) in
+            loadFlags(userId: userId) { loaded.resume() }
+        }
+        reportFlags()
+    }
+
     /// Reports the flags tests/e2e/flags.ts makes as `flags_read`: new-checkout's state and payload, button-color's variant.
     public static func reportFlags() {
         let rollout = PostHogSDK.shared.getFeatureFlagResult("new-checkout")

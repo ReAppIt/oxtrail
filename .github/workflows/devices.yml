@@ -19,6 +19,7 @@ on:
       - tests/e2e/16-flutter-replay.spec.ts
       - tests/e2e/17-react-native-replay.spec.ts
       - tests/e2e/18-ios-replay.spec.ts
+      - tests/e2e/flags.ts
       - tests/e2e/mobile-shop.ts
       - .github/workflows/devices.yml
 
@@ -256,7 +257,7 @@ jobs:
   ios:
     # Oxtrail built natively, as in CI's macos job (no Docker on macOS); the spec's Playwright config starts it.
     runs-on: macos-26
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       MAESTRO_VERSION: 2.12.1
       # Maestro's own iOS CI on macos-26 waits this long for its driver on a cold simulator.
@@ -299,14 +300,16 @@ jobs:
         run: vp -C tests/e2e exec playwright test 01-sign-in 18-ios-replay
         env:
           OXTRAIL_DEVICE: ios
-      # Kept on success too: the app's system log and its stdout, where the SDKs' debug logs go.
+      # Kept on success too: the app's system log and its stdout, where the SDKs' debug logs go (one file per flow).
       - if: always()
         name: Keep the app's system log and stdout
         run: |
-          xcrun simctl spawn "$SIMULATOR" log show --last 30m --style compact --predicate 'process == "Shop"' > "$RUNNER_TEMP/shop.log"
-          container=$(xcrun simctl get_app_container "$SIMULATOR" com.oxtrail.shop data) \
-            && cp "$container/Library/Caches/shop-stdout.log" "$RUNNER_TEMP/" \
-            || echo "::warning::The app left no Library/Caches/shop-stdout.log"
+          xcrun simctl spawn "$SIMULATOR" log show --last 60m --style compact --predicate 'process == "Shop"' > "$RUNNER_TEMP/shop.log"
+          container=$(xcrun simctl get_app_container "$SIMULATOR" com.oxtrail.shop data) || container=""
+          for name in shop-stdout.log flags-stdout.log; do
+            [ -n "$container" ] && cp "$container/Library/Caches/$name" "$RUNNER_TEMP/" \
+              || echo "::warning::The app left no Library/Caches/$name"
+          done
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -316,4 +319,5 @@ jobs:
             ~/.maestro/tests
             ${{ runner.temp }}/shop.log
             ${{ runner.temp }}/shop-stdout.log
+            ${{ runner.temp }}/flags-stdout.log
           retention-days: 7

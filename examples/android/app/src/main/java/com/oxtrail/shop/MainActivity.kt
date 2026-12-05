@@ -77,10 +77,18 @@ class MainActivity : Activity() {
             show(false)
         }
         show(false)
+        val flags = TextView(this).apply { id = R.id.flags }
+        // Built with -PflagsUser, the app reads tests/e2e/flags.ts' flags as that user: maestro/flags.yaml waits for it.
+        if (BuildConfig.FLAGS_USER.isNotEmpty()) {
+            Shop.loadFlags(BuildConfig.FLAGS_USER) {
+                Shop.reportFlags()
+                runOnUiThread { flags.text = "Flags read." }
+            }
+        }
 
         val screen = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            listOf(addToCart, cartStatus, viewCart, checkOut, status, email, signIn, signedIn, linkCard, shopForCompany, signOut)
+            listOf(flags, addToCart, cartStatus, viewCart, checkOut, status, email, signIn, signedIn, linkCard, shopForCompany, signOut)
                 .forEach { addView(it, MATCH_PARENT, WRAP_CONTENT) }
         }
         // From Android 15 the app draws under the system bars: keep the shop clear of them.

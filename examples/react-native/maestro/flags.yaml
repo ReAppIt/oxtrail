@@ -1,0 +1,8 @@
+# The app bundled with EXPO_PUBLIC_FLAGS_USER reads tests/e2e/flags.ts' flags at launch: 17-react-native-replay.spec.ts
+# runs this twice, the second time over the first launch's data. The app stays open, sending what it captured.
+appId: com.oxtrail.shop.rn
+---
+- launchApp
+- extendedWaitUntil:
+    visible: "Flags read."
+    timeout: 120000

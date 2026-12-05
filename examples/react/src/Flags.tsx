@@ -1,19 +1,26 @@
 import posthog, { type FeatureFlagResult } from "posthog-js";
 import { useEffect, useState } from "react";
 
+/** `?read_flag=<key>` also reads that one flag by key, as an app reads one it expects, there or not. */
+const asked = new URLSearchParams(window.location.search).get("read_flag");
+
 /** Every flag Oxtrail gives this visitor, each read as an app reads it, which reports the call. */
 export function Flags() {
   const [flags, setFlags] = useState<FeatureFlagResult[]>();
+  const [read, setRead] = useState<string>();
 
   useEffect(
     () =>
-      posthog.onFeatureFlags(() =>
+      posthog.onFeatureFlags(() => {
         setFlags(
           posthog
             .getAllFeatureFlags()
             .map((flag) => posthog.getFeatureFlagResult(flag.key) ?? flag),
-        ),
-      ),
+        );
+        if (!asked) return;
+        const result = posthog.getFeatureFlagResult(asked);
+        setRead(result ? (result.variant ?? (result.enabled ? "on" : "off")) : "missing");
+      }),
     [],
   );
 
@@ -40,6 +47,11 @@ export function Flags() {
             </li>
           ))}
         </ul>
+      )}
+      {read === undefined ? null : (
+        <p>
+          Read by key: <code>{asked}</code>: {read}
+        </p>
       )}
     </section>
   );

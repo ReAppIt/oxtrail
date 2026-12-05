@@ -1,0 +1,17 @@
+# The app launched with -flagsUser reads tests/e2e/flags.ts' flags: 18-ios-replay.spec.ts runs this twice, the
+# second time over the first launch's data. The app stays open: iOS suspends it in the background before it sends.
+# `maestro test -e OXTRAIL_HOST=http://127.0.0.1:8000 -e OXTRAIL_TOKEN=phc_… -e FLAGS_USER=… maestro/flags.yaml`
+appId: com.oxtrail.shop
+---
+- launchApp:
+    arguments:
+      oxtrailHost: ${OXTRAIL_HOST}
+      oxtrailToken: ${OXTRAIL_TOKEN}
+      runId: flags
+      flagsUser: ${FLAGS_USER}
+      # The SDKs' debug logs, kept in the app's Library/Caches/flags-stdout.log: CI uploads it.
+      posthogDebug: "YES"
+      stdoutFile: flags-stdout.log
+- extendedWaitUntil:
+    visible: "Flags read."
+    timeout: 120000

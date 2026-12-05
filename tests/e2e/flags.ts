@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { type Page, expect } from "@playwright/test";
+import { type Page, expect, test } from "@playwright/test";
 
 import { createProject } from "./admin.ts";
 import { oxtrailProxy, tab } from "./mobile-shop.ts";
@@ -113,58 +113,55 @@ export async function shownEvents(page: Page, projectId: string, event: string, 
   return shown;
 }
 
-/** What one run of an example gets: `DISTINCT_ID` and where to send, through `oxtrailProxy` (`OXTRAIL_DELIVERED`). */
-export type FlagsRun = (env: Record<string, string>) => Promise<void>;
-
-/**
- * The check each example runs: both flags made in the portal, then the example as a new user reads them through
- * its SDK and captures `flags_read` (`rollout`, `variant`, `payload`); the hash says what it must get, and Events
- * must show it with a `$feature_flag_called` per flag. Then `ROLLOUT` is turned off in the list, and the next run reads it off.
- */
-export async function expectFlagsReachApp(
-  page: Page,
-  baseURL: string,
-  example: { name: string; property: string; value: string; run: FlagsRun },
-) {
+/** A project with both flags, made in the portal before any app starts, and a new user the hash gives a variant. */
+async function flagsProject(page: Page, name: string, property: string, value: string) {
   expectPostHogsHash();
-  const token = await createProject(page, `${example.name} flags`);
+  const token = await createProject(page, `${name} flags`);
   const projectId = page.url().match(/\/project\/(\d+)\//)?.[1] ?? "";
   // Mobile SDKs ask for flags only once the remote config says the project has some.
   await createRolloutFlag(page);
   await startVariantFlag(page);
-  await finishVariantFlag(page, example.property, example.value);
-
-  const distinctId = `${example.name.toLowerCase().replaceAll(" ", "-")}-${Date.now().toString(36)}`;
+  await finishVariantFlag(page, property, value);
+  const distinctId = `${name.toLowerCase().replaceAll(" ", "-")}-${Date.now().toString(36)}`;
   const variant = variantOf(VARIANT.key, distinctId, VARIANT.variants);
-  const runExample = async (sends: Record<string, number>) => {
-    const oxtrail = await oxtrailProxy(baseURL, { sends });
-    try {
-      await example.run({
-        OXTRAIL_HOST: oxtrail.url,
-        OXTRAIL_TOKEN: token,
-        OXTRAIL_DELIVERED: oxtrail.delivered,
-        DISTINCT_ID: distinctId,
-      });
-    } finally {
-      await oxtrail.close();
-    }
-    // What the SDK really sent, for the report: its /flags requests and $feature_flag_called properties.
-    console.log(`${example.name} /flags: ${JSON.stringify(oxtrail.flags())}`);
-    for (const event of ["$feature_flag_called", "flags_read"]) {
-      console.log(`${example.name} ${event}: ${JSON.stringify(oxtrail.sent(event))}`);
-    }
-    const asked = oxtrail.flags().filter(({ body }) => body?.distinct_id === distinctId);
-    expect(asked.length, `${example.name} asked /flags as ${distinctId}`).toBeGreaterThan(0);
-    return oxtrail.sent("flags_read");
-  };
+  return { name, token, projectId, distinctId, variant };
+}
 
-  const [sent] = await runExample({ flags_read: 1, $feature_flag_called: 2 });
-  // The SDK decoded the payload /flags carries as JSON text: Events shows an object and a string alike.
-  expect(sent?.payload, `${example.name} read the payload as JSON`).toEqual(ROLLOUT.payload);
+type FlagsProject = Awaited<ReturnType<typeof flagsProject>>;
+
+/** What one launch sent through `oxtrail`, once it has accepted `sends` (events by name) or a minute has passed. */
+async function launchSent(
+  { name, distinctId }: FlagsProject,
+  oxtrail: Awaited<ReturnType<typeof oxtrailProxy>>,
+  launch: number,
+  sends: Record<string, number>,
+) {
+  const missing = () =>
+    Object.entries(sends)
+      .filter(([event, count]) => oxtrail.sent(event).length < count)
+      .map(([event, count]) => `${event} ${oxtrail.sent(event).length}/${count}`);
+  for (const until = Date.now() + 60_000; missing().length > 0 && Date.now() < until;) {
+    await new Promise((later) => setTimeout(later, 500));
+  }
+  // What the SDK really sent, for the report and CI's log: its /flags requests and its flag events.
+  console.log(`${name} launch ${launch} /flags: ${JSON.stringify(oxtrail.flags())}`);
+  for (const event of ["$feature_flag_called", "flags_read"]) {
+    console.log(`${name} launch ${launch} ${event}: ${JSON.stringify(oxtrail.sent(event))}`);
+  }
+  expect(missing(), `${name} launch ${launch}: events Oxtrail has yet to accept`).toEqual([]);
+  const flags = oxtrail.flags();
+  const asked = flags.filter(({ body }) => body?.distinct_id === distinctId);
+  expect(asked.length, `${name} launch ${launch} asked /flags as ${distinctId}`).toBeGreaterThan(0);
+  const anonymous = flags.map(({ body }) => body?.$anon_distinct_id).filter(Boolean);
+  return { flags, read: oxtrail.sent("flags_read"), anonymous: new Set(anonymous) };
+}
+
+/** Events shows the first read: `ROLLOUT` on with its payload, `VARIANT` as the hash says, a `$feature_flag_called` each. */
+async function expectFlagsShown(page: Page, { projectId, variant }: FlagsProject) {
   const [read] = await shownEvents(page, projectId, "flags_read", 1);
-  expect(read?.rollout).toBe("true");
-  expect(read?.variant).toBe(variant);
-  expect(JSON.parse(read?.payload ?? "null")).toEqual(ROLLOUT.payload);
+  expect(read?.rollout, "flags_read's rollout").toBe("true");
+  expect(read?.variant, "flags_read's variant").toBe(variant);
+  expect(JSON.parse(read?.payload ?? "null"), "flags_read's payload").toEqual(ROLLOUT.payload);
   const called = await shownEvents(page, projectId, "$feature_flag_called", 2);
   const responses = (key: string) =>
     called.filter((call) => call.$feature_flag === key).map((call) => call.$feature_flag_response);
@@ -173,12 +170,75 @@ export async function expectFlagsReachApp(
     [VARIANT.key, variant],
   ]) {
     expect(responses(key).length, `$feature_flag_called for ${key}`).toBeGreaterThan(0);
-    expect(new Set(responses(key))).toEqual(new Set([value]));
+    expect(new Set(responses(key)), `$feature_flag_response of ${key}`).toEqual(new Set([value]));
   }
+}
 
-  await turnOff(page, ROLLOUT.key);
-  await runExample({ flags_read: 1 });
-  const [after] = await shownEvents(page, projectId, "flags_read", 2);
-  expect(after?.rollout).toBe("false");
-  expect(after?.variant).toBe(variant);
+/** One launch of an example: `env` names its user and where it sends (`oxtrailProxy`); `launch` is 1, then 2. */
+export type FlagsRun = (env: Record<string, string>, launch: number) => Promise<void>;
+
+/**
+ * Both flags made in the portal; the example, as a new user, reads them through its SDK and captures `flags_read`, which
+ * Events must show as the hash says, with a `$feature_flag_called` each. `ROLLOUT` is turned off in the list and the
+ * next launch reads it off: a new install (`fresh`), or the same app with its data and cached flags (`kept`, on devices).
+ */
+export async function expectFlagsReachApp(
+  page: Page,
+  baseURL: string,
+  example: {
+    name: string;
+    property: string;
+    value: string;
+    run: FlagsRun;
+    relaunch?: "fresh" | "kept";
+  },
+) {
+  const { name, relaunch = "fresh" } = example;
+  const project = await test.step(`${name}: both flags made in the portal`, () =>
+    flagsProject(page, name, example.property, example.value));
+  // Both launches go through the same port: a device app is built with the proxy's address.
+  let port = 0;
+  const launch = async (n: number, sends: Record<string, number>) => {
+    const oxtrail = await oxtrailProxy(baseURL, { sends, port });
+    port = Number(new URL(oxtrail.url).port);
+    try {
+      const env = {
+        OXTRAIL_HOST: oxtrail.url,
+        OXTRAIL_TOKEN: project.token,
+        OXTRAIL_DELIVERED: oxtrail.delivered,
+        DISTINCT_ID: project.distinctId,
+      };
+      await example.run(env, n);
+      return await launchSent(project, oxtrail, n, sends);
+    } finally {
+      await oxtrail.close();
+    }
+  };
+
+  const first = await test.step(`${name}: the app reads both flags`, async () => {
+    const sent = await launch(1, { flags_read: 1, $feature_flag_called: 2 });
+    // The SDK decoded the payload /flags carries as JSON text: Events shows an object and a string alike.
+    expect(sent.read[0]?.payload, `${name} read the payload as JSON`).toEqual(ROLLOUT.payload);
+    return sent;
+  });
+  await test.step(`${name}: Events shows what the hash gives ${project.distinctId}`, () =>
+    expectFlagsShown(page, project));
+  await test.step(`${name}: ${ROLLOUT.key} turned off in the list`, () =>
+    turnOff(page, ROLLOUT.key));
+  const second =
+    await test.step(`${name}: launched again (${relaunch}), the app reads it off`, async () => {
+      const sent = await launch(2, { flags_read: 1 });
+      const [after] = await shownEvents(page, project.projectId, "flags_read", 2);
+      expect(after?.rollout, "flags_read's rollout once turned off").toBe("false");
+      expect(after?.variant, "flags_read's variant once turned off").toBe(project.variant);
+      const same = [...sent.anonymous].filter((id) => first.anonymous.has(id));
+      if (relaunch === "fresh") expect(same, `${name}'s second run began as the first`).toEqual([]);
+      else
+        expect(
+          same.length,
+          `${name}'s second launch kept the first's anonymous id`,
+        ).toBeGreaterThan(0);
+      return sent;
+    });
+  return { first, second };
 }
