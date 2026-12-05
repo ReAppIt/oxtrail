@@ -904,6 +904,36 @@ pub struct FlagHashKeyOverride {
     pub hash_key: String,
 }
 
+/// Stored `$feature_flag_called` events of one flag key, UTC day and response; the writer counts them.
+#[derive(Debug, toasty::Model)]
+#[key(project_id, flag_key, day, response)]
+pub struct FlagCall {
+    pub project_id: uuid::Uuid,
+
+    /// The event's `$feature_flag`.
+    pub flag_key: String,
+
+    /// The event's UTC day, in days since the Unix epoch.
+    pub day: i64,
+
+    /// `$feature_flag_response` as text: a variant, `true`, `false`, or `null`; past 64 in a day, `$other`.
+    pub response: String,
+
+    pub count: i64,
+}
+
+/// The latest stored `$feature_flag_called` event of one flag key, PostHog's `last_called_at`.
+#[derive(Debug, toasty::Model)]
+#[key(project_id, flag_key)]
+pub struct FlagLastCall {
+    pub project_id: uuid::Uuid,
+
+    pub flag_key: String,
+
+    /// The event's time; Unix time in milliseconds.
+    pub last_at_ms: i64,
+}
+
 /// A survey the SDKs show, as PostHog's `posthog_survey`; the JSON fields are stored as validated.
 #[derive(Debug, Clone, toasty::Model)]
 #[key(project_id, id)]

@@ -124,3 +124,8 @@ snapshot_name = "0023_snapshot.toml"
 id = 4625398702176294002
 name = "0024_annotations.sql"
 snapshot_name = "0024_snapshot.toml"
+
+[[migrations]]
+id = 4170255432144719256
+name = "0025_flag_calls.sql"
+snapshot_name = "0025_snapshot.toml"

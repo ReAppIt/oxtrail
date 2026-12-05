@@ -262,9 +262,9 @@ async fn projects_by_number_or_uuid_on_every_path() {
     // Anything else under /api/ says what Oxtrail doesn't serve.
     for (method, path, feature) in [
         (
-            Method::GET,
-            "/api/projects/1/feature_flags/my_flags/",
-            "feature flags my flags",
+            Method::POST,
+            "/api/projects/1/feature_flags/user_blast_radius/",
+            "feature flags user blast radius",
         ),
         (
             Method::POST,

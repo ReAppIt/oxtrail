@@ -985,6 +985,7 @@ async fn write(
     let mut types = crate::groups::Types::default();
     let mut groups = crate::groups::Groups::default();
     let mut seen = Vec::new();
+    let mut calls = crate::flags::calls::Calls::default();
     let mut bytes = 0;
     let mut written = 0;
     let mut repeats = Repeats::default();
@@ -1115,6 +1116,9 @@ async fn write(
                 bytes += row.weight();
                 seen.push(row);
             }
+            if event.event == crate::flags::calls::CALLED {
+                bytes += calls.add(event.project_id, event.timestamp_ms, &properties);
+            }
         }
         sightings.add(
             event.project_id,
@@ -1159,6 +1163,17 @@ async fn write(
                 let ids: std::collections::BTreeSet<_> =
                     seen.iter().map(|row| row.survey_id).collect();
                 tracing::error!(%error, lost = seen.len(), surveys = ?ids, "storing survey rows failed");
+                savepoint.rollback().await?;
+            }
+        }
+    }
+    if !calls.is_empty() {
+        // A savepoint, so failed counts never cost the events.
+        let mut savepoint = tx.transaction().await?;
+        match crate::flags::calls::store(&mut savepoint, &calls).await {
+            Ok(()) => savepoint.commit().await?,
+            Err(error) => {
+                tracing::error!(%error, lost = calls.len(), "counting flag calls failed");
                 savepoint.rollback().await?;
             }
         }

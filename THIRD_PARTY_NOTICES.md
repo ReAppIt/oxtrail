@@ -63,7 +63,14 @@ relative dates (`property_matching.rs`, `relative_date.rs`), the flag models (`f
 `property_models.rs`, `flag_operations.rs`), dependency stages (`graph_utils.rs`, `cache_builder.rs`), the
 runtime detection (`handler/flags.rs`, `utils/user_agent.rs`), experience continuity's hash key overrides
 (`flag_matching_utils.rs`, `flag_matching.rs`, `tests/test_experience_continuity.rs`), the busy pool's 504
-(`api/errors.rs`) and their test vectors.
+(`api/errors.rs`) and their test vectors; `src/flags/eval/analysis.rs` the condition analysis of a test evaluation
+(`api/types.rs`, `build_condition_analysis`); `src/intake/local.rs` the local-evaluation definitions' routes,
+authentication, etag and errors (`api/flag_definitions.rs`, `api/errors.rs`); `src/api/flags/remote.rs` the
+remote-config endpoint (`api/remote_config.rs`).
+`src/flags/local.rs` adapts the local-evaluation body and its dependency chains
+(`products/feature_flags/backend/local_evaluation.py`); `src/flags/status.rs` the flag status checker and rollout
+summary (`products/feature_flags/backend/flag_status.py`, `facade/filters.py`); `src/api/flags/evaluation.rs` the
+`evaluation_reasons`, `my_flags` and `test_evaluation` actions (`api/feature_flag.py`).
 `src/flags/validate.rs` adapts the flags API's validation (`products/feature_flags/backend/`:
 `api/filters_schema.py`, `filters_validation.py`, `reserved_variant_keys.py`, `api/feature_flag.py`), the tag
 names of `posthog/models/tag.py` and the operators of `posthog/models/property/property.py`: its rules, codes and

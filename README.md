@@ -234,6 +234,7 @@ old token stops working at once, in the SDKs and the Sentry DSN alike.
 | `/i/v1/logs`, `/v1/logs` | Logs over OTLP (protobuf or JSON): posthog-js and the native SDKs' `captureLog`, Convex's log stream, OpenTelemetry exporters |
 | `/s/` | Session recordings from posthog-js and the mobile SDKs |
 | `/flags/`, `/decide/` | Feature flags, evaluated as PostHog evaluates them ([docs/compat/flags.md](docs/compat/flags.md)) |
+| `/flags/definitions`, `/api/feature_flag/local_evaluation/` | Flag definitions for server SDKs that evaluate locally, with a personal API key ([docs/compat/flags.md](docs/compat/flags.md#4-local-evaluation-and-remote-config)) |
 | `/array/<token>/config`, `/config.js` | Remote config: session recording, web vitals and running surveys as the project sets them, and whether the project has flags |
 | `/api/surveys/` | The project's running surveys, by token ([docs/compat/surveys.md](docs/compat/surveys.md)) |
 | `/static/…` | posthog-js's lazy-loaded scripts: redirected to the same files on npm (jsDelivr), not hosted |
@@ -286,6 +287,9 @@ need a session.
 | `.../logs/query/`, `count/`, `count-ranges/`, `sparkline/`, `attributes/`, `values/`, `has_logs/` | Logs ([docs/compat/logs.md](docs/compat/logs.md)) |
 | `.../session_recordings/`, `.../:id/`, `snapshots/`, `console_logs/`, `bulk_delete/` | Session recordings, filtered by their session's events, persons and console logs ([docs/compat/replay.md](docs/compat/replay.md)) |
 | `.../feature_flags/` and its actions, `bulk_keys/`, `bulk_delete/`, `bulk_update_tags/` | Feature flags ([docs/compat/flags.md](docs/compat/flags.md)) |
+| `.../feature_flags/evaluation_reasons/`, `my_flags/`, `.../:id/test_evaluation/` | Why a flag answers what it does for someone ([docs/compat/flags.md](docs/compat/flags.md#32-evaluating-flags)) |
+| `.../feature_flags/:id/status/`, `usage/`, and `last_called_at` in the list | Whether a flag is still called, from an exact count of `$feature_flag_called` ([docs/compat/flags.md](docs/compat/flags.md#5-usage-feature_flag_called)) |
+| `.../feature_flags/:key/remote_config/` | A remote-config flag's payload, for server SDKs with a personal API key ([docs/compat/flags.md](docs/compat/flags.md#42-remote-config)) |
 | `.../surveys/`, `.../:id/`, `launch/`, `stop/`, `stats/`, `responses/`, `responses/:uuid/archive/`, `GET .../surveys/stats/`, `.../responses_count/`, `.../question_labels/` | Surveys, their launch and stop, their results, archived responses and question labels ([docs/compat/surveys.md](docs/compat/surveys.md)) |
 | `.../annotations/`, `.../annotations/:id/` | Notes pinned to a date that show on charts ([docs/compat/annotations.md](docs/compat/annotations.md)) |
 | `POST /api/projects/:id/query/` | PostHog's typed queries: trends, funnels, retention, lifecycle, stickiness, web analytics and web vitals, and recordings ([docs/compat/query.md](docs/compat/query.md)) |
