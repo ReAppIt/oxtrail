@@ -8,6 +8,7 @@ use toasty::stmt::{Type, Value as Sql};
 use uuid::Uuid;
 
 use super::gate::{self, Gate};
+use super::local::{self, Definitions};
 use super::model::{Filters, Flag};
 use super::snapshot::Snapshot;
 use super::validate::{self, Invalid, Known, Rules};
@@ -239,6 +240,28 @@ pub async fn get(
 pub fn filters(flag: &FeatureFlag) -> Map<String, Value> {
     match serde_json::from_str(&flag.filters) {
         Ok(Value::Object(filters)) => filters,
+        _ => Map::new(),
+    }
+}
+
+/// PostHog's `MinimalFeatureFlagSerializer`, with `team_id` the project's number.
+pub fn minimal_json(flag: &FeatureFlag, team_id: i64) -> Map<String, Value> {
+    let fields = serde_json::json!({
+        "id": flag.id,
+        "team_id": team_id,
+        "name": flag.name,
+        "key": flag.key,
+        "filters": filters(flag),
+        "deleted": flag.deleted,
+        "active": flag.active,
+        "ensure_experience_continuity": flag.ensure_experience_continuity,
+        "version": flag.version,
+        "evaluation_runtime": flag.evaluation_runtime,
+        "bucketing_identifier": flag.bucketing_identifier,
+        "evaluation_contexts": evaluation_contexts(flag),
+    });
+    match fields {
+        Value::Object(fields) => fields,
         _ => Map::new(),
     }
 }
@@ -890,6 +913,7 @@ pub struct Snapshots {
     db: toasty::Db,
     state: Arc<Mutex<Cache>>,
     gate: Arc<Gate>,
+    bodies: Arc<Mutex<local::Cache>>,
 }
 
 #[derive(Default)]
@@ -980,6 +1004,7 @@ impl Snapshots {
             db,
             state: Arc::default(),
             gate: Arc::new(gate),
+            bodies: Arc::default(),
         }
     }
 
@@ -1025,6 +1050,54 @@ impl Snapshots {
         let snapshot = built?;
         cache.keep(project, generation, snapshot.clone(), snapshot.weight());
         Ok(snapshot)
+    }
+
+    fn bodies(&self) -> std::sync::MutexGuard<'_, local::Cache> {
+        self.bodies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The project's local-evaluation body for its `group_types`: the one built in this generation, else one read
+    /// and built now in a [`gate`] turn. Builds of one project wait for each other.
+    pub async fn definitions(
+        &self,
+        project: Uuid,
+        team_id: i64,
+        group_types: Vec<(i64, String)>,
+    ) -> Result<Arc<Definitions>, SnapshotError> {
+        let generation = self.lock().generation(project);
+        if let Some(body) = self.bodies().hit(project, generation, &group_types) {
+            return Ok(body);
+        }
+        let loader = self.bodies().loading.entry(project).or_default().clone();
+        let _turn = loader.lock().await;
+        let generation = self.lock().generation(project);
+        if let Some(body) = self.bodies().hit(project, generation, &group_types) {
+            return Ok(body);
+        }
+        let mut db = self.db.clone();
+        let loaded = crate::db::detached(async move { live(&mut db, project).await }).await;
+        let built = match loaded {
+            Ok(flags) => {
+                let types = group_types.clone();
+                self.gate
+                    .run(move || Arc::new(local::build(&flags, team_id, &types)))
+                    .await
+                    .map_err(SnapshotError::Busy)
+            }
+            Err(error) => Err(SnapshotError::Database(error)),
+        };
+        let current = self.lock().generation(project);
+        let mut bodies = self.bodies();
+        if Arc::ptr_eq(bodies.loading.get(&project).unwrap_or(&loader), &loader) {
+            bodies.loading.remove(&project);
+        }
+        let body = built?;
+        if current == generation {
+            bodies.insert(project, generation, group_types, body.clone());
+        }
+        Ok(body)
     }
 
     /// Drops the project's snapshot; every flag write calls it once its transaction ends, committed or not.

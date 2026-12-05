@@ -4,6 +4,7 @@ pub mod budget;
 pub mod cpu;
 pub mod decode;
 pub mod flags;
+pub mod local;
 pub mod lz64;
 pub mod raw;
 pub mod scripts;
@@ -76,8 +77,12 @@ pub fn routes() -> Router<AppState> {
                 flags::config,
             ),
         )
-        .route("/flags/definitions", get(flags::definitions))
-        .route("/flags/definitions/", get(flags::definitions))
+        .route("/flags/definitions", any(local::definitions))
+        .route("/flags/definitions/", any(local::definitions))
+        .route(
+            "/api/feature_flag/local_evaluation/",
+            any(local::definitions),
+        )
         .route("/s", recordings())
         .route("/s/", recordings())
         .route("/static/{*file}", get(scripts::redirect))

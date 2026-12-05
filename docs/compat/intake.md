@@ -227,7 +227,7 @@ NaN/Infinity → null.
 ...","attr":null}`; unknown token → 401, same with `"code":"authentication_failed"`; missing `distinct_id` → 400 text
 `The distinct_id field is missing from the request. ...`; bad body or content type → 400 text `Failed to decode
 request: ...`; too large on the wire → 413, decoded → 400. Oxtrail also answers 400 for a known-absent list of the
-wrong shape or over its bound ([flags.md](flags.md) §7), and 504 when the body, its parsed values or the answer don't
+wrong shape or over its bound ([flags.md](flags.md) §9), and 504 when the body, its parsed values or the answer don't
 fit intake's memory budget (§8) or no evaluation turn comes ([flags.md](flags.md) §2): the SDKs retry 502 and 504
 for flags, not 503.
 
@@ -332,8 +332,9 @@ posthog-js `packages/browser/src/posthog-core.ts`, `packages/browser/src/extensi
 - `GET /api/surveys/` (served: [surveys.md](surveys.md) §2.2) and most `/static/*.js` (browser lazy scripts) load
   only when config enables a feature. The exception: posthog-js from npm always loads `<api_host>/static/<version>/surveys.js`, then
   `/static/surveys.js?v=<version>` if that fails, even when remote config says `surveys: false`.
-- Not default: `/i/v1/logs` (`captureLog` or console capture), `/i/v1/ai/events` (`captureAi`), `/flags/definitions`
-  and `.../feature_flags/<key>/remote_config` (posthog-node with a secret key).
+- Not default: `/i/v1/logs` (`captureLog` or console capture), `/i/v1/ai/events` (`captureAi`), and
+  `/flags/definitions` and `.../feature_flags/<key>/remote_config` (server SDKs with a personal API key; served:
+  [flags.md](flags.md) §4).
 
 ## 7. Where Oxtrail differs (2026-12-01)
 
@@ -353,7 +354,7 @@ posthog-js `packages/browser/src/posthog-core.ts`, `packages/browser/src/extensi
 - A `{"api_key", "batch"}` wrapper, a Capture V1 body or batch item with a key repeated is refused (400): it is
   read without building it, and that reader refuses repeated fields. PostHog keeps the last.
 - Feature flags are evaluated as PostHog evaluates them; where `/flags` and the flags API differ is in
-  [flags.md](flags.md) §6.
+  [flags.md](flags.md) §8.
 - The client address stored on an event (`ip`) is the one the nearest trusted proxy appended to
   `X-Forwarded-For` (`OXTRAIL_TRUSTED_PROXIES`; by default one proxy, when the peer is on this machine or a
   private network), else the peer's. PostHog's capture takes the leftmost entry, which the sender writes.
@@ -372,7 +373,7 @@ has them; Oxtrail's own otherwise. An SDK sending as PostHog's SDKs do stays far
 | `/flags` and `/decide` body | 2 MiB on the wire, checked from `Content-Length` and while it arrives; 4 MiB decoded, counted in the budget below with the values it parses to and the answer | 413; 400 decoded | PostHog: its flags service's body limits |
 | One Capture V1 event | 1 MiB of properties, not counting what GeoIP (§9) adds | stored with `{}` | Oxtrail |
 | Decoding | 2 to 4 requests (the cores) decode and read their events at once, off the threads that answer requests; the others wait | waits | Oxtrail (PostHog: an optional `CONCURRENCY_LIMIT`) |
-| In flight | 256 MiB, shared by every intake request: bodies as they arrive (one of more than 25 MiB is left to its route's 413), then what they decode to, the events made from them, and the answers of `/flags`, `/decide` and the remote config until they are sent | 503, which the SDKs retry (V1: its JSON error; `/flags` and `/decide`: 504) | Oxtrail |
+| In flight | 256 MiB, shared by every intake request: bodies as they arrive (one of more than 25 MiB is left to its route's 413), then what they decode to, the events made from them, and the answers of `/flags`, `/decide`, the remote config, `/flags/definitions`, a flag's `remote_config/` and the flags API's evaluations ([flags.md](flags.md) §3.2) until they are sent | 503, which the SDKs retry (V1: its JSON error; `/flags` and `/decide`: 504) | Oxtrail |
 | Waiting to be written | 100,000 events, and 256 MiB of events, logs and recordings (an event counts twice its properties, a recording block its compressed bytes and its console lines) | 503 (V1 with `Retry-After: 1`) | Oxtrail |
 | One write transaction | 1,000 events, or 16 MiB of them and of the person and group properties they read and rewrite (each group once, however many events change it) | the rest go in the next | Oxtrail |
 | Person and group properties | 655,360 bytes of JSON each ([persons.md](persons.md) §4, [groups.md](groups.md) §2) | the change isn't applied, the event is stored; the groups API answers 400 | PostHog for persons (`DEFAULT_PERSON_PROPERTIES_DB_CONSTRAINT_LIMIT_BYTES`); Oxtrail for groups, at the same size |

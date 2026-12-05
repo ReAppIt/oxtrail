@@ -65,7 +65,7 @@ export function TrendsChart({
     <ChartContainer config={config} className="aspect-auto h-72 w-full">
       <LineChart
         data={points}
-        margin={{ top: 8, right: 16, bottom: 0, left: 0 }}
+        margin={{ top: interval ? 30 : 8, right: 16, bottom: 0, left: 0 }}
         onClick={(state) => {
           const index = state.activeIndex === null ? NaN : Number(state.activeIndex);
           if (interval && Number.isInteger(index) && index >= 0) setPicked(index);

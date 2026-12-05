@@ -1,42 +1,84 @@
 import { Button } from "@oxtrail/ui/components/button";
 import { Link } from "@tanstack/react-router";
-import { useState } from "react";
+import { CircleAlert } from "lucide-react";
+import { type Ref, useState } from "react";
 
 import {
   type QuestionStats,
   type Survey,
   type SurveyQuestion,
+  type SurveyResponse,
   type SurveyResponsePage,
   type SurveyStats,
   api,
 } from "@/lib/api";
 import { formatTime } from "@/lib/format";
-import { isNps, npsSplit, scaleValues } from "@/lib/surveys";
+import {
+  LINK_CLICKED,
+  answerText,
+  failureOf,
+  isNps,
+  npsSplit,
+  listed,
+  nextOffset,
+  scaleValues,
+  typedAnswers,
+} from "@/lib/surveys";
 
 const numberFormat = new Intl.NumberFormat();
 const decimal = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
 const percent = new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 1 });
 
-/** Answers to the open questions a page shows first, by question id. */
-export type OpenAnswers = Record<string, SurveyResponsePage>;
+/** Answers a question's list shows a page at a time. */
+const ANSWERS_PAGE = 5;
+/** Responses the list of every response shows a page at a time. */
+const RESPONSES_PAGE = 10;
+/** Rows a page of a choice question's answers asks for, its typed answers being among them. */
+const CHOICE_PAGE = 100;
+/** Pages one "Load more" of typed answers reads at most while it finds fewer than a page of them. */
+const CHOICE_PAGES = 5;
 
-/** The first page of each open question's answers; `since` is the results' range. */
-export async function openAnswers(project: string, survey: Survey, since?: string) {
-  const open = survey.questions.filter((question) => question.type === "open" && question.id);
-  const pages = await Promise.all(
-    open.map((question) =>
+/** What the results read: the range, and whether archived responses are left out. */
+export type ResultScope = { since?: string; hideArchived: boolean };
+
+/** The first pages a survey's results show: each open and open-choice question's, and every response's. */
+export type FirstPages = { questions: Record<string, SurveyResponsePage>; all: SurveyResponsePage };
+
+function filtersOf(scope: ResultScope) {
+  return { since: scope.since, exclude_archived: scope.hideArchived ? "true" : undefined };
+}
+
+/** Whether a question's answers are listed: an open question, or a choice with an open choice. */
+function listsAnswers(question: SurveyQuestion) {
+  return question.type === "open" || Boolean(question.hasOpenChoice);
+}
+
+export async function firstPages(
+  project: string,
+  survey: Survey,
+  scope: ResultScope,
+): Promise<FirstPages> {
+  const listed = survey.questions.filter((question) => question.id && listsAnswers(question));
+  const [all, ...pages] = await Promise.all([
+    api.surveyResponses(project, survey.id, {
+      ...filtersOf(scope),
+      limit: String(RESPONSES_PAGE),
+      offset: "0",
+    }),
+    ...listed.map((question) =>
       api.surveyResponses(project, survey.id, {
+        ...filtersOf(scope),
         question_id: question.id as string,
-        since,
-        limit: String(ANSWERS_PAGE),
+        limit: String(question.type === "open" ? ANSWERS_PAGE : CHOICE_PAGE),
         offset: "0",
       }),
     ),
-  );
-  return Object.fromEntries(open.map((question, at) => [question.id as string, pages[at]]));
+  ]);
+  return {
+    all,
+    questions: Object.fromEntries(listed.map((question, at) => [question.id as string, pages[at]])),
+  };
 }
-
-const ANSWERS_PAGE = 20;
 
 /** Shown, dismissed and sent, each unique and total, and the rates, as the API counts them. */
 export function SurveyTotals({ stats }: { stats: SurveyStats }) {
@@ -103,7 +145,7 @@ function Bars({ caption, bars, whole }: { caption: string; bars: Bar[]; whole: n
               Answer
             </th>
             <th scope="col" className="w-1/2 py-2 pr-4 font-medium">
-              <span className="sr-only">Share</span>
+              <span className="sr-only">Bar</span>
             </th>
             <th scope="col" className="py-2 pr-4 text-right font-medium">
               Count
@@ -164,19 +206,27 @@ function barsOf(question: SurveyQuestion, stats: QuestionStats): Bar[] {
   return bars;
 }
 
-/** Each answerable question's results, in the survey's order. */
+/** Archived responses by uuid, and how to archive one or bring it back. */
+export type Archive = {
+  uuids: ReadonlySet<string>;
+  toggle: (row: SurveyResponse) => Promise<void>;
+};
+
+/** Each question's results, in the survey's order. */
 export function QuestionResults({
   projectId,
   survey,
   stats,
-  answers,
-  since,
+  pages,
+  scope,
+  archive,
 }: {
   projectId: string;
   survey: Survey;
   stats: QuestionStats[];
-  answers: OpenAnswers;
-  since?: string;
+  pages: FirstPages;
+  scope: ResultScope;
+  archive: Archive;
 }) {
   return (
     <div className="grid gap-6">
@@ -188,6 +238,15 @@ export function QuestionResults({
         ) ?? { type: result.question_type, question: result.question_text };
         const number = result.question_index + 1;
         const heading = `question-${result.question_index}-results`;
+        const list = {
+          projectId,
+          surveyId: survey.id,
+          question: { ...question, id: result.question_id },
+          number,
+          first: pages.questions[result.question_id],
+          scope,
+          archived: archive.uuids,
+        };
         return (
           <section
             key={result.question_id}
@@ -195,25 +254,21 @@ export function QuestionResults({
             className="grid gap-3 rounded-lg border p-4"
           >
             <div>
-              <h3 id={heading} className="font-medium">
+              <h3 id={heading} className="font-medium break-words">
                 {number}. {result.question_text}
               </h3>
-              <p className="text-sm text-muted-foreground">
-                {numberFormat.format(result.response_count)}{" "}
-                {result.response_count === 1 ? "response" : "responses"}
-                {result.average !== null ? ` · average ${decimal.format(result.average)}` : ""}
-              </p>
+              {question.type === "link" ? null : (
+                <p className="text-sm text-muted-foreground">
+                  {numberFormat.format(result.response_count)}{" "}
+                  {result.response_count === 1 ? "response" : "responses"}
+                  {result.average !== null ? ` · average ${decimal.format(result.average)}` : ""}
+                </p>
+              )}
             </div>
             {question.type === "open" ? (
-              <AnswerList
-                key={`${result.question_id}:${since ?? ""}`}
-                projectId={projectId}
-                surveyId={survey.id}
-                questionId={result.question_id}
-                number={number}
-                first={answers[result.question_id]}
-                since={since}
-              />
+              <AnswerList {...list} />
+            ) : question.type === "link" ? (
+              <LinkClicks clicks={result.distribution[LINK_CLICKED] ?? 0} />
             ) : (
               <>
                 {isNps(question) ? <NpsSplit distribution={result.distribution} /> : null}
@@ -222,12 +277,29 @@ export function QuestionResults({
                   bars={barsOf(question, result)}
                   whole={result.response_count}
                 />
+                {question.hasOpenChoice ? <TypedAnswerList {...list} /> : null}
               </>
             )}
           </section>
         );
       })}
     </div>
+  );
+}
+
+/** A link question's one answer: how many responses clicked it. */
+function LinkClicks({ clicks }: { clicks: number }) {
+  return (
+    <p>
+      {clicks === 0 ? (
+        "No one clicked the link in this range."
+      ) : (
+        <>
+          <span className="text-2xl font-semibold tabular-nums">{numberFormat.format(clicks)}</span>{" "}
+          clicked the link
+        </>
+      )}
+    </p>
   );
 }
 
@@ -252,68 +324,99 @@ function NpsSplit({ distribution }: { distribution: Record<string, number> }) {
   );
 }
 
-/** An open question's answers, newest first, a page at a time. */
-function AnswerList({
+/** Who answered and when: the person's name, else the distinct id searched in Persons. */
+function Respondent({
   projectId,
-  surveyId,
-  questionId,
-  number,
-  first,
-  since,
+  row,
+  archived,
 }: {
   projectId: string;
+  row: SurveyResponse;
+  archived: boolean;
+}) {
+  return (
+    <p className="flex flex-wrap items-center gap-x-1 text-xs text-muted-foreground">
+      {row.person ? (
+        <Link
+          to="/project/$projectId/persons/$personId"
+          params={{ projectId, personId: row.person.id }}
+          className="break-all underline underline-offset-4"
+        >
+          {row.person.name}
+        </Link>
+      ) : (
+        <Link
+          to="/project/$projectId/persons"
+          params={{ projectId }}
+          search={{ search: row.distinct_id }}
+          className="break-all underline underline-offset-4"
+        >
+          {row.distinct_id}
+        </Link>
+      )}
+      <span aria-hidden="true">·</span>
+      <time dateTime={row.submitted_at}>{formatTime(row.submitted_at)}</time>
+      {row.outcome === "completed" ? null : <span>· {row.outcome} before the end</span>}
+      {archived ? (
+        <span className="rounded-md bg-muted px-1.5 py-0.5 font-medium text-foreground">
+          Archived
+        </span>
+      ) : null}
+    </p>
+  );
+}
+
+type ListProps = {
+  projectId: string;
   surveyId: string;
-  questionId: string;
+  question: SurveyQuestion & { id: string };
   number: number;
   first?: SurveyResponsePage;
-  since?: string;
-}) {
+  scope: ResultScope;
+  archived: ReadonlySet<string>;
+};
+
+/** An open question's answers, newest first, a page at a time. */
+function AnswerList({ projectId, surveyId, question, number, first, scope, archived }: ListProps) {
   const [pages, setPages] = useState(first ? [first] : []);
   const [status, setStatus] = useState("");
-  const rows = pages.flatMap((page) => page.results);
+  const rows = listed(
+    pages.flatMap((page) => page.results),
+    archived,
+    scope.hideArchived,
+  );
   const more = pages.at(-1)?.has_more ?? false;
 
   async function loadMore() {
     setStatus("Loading…");
     try {
       const page = await api.surveyResponses(projectId, surveyId, {
-        question_id: questionId,
-        since,
+        ...filtersOf(scope),
+        question_id: question.id,
         limit: String(ANSWERS_PAGE),
-        offset: String(rows.length),
+        offset: String(nextOffset(pages, archived, scope.hideArchived)),
       });
       setPages([...pages, page]);
       setStatus(`${page.results.length} more answers shown.`);
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : "Not loaded. Try again.");
+      setStatus(failureOf(error).message);
     }
   }
 
-  if (rows.length === 0) {
+  if (rows.length === 0 && !more) {
     return <p className="text-sm text-muted-foreground">No answers in this range.</p>;
   }
   return (
     <div className="grid gap-3">
       <ol aria-label={`Answers to question ${number}, newest first`} className="grid gap-2">
         {rows.map((row) => {
-          const answer = row.answers.find((item) => item.question_id === questionId)?.answer;
+          const answer = row.answers.find((item) => item.question_id === question.id)?.answer;
           return (
             <li key={row.uuid} className="grid gap-1 border-b pb-2 last:border-0">
               <p className="break-words whitespace-pre-wrap">
                 {Array.isArray(answer) ? answer.join(", ") : answer}
               </p>
-              <p className="text-xs text-muted-foreground">
-                <Link
-                  to="/project/$projectId/persons"
-                  params={{ projectId }}
-                  search={{ search: row.distinct_id }}
-                  className="underline underline-offset-4"
-                >
-                  {row.distinct_id}
-                </Link>{" "}
-                · <time dateTime={row.submitted_at}>{formatTime(row.submitted_at)}</time>
-                {row.outcome === "completed" ? "" : ` · ${row.outcome} before the end`}
-              </p>
+              <Respondent projectId={projectId} row={row} archived={archived.has(row.uuid)} />
             </li>
           );
         })}
@@ -329,5 +432,194 @@ function AnswerList({
         {status}
       </p>
     </div>
+  );
+}
+
+/** What people typed in a choice question's open choice, newest first. */
+function TypedAnswerList({
+  projectId,
+  surveyId,
+  question,
+  number,
+  first,
+  scope,
+  archived,
+}: ListProps) {
+  const [read, setRead] = useState(first ? [first] : []);
+  const [limit, setLimit] = useState(ANSWERS_PAGE);
+  const [status, setStatus] = useState("");
+  const all = (pages: SurveyResponsePage[]) =>
+    typedAnswers(
+      question,
+      listed(
+        pages.flatMap((page) => page.results),
+        archived,
+        scope.hideArchived,
+      ),
+    );
+  const typed = all(read);
+  const more = typed.length > limit || (read.at(-1)?.has_more ?? false);
+  const open = question.choices?.at(-1) ?? "Other";
+
+  async function loadMore() {
+    setStatus("Loading…");
+    const pages = [...read];
+    const wanted = limit + ANSWERS_PAGE;
+    try {
+      while (
+        all(pages).length < wanted &&
+        pages.at(-1)?.has_more &&
+        pages.length - read.length < CHOICE_PAGES
+      ) {
+        pages.push(
+          await api.surveyResponses(projectId, surveyId, {
+            ...filtersOf(scope),
+            question_id: question.id,
+            limit: String(CHOICE_PAGE),
+            offset: String(nextOffset(pages, archived, scope.hideArchived)),
+          }),
+        );
+      }
+      setStatus(`${Math.min(all(pages).length, wanted) - limit} more typed answers shown.`);
+    } catch (error) {
+      setStatus(failureOf(error).message);
+    }
+    setRead(pages);
+    setLimit(wanted);
+  }
+
+  return (
+    <div className="grid gap-2">
+      <h4 className="text-sm font-medium">Typed in “{open}”</h4>
+      {typed.length === 0 && !more ? (
+        <p className="text-sm text-muted-foreground">No typed answers in this range.</p>
+      ) : (
+        <ol aria-label={`Typed answers to question ${number}, newest first`} className="grid gap-2">
+          {typed.slice(0, limit).map(({ row, text }) => (
+            <li key={`${row.uuid}:${text}`} className="grid gap-1 border-b pb-2 last:border-0">
+              <p className="break-words whitespace-pre-wrap">{text}</p>
+              <Respondent projectId={projectId} row={row} archived={archived.has(row.uuid)} />
+            </li>
+          ))}
+        </ol>
+      )}
+      {more ? (
+        <div>
+          <Button variant="outline" onClick={() => void loadMore()}>
+            Load more<span className="sr-only"> typed answers to question {number}</span>
+          </Button>
+        </div>
+      ) : null}
+      <p role="status" className="text-sm text-muted-foreground">
+        {status}
+      </p>
+    </div>
+  );
+}
+
+/** Every response, newest first, with its answers and a control to archive it or bring it back. */
+export function ResponseList({
+  projectId,
+  surveyId,
+  first,
+  scope,
+  archive,
+  headingRef,
+  note,
+  failure,
+}: {
+  projectId: string;
+  surveyId: string;
+  first: SurveyResponsePage;
+  scope: ResultScope;
+  archive: Archive;
+  headingRef: Ref<HTMLHeadingElement>;
+  /** The last archive's outcome, and its refusal in the server's words. */
+  note: string;
+  failure: string;
+}) {
+  const [pages, setPages] = useState([first]);
+  const [status, setStatus] = useState("");
+  const rows = listed(
+    pages.flatMap((page) => page.results),
+    archive.uuids,
+    scope.hideArchived,
+  );
+  const more = pages.at(-1)?.has_more ?? false;
+
+  async function loadMore() {
+    setStatus("Loading…");
+    try {
+      const page = await api.surveyResponses(projectId, surveyId, {
+        ...filtersOf(scope),
+        limit: String(RESPONSES_PAGE),
+        offset: String(nextOffset(pages, archive.uuids, scope.hideArchived)),
+      });
+      setPages([...pages, page]);
+      setStatus(`${page.results.length} more responses shown.`);
+    } catch (error) {
+      setStatus(failureOf(error).message);
+    }
+  }
+
+  return (
+    <section aria-labelledby="responses-heading" className="grid gap-3 rounded-lg border p-4">
+      <h3 id="responses-heading" ref={headingRef} tabIndex={-1} className="font-medium">
+        Responses
+      </h3>
+      {failure ? (
+        <p role="alert" className="flex items-center gap-1 text-sm text-destructive">
+          <CircleAlert aria-hidden className="size-4 shrink-0" />
+          {failure}
+        </p>
+      ) : null}
+      <p role="status" className="text-sm text-muted-foreground empty:hidden">
+        {note}
+      </p>
+      {rows.length === 0 && !more ? (
+        <p className="text-sm text-muted-foreground">No responses in this range.</p>
+      ) : (
+        <ol aria-label="Responses, newest first" className="grid gap-3">
+          {rows.map((row) => {
+            const archived = archive.uuids.has(row.uuid);
+            const who = row.person?.name ?? row.distinct_id;
+            return (
+              <li key={row.uuid} className="grid gap-2 border-b pb-3 last:border-0">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <Respondent projectId={projectId} row={row} archived={archived} />
+                  <Button variant="outline" size="sm" onClick={() => void archive.toggle(row)}>
+                    {archived ? "Unarchive" : "Archive"}
+                    <span className="sr-only"> the response from {who}</span>
+                  </Button>
+                </div>
+                <dl className="grid gap-1 text-sm">
+                  {row.answers.map((answer) => (
+                    <div
+                      key={answer.question_id}
+                      className="grid gap-x-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]"
+                    >
+                      <dt className="break-words text-muted-foreground">
+                        {answer.question_index + 1}. {answer.question_text}
+                      </dt>
+                      <dd className="break-words whitespace-pre-wrap">{answerText(answer)}</dd>
+                    </div>
+                  ))}
+                </dl>
+              </li>
+            );
+          })}
+        </ol>
+      )}
+      {more ? (
+        <div>
+          <Button variant="outline" onClick={() => void loadMore()}>
+            Load more<span className="sr-only"> responses</span>
+          </Button>
+        </div>
+      ) : null}
+      <p role="status" className="text-sm text-muted-foreground">
+        {status}
+      </p>
+    </section>
   );
 }

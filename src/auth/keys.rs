@@ -115,7 +115,6 @@ async fn remove(
     }
 }
 
-/// The user a `Bearer phx_…` header names; `None` without one or for an unknown key.
 /// The personal API key in `Authorization: Bearer phx_…`, touched when last used long enough ago.
 async fn bearer_key(
     db: &mut toasty::Db,
@@ -151,7 +150,8 @@ async fn bearer_key(
     Ok(Some(key))
 }
 
-pub(super) async fn user(db: &mut toasty::Db, headers: &HeaderMap) -> toasty::Result<Option<User>> {
+/// The user `Authorization: Bearer phx_…` names; `None` without one or for an unknown key.
+pub(crate) async fn user(db: &mut toasty::Db, headers: &HeaderMap) -> toasty::Result<Option<User>> {
     match bearer_key(db, headers).await? {
         Some(key) => User::filter_by_id(key.user_id).first().exec(db).await,
         None => Ok(None),

@@ -269,6 +269,59 @@ async fn a_crash_at_any_step_loses_nothing_synced_and_stores_nothing_twice() {
     }
 }
 
+/// `flag_calls` counts of the nil project: `(flag key, response, count)`.
+async fn flag_calls(db: &toasty::Db) -> Vec<(String, String, i64)> {
+    use toasty::stmt::{Type, Value as Cell};
+    let rows = toasty::sql::query(
+        "SELECT flag_key, response, count FROM flag_calls ORDER BY flag_key, response",
+    )
+    .column_types([Type::String, Type::String, Type::I64])
+    .exec(&mut db.clone())
+    .await
+    .unwrap();
+    rows.into_iter()
+        .map(|row| match row {
+            Cell::Record(record) => match &record.fields[..] {
+                [Cell::String(key), Cell::String(response), Cell::I64(count)] => {
+                    (key.clone(), response.clone(), *count)
+                }
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_replayed_flag_call_is_counted_once() {
+    let dir = tempdir();
+    let mut db = oxtrail::db::open("turso::memory:").await.unwrap();
+    let call = |response: Value| {
+        event(
+            "$feature_flag_called",
+            "user-1",
+            json!({"$feature_flag": "checkout", "$feature_flag_response": response}),
+        )
+    };
+    let stored = call(json!(true));
+    store(&db, std::slice::from_ref(&stored)).await;
+    let lost = call(json!("test"));
+    let mut spool = Spool::open(&dir).unwrap();
+    spool
+        .append(&lines(&[stored.clone(), lost.clone(), lost.clone()]))
+        .unwrap();
+    spool.close_current();
+    drop(spool);
+    assert_eq!(writer::recover(&mut db, &dir).await.unwrap(), 1);
+    assert_eq!(
+        flag_calls(&db).await,
+        [
+            ("checkout".to_owned(), "test".to_owned(), 1),
+            ("checkout".to_owned(), "true".to_owned(), 1)
+        ]
+    );
+}
+
 async fn store(db: &toasty::Db, events: &[NewEvent]) {
     let (writer, task) = EventWriter::start(db.clone(), 10);
     writer.try_send_all(events.to_vec()).unwrap();

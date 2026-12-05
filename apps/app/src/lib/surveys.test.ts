@@ -1,11 +1,13 @@
 import { describe, expect, test } from "vite-plus/test";
 
-import type { Survey, SurveyQuestion } from "@/lib/api";
+import { ApiError, type Survey, type SurveyQuestion, type SurveyResponse } from "@/lib/api";
 import {
+  answerText,
   bodyOf,
   changesOf,
   conditionsOf,
   draftOf,
+  failureOf,
   formOf,
   moveQuestion,
   newQuestion,
@@ -14,8 +16,11 @@ import {
   placeOf,
   removeQuestion,
   retype,
+  listed,
+  nextOffset,
   scaleValues,
   statusOf,
+  typedAnswers,
 } from "@/lib/surveys";
 
 function survey(changes: Partial<Survey> = {}): Survey {
@@ -325,5 +330,90 @@ describe("npsSplit", () => {
       passives: 4,
       promoters: 9,
     });
+  });
+});
+
+describe("results", () => {
+  function row(uuid: string, answer: string | string[]): Pick<SurveyResponse, "uuid" | "answers"> {
+    return {
+      uuid,
+      answers: [
+        {
+          question_id: "q",
+          question_index: 0,
+          question_text: "Where?",
+          question_type: "single_choice",
+          answer,
+        },
+      ],
+    };
+  }
+
+  test("typed answers are what isn't a fixed choice; the open choice's own label counts as typed", () => {
+    const question = { id: "q", choices: ["Search", "Friend", "Other"], hasOpenChoice: true };
+    const rows = [
+      row("a", "Search"),
+      row("b", "A podcast"),
+      row("c", ["Friend", "A sign", "  "]),
+      row("d", "Other"),
+      { uuid: "e", answers: [] },
+    ];
+    expect(typedAnswers(question, rows).map(({ row, text }) => [row.uuid, text])).toEqual([
+      ["b", "A podcast"],
+      ["c", "A sign"],
+      ["d", "Other"],
+    ]);
+  });
+
+  test("a choice question without an open choice has no typed answers", () => {
+    expect(
+      typedAnswers({ id: "q", choices: ["Search", "Friend"] }, [row("a", "Elsewhere")]),
+    ).toEqual([]);
+  });
+
+  test("the next page starts at the rows shown, not at pages times the limit", () => {
+    let next = 0;
+    const page = (count: number) => ({
+      results: Array.from({ length: count }, () => ({ uuid: String((next += 1)) })),
+    });
+    expect(nextOffset([], new Set(), false)).toBe(0);
+    // The server stops a page before 8 MiB of JSON, so a page may hold fewer rows than asked for.
+    const pages = [page(10), page(7), page(10)];
+    expect(nextOffset(pages, new Set(), false)).toBe(27);
+    // A row archived since it loaded still counts while archived rows show, and leaves the server's list once hidden.
+    expect(nextOffset(pages, new Set(["3"]), false)).toBe(27);
+    expect(nextOffset(pages, new Set(["3"]), true)).toBe(26);
+    expect(listed(pages[1].results, new Set(["12"]), true).map((row) => row.uuid)).toEqual([
+      "11",
+      "13",
+      "14",
+      "15",
+      "16",
+      "17",
+    ]);
+  });
+
+  test("a 429 is busy, a refusal is the server's sentence, anything else can't reach Oxtrail", () => {
+    expect(failureOf(new ApiError(429, "throttled", "Too many queries are running"))).toEqual({
+      busy: true,
+      message: "Oxtrail is busy answering other requests, so this can't be read now. Try again.",
+    });
+    const advice = "This range holds more than 100000 survey responses; ask for a shorter one.";
+    expect(failureOf(new ApiError(400, "invalid_input", advice))).toEqual({
+      busy: false,
+      message: advice,
+    });
+    expect(failureOf(new TypeError("Failed to fetch"))).toEqual({
+      busy: false,
+      message: "Oxtrail can't be reached. Check your connection and try again.",
+    });
+  });
+
+  test("an answer reads as words: a list joined, a link's click said", () => {
+    expect(answerText({ question_type: "multiple_choice", answer: ["Web", "App"] })).toBe(
+      "Web, App",
+    );
+    expect(answerText({ question_type: "link", answer: "link clicked" })).toBe("Clicked the link");
+    expect(answerText({ question_type: "open", answer: "link clicked" })).toBe("link clicked");
   });
 });

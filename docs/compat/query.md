@@ -386,7 +386,7 @@ queries, the events list, logs' `filterGroup` and the recordings list (`properti
 
 A funnel's `time_to_convert` answer has at most 91 bins, and a web overview five numbers.
 
-Feature flags have their own bounds, at write time and on `/flags`: [flags.md](flags.md) §7.
+Feature flags have their own bounds, at write time and on `/flags`: [flags.md](flags.md) §9.
 
 **One request's answers together.** A dashboard with `refresh`, `run_insights` and the insights list with `refresh`
 compute their insights one after another, and all the answers one request computes hold at most the numbers, rows

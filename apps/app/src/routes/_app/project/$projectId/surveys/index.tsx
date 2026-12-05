@@ -9,13 +9,14 @@ import {
 import { Input } from "@oxtrail/ui/components/input";
 import { Label } from "@oxtrail/ui/components/label";
 import { NativeSelect, NativeSelectOption } from "@oxtrail/ui/components/native-select";
-import { Link, createFileRoute, useNavigate } from "@tanstack/react-router";
+import { Link, createFileRoute, useNavigate, useRouter } from "@tanstack/react-router";
+import { CircleAlert } from "lucide-react";
 import { type FormEvent, useState } from "react";
 
-import { type CountedPage, type Survey, api } from "@/lib/api";
+import { ApiError, type CountedPage, type Survey, api } from "@/lib/api";
 import { formatTime } from "@/lib/format";
 import { oneOf } from "@/lib/insights";
-import { STATUS_NAMES, SURVEY_TYPES, statusOf } from "@/lib/surveys";
+import { STATUS_NAMES, SURVEY_TYPES, failureOf, statusOf } from "@/lib/surveys";
 
 const STATUSES = [
   ["all", "All but archived"],
@@ -47,10 +48,23 @@ function shown(status: ListStatus) {
   return status === "all" ? undefined : status;
 }
 
-async function withCounts(project: string, page: CountedPage<Survey>) {
+/** The page with its surveys' response counts; a count that can't be read now leaves `failure`. */
+async function withCounts(
+  project: string,
+  page: CountedPage<Survey>,
+): Promise<{
+  page: CountedPage<Survey>;
+  counts: Record<string, number> | null;
+  failure: string | null;
+}> {
   const ids = page.results.map((survey) => survey.id);
-  const counts = ids.length > 0 ? await api.surveyResponseCounts(project, ids) : {};
-  return { page, counts };
+  try {
+    const counts = ids.length > 0 ? await api.surveyResponseCounts(project, ids) : {};
+    return { page, counts, failure: null };
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.status !== 429) throw error;
+    return { page, counts: null, failure: failureOf(error).message };
+  }
 }
 
 export const Route = createFileRoute("/_app/project/$projectId/surveys/")({
@@ -60,11 +74,19 @@ export const Route = createFileRoute("/_app/project/$projectId/surveys/")({
     search: typeof search.search === "string" && search.search ? search.search : undefined,
   }),
   loaderDeps: ({ search }) => search,
-  loader: async ({ params, deps }) =>
-    withCounts(
+  loader: async ({ params, deps }) => {
+    const first = await withCounts(
       params.projectId,
       await api.surveys(params.projectId, { ...filtersOf(deps), limit: "100" }),
-    ),
+    );
+    // An empty default list may hide archived surveys: say so rather than "no surveys yet".
+    const unfiltered = deps.status === undefined && deps.search === undefined;
+    const archived =
+      unfiltered && first.page.count === 0
+        ? (await api.surveys(params.projectId, { archived: "true", limit: "1" })).count
+        : 0;
+    return { ...first, archived };
+  },
   component: Surveys,
 });
 
@@ -146,10 +168,13 @@ function Surveys() {
         ) : (
           <Empty className="border">
             <EmptyHeader>
-              <EmptyTitle>No surveys yet</EmptyTitle>
+              <EmptyTitle>
+                {first.archived > 0 ? "Only archived surveys" : "No surveys yet"}
+              </EmptyTitle>
               <EmptyDescription>
-                A survey asks the people in your apps a few questions. PostHog's SDKs show it once
-                it runs and send the answers here.
+                {first.archived > 0
+                  ? `This project's ${numberFormat.format(first.archived)} ${first.archived === 1 ? "survey is" : "surveys are"} archived; the Archived status lists them.`
+                  : "A survey asks the people in your apps a few questions. PostHog's SDKs show it once it runs and send the answers here."}
               </EmptyDescription>
             </EmptyHeader>
             <EmptyContent>
@@ -172,6 +197,7 @@ function Surveys() {
 
 function SurveyTable({ first }: { first: Awaited<ReturnType<typeof withCounts>> }) {
   const { projectId } = Route.useParams();
+  const router = useRouter();
   const [shown, setShown] = useState(first);
   const [status, setStatus] = useState("");
 
@@ -182,16 +208,29 @@ function SurveyTable({ first }: { first: Awaited<ReturnType<typeof withCounts>> 
       const more = await withCounts(projectId, await api.nextCounted<Survey>(shown.page.next));
       setShown({
         page: { ...more.page, results: [...shown.page.results, ...more.page.results] },
-        counts: { ...shown.counts, ...more.counts },
+        counts: shown.counts && more.counts ? { ...shown.counts, ...more.counts } : null,
+        failure: more.failure ?? shown.failure,
       });
       setStatus(`${more.page.results.length} more surveys shown.`);
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : "Not loaded. Try again.");
+      setStatus(failureOf(error).message);
     }
   }
 
   return (
     <div className="grid gap-3">
+      {shown.failure ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center gap-3 rounded-lg border border-destructive p-3 text-sm text-destructive"
+        >
+          <CircleAlert aria-hidden className="size-4 shrink-0" />
+          <span className="min-w-0 flex-1">Response counts: {shown.failure}</span>
+          <Button variant="outline" size="sm" onClick={() => void router.invalidate()}>
+            Try again
+          </Button>
+        </div>
+      ) : null}
       <div className="overflow-x-auto">
         <table className="w-full text-sm">
           <caption className="sr-only">Surveys, newest first</caption>
@@ -232,7 +271,7 @@ function SurveyTable({ first }: { first: Awaited<ReturnType<typeof withCounts>> 
                 <td className="py-2 pr-4">{TYPE_NAMES[survey.type] ?? survey.type}</td>
                 <td className="py-2 pr-4">{STATUS_NAMES[statusOf(survey)]}</td>
                 <td className="py-2 pr-4 text-right tabular-nums">
-                  {numberFormat.format(shown.counts[survey.id] ?? 0)}
+                  {shown.counts ? numberFormat.format(shown.counts[survey.id] ?? 0) : "–"}
                 </td>
                 <td className="py-2 pr-4 whitespace-nowrap">{formatTime(survey.created_at)}</td>
               </tr>

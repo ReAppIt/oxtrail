@@ -1,12 +1,18 @@
 //! Runs the official posthog-node SDK against Oxtrail (tests/sdk/node.test.ts, through Vite+).
 //! Setup: `vp install`.
 
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use http_body_util::BodyExt;
 use oxtrail::flags::store::{self as flags, NewFlag};
 use oxtrail::flags::validate::Rules;
 use oxtrail::http::{AppState, router};
 use oxtrail::intake::writer::EventWriter;
 use oxtrail::models::{Event, PersonDistinctId};
 use oxtrail::persons::store;
+use serde_json::{Value, json};
+use tower::ServiceExt;
 
 #[tokio::test]
 #[ignore = "needs Vite+ and the tests/sdk dependencies"]
@@ -180,4 +186,148 @@ async fn posthog_node_reads_flags_from_oxtrail() {
         )),
         "{calls:?}"
     );
+}
+
+/// `method path` as the signed-in user (`cookie`); answers the status and the JSON body.
+async fn api(
+    app: &Router,
+    cookie: &str,
+    method: Method,
+    path: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::COOKIE, cookie)
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+#[ignore = "needs Vite+ and the tests/sdk dependencies"]
+async fn posthog_node_evaluates_locally_as_flags_does() {
+    let db = oxtrail::db::open("turso::memory:").await.unwrap();
+    let (events, writer) = EventWriter::start(db.clone(), 1_000);
+    let app = router(AppState::new(db.clone(), events));
+    let signup =
+        json!({"name": "Ann", "email": "ann@example.com", "password": "correct horse battery"});
+    let request = Request::post("/api/signup")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(signup.to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
+    let cookie = cookie.split(';').next().unwrap().to_owned();
+    let (_, project) = api(
+        &app,
+        &cookie,
+        Method::POST,
+        "/api/projects/",
+        json!({"name": "Node"}),
+    )
+    .await;
+    let (id, token) = (
+        project["id"].to_string(),
+        project["api_token"].as_str().unwrap().to_owned(),
+    );
+
+    let group = json!({"api_key": token, "batch": [{"event": "$groupidentify", "distinct_id": "seed",
+        "properties": {"$group_type": "company", "$group_key": "acme", "$group_set": {"plan": "pro"}}}]});
+    assert_eq!(
+        api(&app, &cookie, Method::POST, "/batch/", group).await.0,
+        StatusCode::OK
+    );
+    let types = format!("/api/projects/{id}/groups_types/");
+    for _ in 0..250 {
+        let (_, listed) = api(&app, &cookie, Method::GET, &types, Value::Null).await;
+        if listed.as_array().is_some_and(|types| !types.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let created = format!("/api/projects/{id}/feature_flags/");
+    let create = async |flag: Value| {
+        let (status, flag) = api(&app, &cookie, Method::POST, &created, flag).await;
+        assert_eq!(status, StatusCode::CREATED, "{flag}");
+        flag["id"].as_i64().unwrap()
+    };
+    let person = create(json!({"key": "person-flag", "filters": {
+        "groups": [
+            {"properties": [{"key": "email", "type": "person", "operator": "icontains", "value": "@example.com"}],
+                "rollout_percentage": 70},
+            {"properties": [{"key": "age", "type": "person", "operator": "gte", "value": 40}],
+                "rollout_percentage": 40, "variant": "control"}],
+        "multivariate": {"variants": [{"key": "control", "rollout_percentage": 50},
+            {"key": "test", "rollout_percentage": 30}, {"key": "other", "rollout_percentage": 20}]}}}))
+    .await;
+    create(
+        json!({"key": "group-flag", "filters": {"aggregation_group_type_index": 0, "groups": [
+        {"properties": [{"key": "plan", "type": "group", "group_type_index": 0, "operator": "exact",
+            "value": ["pro", "enterprise"]}], "rollout_percentage": 60},
+        {"properties": [{"key": "seats", "type": "group", "group_type_index": 0, "operator": "gt",
+            "value": "80"}], "rollout_percentage": 100}]}}),
+    )
+    .await;
+    create(json!({"key": "depends-on-person", "filters": {"groups": [{"properties": [{"key": person.to_string(),
+        "type": "flag", "operator": "flag_evaluates_to", "value": "test"}], "rollout_percentage": 100}]}}))
+    .await;
+    create(
+        json!({"key": "continuity-flag", "ensure_experience_continuity": true,
+        "filters": {"groups": [{"properties": [], "rollout_percentage": 50}]}}),
+    )
+    .await;
+    let (status, key) = api(
+        &app,
+        &cookie,
+        Method::POST,
+        "/api/personal_api_keys/",
+        json!({"label": "node"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{key}");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let output = tokio::process::Command::new("vp")
+        .args([
+            "test",
+            "run",
+            "--project",
+            "node",
+            "-t",
+            "posthog-node evaluates locally",
+            "--silent=false",
+        ])
+        .current_dir("tests/sdk")
+        .env("OXTRAIL_HOST", format!("http://{address}"))
+        .env("OXTRAIL_TOKEN", &token)
+        .env("OXTRAIL_PERSONAL_KEY", key["value"].as_str().unwrap())
+        .output()
+        .await
+        .unwrap();
+    println!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.status.success(),
+        "posthog-node failed:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.abort();
+    let _ = server.await;
+    writer.await.unwrap();
 }
