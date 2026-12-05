@@ -92,7 +92,7 @@ function DashboardPage() {
               return (
                 <section
                   key={tile.id}
-                  className="border p-4 text-sm whitespace-pre-wrap lg:col-span-2"
+                  className="rounded-lg border p-4 text-sm whitespace-pre-wrap lg:col-span-2"
                 >
                   {tile.text.body}
                 </section>
@@ -105,7 +105,7 @@ function DashboardPage() {
               <section
                 key={tile.id}
                 aria-label={title}
-                className="grid content-start gap-3 border p-4"
+                className="grid content-start gap-3 rounded-lg border p-4"
               >
                 <div className="flex items-start justify-between gap-3">
                   <h3 className="font-medium">

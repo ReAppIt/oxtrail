@@ -232,7 +232,7 @@ function Web() {
       ) : rebuilding === null ? (
         <Overview overview={overview} tables={tables} geoip={geoip} />
       ) : (
-        <p role="status" className="border p-4 text-sm text-muted-foreground">
+        <p role="status" className="rounded-lg border p-4 text-sm text-muted-foreground">
           {rebuilding}
         </p>
       )}
@@ -280,7 +280,7 @@ function StatTile({ item }: { item: OverviewItem }) {
   const change = item.changeFromPreviousPct;
   const name = NAMES[item.key] ?? item.key;
   return (
-    <div className="grid gap-1 border p-3">
+    <div className="grid gap-1 rounded-lg border p-3">
       <p className="text-sm text-muted-foreground">{name}</p>
       <p className="text-2xl font-semibold">{formatItem(item)}</p>
       {change === null ? (
@@ -318,7 +318,10 @@ function StatsTable({
     return Array.isArray(pair) && typeof pair[0] === "number" ? pair[0] : null;
   };
   return (
-    <section aria-labelledby={`${title}-heading`} className="grid content-start gap-2 border p-4">
+    <section
+      aria-labelledby={`${title}-heading`}
+      className="grid content-start gap-2 rounded-lg border p-4"
+    >
       <h2 id={`${title}-heading`} className="font-medium">
         {title}
       </h2>

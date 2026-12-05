@@ -70,7 +70,7 @@ function InsightPage() {
           {insight.query_status.error_message}
         </p>
       ) : (
-        <section className="border p-4" aria-label={name}>
+        <section className="rounded-lg border p-4" aria-label={name}>
           <AnnotationsPlace
             place={{ insightId: insight.id, insightDashboards: insight.dashboards }}
           >
