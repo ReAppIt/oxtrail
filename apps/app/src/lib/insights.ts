@@ -115,6 +115,10 @@ export function describeQuery(query: Record<string, unknown>) {
       };
       return `Retention: ${filter.targetEntity?.id ?? "any event"} then ${filter.returningEntity?.id ?? "any event"}`;
     }
+    case "LifecycleQuery":
+      return `Lifecycle of ${names.join(", ")}`;
+    case "StickinessQuery":
+      return `Stickiness of ${names.join(", ")}`;
     default:
       return names.join(", ") || "Insight";
   }
@@ -124,6 +128,8 @@ export const KIND_NAMES: Record<string, string> = {
   TrendsQuery: "Trends",
   FunnelsQuery: "Funnel",
   RetentionQuery: "Retention",
+  LifecycleQuery: "Lifecycle",
+  StickinessQuery: "Stickiness",
 };
 
 const duration = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });

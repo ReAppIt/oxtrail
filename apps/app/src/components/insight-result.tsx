@@ -1,12 +1,16 @@
+import { LifecycleChart } from "@/components/lifecycle-chart";
+import { StickinessChart } from "@/components/stickiness-chart";
 import { MAX_LINES, TrendsChart } from "@/components/trends-chart";
 import { type Interval, intervalOf } from "@/lib/annotations";
-import type { FunnelStep, RetentionRow, TrendsRow } from "@/lib/api";
+import type { FunnelStep, LifecycleRow, RetentionRow, StickinessRow, TrendsRow } from "@/lib/api";
 import { breakdownName, formatDuration, rowName, sourceOf, trendsNames } from "@/lib/insights";
+import { type Status, statusLabel, toggledStatuses } from "@/lib/lifecycle";
+import { stickinessName } from "@/lib/stickiness";
 
 const numberFormat = new Intl.NumberFormat();
 const percent = new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 1 });
 
-/** A query's results, drawn for its kind: trends, funnel or retention. */
+/** A query's results, drawn for its kind: trends, funnel, retention, lifecycle or stickiness. */
 export function InsightResult({
   query,
   result,
@@ -34,6 +38,16 @@ export function InsightResult({
           interval={intervalOf(source)}
         />
       );
+    case "LifecycleQuery":
+      return (
+        <LifecycleResult
+          rows={result as LifecycleRow[]}
+          shown={toggledStatuses(source)}
+          label={label}
+        />
+      );
+    case "StickinessQuery":
+      return <StickinessResult rows={result as StickinessRow[]} label={label} />;
     default:
       return (
         <p className="text-sm text-muted-foreground">This kind of insight can't be shown yet.</p>
@@ -281,6 +295,133 @@ export function RetentionResult({ rows, label }: { rows: RetentionRow[]; label: 
           })}
         </tbody>
       </table>
+    </div>
+  );
+}
+
+/** Lifecycle statuses as stacked bars and as a table of actors per period; dormant ones count below zero. */
+export function LifecycleResult({
+  rows,
+  shown,
+  label,
+}: {
+  rows: LifecycleRow[];
+  shown: Status[];
+  label: string;
+}) {
+  const periods = rows[0]?.labels ?? [];
+  const kept = rows.filter((row) => shown.includes(row.status));
+  if (periods.length === 0) {
+    return <p className="text-sm text-muted-foreground">No periods in this range.</p>;
+  }
+  return (
+    <div className="grid gap-3">
+      {kept.length > 0 ? <LifecycleChart rows={rows} shown={shown} /> : null}
+      <div
+        className="overflow-x-auto"
+        tabIndex={0}
+        role="region"
+        aria-label={`${label} as a table`}
+      >
+        <table className="w-full text-sm">
+          <thead>
+            <tr className="border-b text-left">
+              <th scope="col" className="py-2 pr-4 font-medium">
+                Status
+              </th>
+              <th scope="col" className="py-2 pr-4 text-right font-medium">
+                Total
+              </th>
+              {periods.map((period) => (
+                <th
+                  key={period}
+                  scope="col"
+                  className="py-2 pr-4 text-right font-normal whitespace-nowrap text-muted-foreground"
+                >
+                  {period}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {kept.map((row) => (
+              <tr key={row.status} className="border-b last:border-0">
+                <th scope="row" className="py-2 pr-4 text-left font-normal">
+                  {statusLabel(row.status)}
+                </th>
+                <td className="py-2 pr-4 text-right tabular-nums">{formatNumber(row.count)}</td>
+                {row.data.map((value, at) => (
+                  <td key={at} className="py-2 pr-4 text-right tabular-nums">
+                    {formatNumber(value)}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+/** Stickiness as bars and as a table: how many actors were active in exactly (or at least) n intervals. */
+export function StickinessResult({ rows, label }: { rows: StickinessRow[]; label: string }) {
+  const buckets = rows[0]?.labels ?? [];
+  if (rows.length === 0 || buckets.length === 0) {
+    return <p className="text-sm text-muted-foreground">No intervals in this range.</p>;
+  }
+  const names = rows.map(stickinessName);
+  return (
+    <div className="grid gap-3">
+      <StickinessChart rows={rows} names={names} />
+      {rows.length > MAX_LINES ? (
+        <p className="text-sm text-muted-foreground">
+          The chart shows the first {MAX_LINES} of {rows.length} rows; the table has them all.
+        </p>
+      ) : null}
+      <div
+        className="overflow-x-auto"
+        tabIndex={0}
+        role="region"
+        aria-label={`${label} as a table`}
+      >
+        <table className="w-full text-sm">
+          <thead>
+            <tr className="border-b text-left">
+              <th scope="col" className="py-2 pr-4 font-medium">
+                Series
+              </th>
+              <th scope="col" className="py-2 pr-4 text-right font-medium">
+                Actors
+              </th>
+              {buckets.map((bucket) => (
+                <th
+                  key={bucket}
+                  scope="col"
+                  className="py-2 pr-4 text-right font-normal whitespace-nowrap text-muted-foreground"
+                >
+                  {bucket}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row, index) => (
+              <tr key={index} className="border-b last:border-0">
+                <th scope="row" className="py-2 pr-4 text-left font-normal">
+                  {names[index]}
+                </th>
+                <td className="py-2 pr-4 text-right tabular-nums">{formatNumber(row.count)}</td>
+                {row.data.map((value, at) => (
+                  <td key={at} className="py-2 pr-4 text-right tabular-nums">
+                    {formatNumber(value)}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }

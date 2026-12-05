@@ -83,6 +83,9 @@ the issue list's filters and orders, and `extract_release`.
 `models/annotation.py`, `presentation/serializers.py`, `presentation/views/annotation.py`, `logic/annotations.py`,
 `tests/api/test_annotation.py`): the fields, scopes, filters, rules, messages and tests; `apps/app/src/lib/annotations.ts`
 adapts the chart overlay's rules (`frontend/src/lib/components/AnnotationsOverlay/annotationsOverlayLogic.ts`).
+`src/query/lifecycle.rs` and `src/query/stickiness.rs` adapt the lifecycle and stickiness runners
+(`products/product_analytics/backend/hogql_queries/{lifecycle,stickiness}/`): their periods, statuses, counting,
+answers and messages; `tests/lifecycle.rs` and `tests/stickiness.rs` port those runners' tests.
 Nothing comes from
 PostHog's `ee/` directory, which is not under this license.
 

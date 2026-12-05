@@ -37,7 +37,9 @@ import { Route as AppProjectProjectIdGroupsIndexRouteImport } from './routes/_ap
 import { Route as AppProjectProjectIdInsightsIndexRouteImport } from './routes/_app/project/$projectId/insights/index'
 import { Route as AppProjectProjectIdInsightsShortIdRouteImport } from './routes/_app/project/$projectId/insights/$shortId'
 import { Route as AppProjectProjectIdInsightsFunnelsRouteImport } from './routes/_app/project/$projectId/insights/funnels'
+import { Route as AppProjectProjectIdInsightsLifecycleRouteImport } from './routes/_app/project/$projectId/insights/lifecycle'
 import { Route as AppProjectProjectIdInsightsRetentionRouteImport } from './routes/_app/project/$projectId/insights/retention'
+import { Route as AppProjectProjectIdInsightsStickinessRouteImport } from './routes/_app/project/$projectId/insights/stickiness'
 import { Route as AppProjectProjectIdInsightsTrendsRouteImport } from './routes/_app/project/$projectId/insights/trends'
 import { Route as AppProjectProjectIdPersonsIndexRouteImport } from './routes/_app/project/$projectId/persons/index'
 import { Route as AppProjectProjectIdPersonsPersonIdRouteImport } from './routes/_app/project/$projectId/persons/$personId'
@@ -205,10 +207,22 @@ const AppProjectProjectIdInsightsFunnelsRoute =
     path: '/funnels',
     getParentRoute: () => AppProjectProjectIdInsightsRoute,
   } as any)
+const AppProjectProjectIdInsightsLifecycleRoute =
+  AppProjectProjectIdInsightsLifecycleRouteImport.update({
+    id: '/lifecycle',
+    path: '/lifecycle',
+    getParentRoute: () => AppProjectProjectIdInsightsRoute,
+  } as any)
 const AppProjectProjectIdInsightsRetentionRoute =
   AppProjectProjectIdInsightsRetentionRouteImport.update({
     id: '/retention',
     path: '/retention',
+    getParentRoute: () => AppProjectProjectIdInsightsRoute,
+  } as any)
+const AppProjectProjectIdInsightsStickinessRoute =
+  AppProjectProjectIdInsightsStickinessRouteImport.update({
+    id: '/stickiness',
+    path: '/stickiness',
     getParentRoute: () => AppProjectProjectIdInsightsRoute,
   } as any)
 const AppProjectProjectIdInsightsTrendsRoute =
@@ -307,7 +321,9 @@ export interface FileRoutesByFullPath {
   '/project/$projectId/flags/new': typeof AppProjectProjectIdFlagsNewRoute
   '/project/$projectId/insights/$shortId': typeof AppProjectProjectIdInsightsShortIdRoute
   '/project/$projectId/insights/funnels': typeof AppProjectProjectIdInsightsFunnelsRoute
+  '/project/$projectId/insights/lifecycle': typeof AppProjectProjectIdInsightsLifecycleRoute
   '/project/$projectId/insights/retention': typeof AppProjectProjectIdInsightsRetentionRoute
+  '/project/$projectId/insights/stickiness': typeof AppProjectProjectIdInsightsStickinessRoute
   '/project/$projectId/insights/trends': typeof AppProjectProjectIdInsightsTrendsRoute
   '/project/$projectId/persons/$personId': typeof AppProjectProjectIdPersonsPersonIdRoute
   '/project/$projectId/replays/$sessionId': typeof AppProjectProjectIdReplaysSessionIdRoute
@@ -346,7 +362,9 @@ export interface FileRoutesByTo {
   '/project/$projectId/flags/new': typeof AppProjectProjectIdFlagsNewRoute
   '/project/$projectId/insights/$shortId': typeof AppProjectProjectIdInsightsShortIdRoute
   '/project/$projectId/insights/funnels': typeof AppProjectProjectIdInsightsFunnelsRoute
+  '/project/$projectId/insights/lifecycle': typeof AppProjectProjectIdInsightsLifecycleRoute
   '/project/$projectId/insights/retention': typeof AppProjectProjectIdInsightsRetentionRoute
+  '/project/$projectId/insights/stickiness': typeof AppProjectProjectIdInsightsStickinessRoute
   '/project/$projectId/insights/trends': typeof AppProjectProjectIdInsightsTrendsRoute
   '/project/$projectId/persons/$personId': typeof AppProjectProjectIdPersonsPersonIdRoute
   '/project/$projectId/replays/$sessionId': typeof AppProjectProjectIdReplaysSessionIdRoute
@@ -390,7 +408,9 @@ export interface FileRoutesById {
   '/_app/project/$projectId/flags/new': typeof AppProjectProjectIdFlagsNewRoute
   '/_app/project/$projectId/insights/$shortId': typeof AppProjectProjectIdInsightsShortIdRoute
   '/_app/project/$projectId/insights/funnels': typeof AppProjectProjectIdInsightsFunnelsRoute
+  '/_app/project/$projectId/insights/lifecycle': typeof AppProjectProjectIdInsightsLifecycleRoute
   '/_app/project/$projectId/insights/retention': typeof AppProjectProjectIdInsightsRetentionRoute
+  '/_app/project/$projectId/insights/stickiness': typeof AppProjectProjectIdInsightsStickinessRoute
   '/_app/project/$projectId/insights/trends': typeof AppProjectProjectIdInsightsTrendsRoute
   '/_app/project/$projectId/persons/$personId': typeof AppProjectProjectIdPersonsPersonIdRoute
   '/_app/project/$projectId/replays/$sessionId': typeof AppProjectProjectIdReplaysSessionIdRoute
@@ -434,7 +454,9 @@ export interface FileRouteTypes {
     | '/project/$projectId/flags/new'
     | '/project/$projectId/insights/$shortId'
     | '/project/$projectId/insights/funnels'
+    | '/project/$projectId/insights/lifecycle'
     | '/project/$projectId/insights/retention'
+    | '/project/$projectId/insights/stickiness'
     | '/project/$projectId/insights/trends'
     | '/project/$projectId/persons/$personId'
     | '/project/$projectId/replays/$sessionId'
@@ -473,7 +495,9 @@ export interface FileRouteTypes {
     | '/project/$projectId/flags/new'
     | '/project/$projectId/insights/$shortId'
     | '/project/$projectId/insights/funnels'
+    | '/project/$projectId/insights/lifecycle'
     | '/project/$projectId/insights/retention'
+    | '/project/$projectId/insights/stickiness'
     | '/project/$projectId/insights/trends'
     | '/project/$projectId/persons/$personId'
     | '/project/$projectId/replays/$sessionId'
@@ -516,7 +540,9 @@ export interface FileRouteTypes {
     | '/_app/project/$projectId/flags/new'
     | '/_app/project/$projectId/insights/$shortId'
     | '/_app/project/$projectId/insights/funnels'
+    | '/_app/project/$projectId/insights/lifecycle'
     | '/_app/project/$projectId/insights/retention'
+    | '/_app/project/$projectId/insights/stickiness'
     | '/_app/project/$projectId/insights/trends'
     | '/_app/project/$projectId/persons/$personId'
     | '/_app/project/$projectId/replays/$sessionId'
@@ -740,11 +766,25 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppProjectProjectIdInsightsFunnelsRouteImport
       parentRoute: typeof AppProjectProjectIdInsightsRoute
     }
+    '/_app/project/$projectId/insights/lifecycle': {
+      id: '/_app/project/$projectId/insights/lifecycle'
+      path: '/lifecycle'
+      fullPath: '/project/$projectId/insights/lifecycle'
+      preLoaderRoute: typeof AppProjectProjectIdInsightsLifecycleRouteImport
+      parentRoute: typeof AppProjectProjectIdInsightsRoute
+    }
     '/_app/project/$projectId/insights/retention': {
       id: '/_app/project/$projectId/insights/retention'
       path: '/retention'
       fullPath: '/project/$projectId/insights/retention'
       preLoaderRoute: typeof AppProjectProjectIdInsightsRetentionRouteImport
+      parentRoute: typeof AppProjectProjectIdInsightsRoute
+    }
+    '/_app/project/$projectId/insights/stickiness': {
+      id: '/_app/project/$projectId/insights/stickiness'
+      path: '/stickiness'
+      fullPath: '/project/$projectId/insights/stickiness'
+      preLoaderRoute: typeof AppProjectProjectIdInsightsStickinessRouteImport
       parentRoute: typeof AppProjectProjectIdInsightsRoute
     }
     '/_app/project/$projectId/insights/trends': {
@@ -855,7 +895,9 @@ const AppSettingsRouteWithChildren = AppSettingsRoute._addFileChildren(
 interface AppProjectProjectIdInsightsRouteChildren {
   AppProjectProjectIdInsightsShortIdRoute: typeof AppProjectProjectIdInsightsShortIdRoute
   AppProjectProjectIdInsightsFunnelsRoute: typeof AppProjectProjectIdInsightsFunnelsRoute
+  AppProjectProjectIdInsightsLifecycleRoute: typeof AppProjectProjectIdInsightsLifecycleRoute
   AppProjectProjectIdInsightsRetentionRoute: typeof AppProjectProjectIdInsightsRetentionRoute
+  AppProjectProjectIdInsightsStickinessRoute: typeof AppProjectProjectIdInsightsStickinessRoute
   AppProjectProjectIdInsightsTrendsRoute: typeof AppProjectProjectIdInsightsTrendsRoute
   AppProjectProjectIdInsightsIndexRoute: typeof AppProjectProjectIdInsightsIndexRoute
 }
@@ -866,8 +908,12 @@ const AppProjectProjectIdInsightsRouteChildren: AppProjectProjectIdInsightsRoute
       AppProjectProjectIdInsightsShortIdRoute,
     AppProjectProjectIdInsightsFunnelsRoute:
       AppProjectProjectIdInsightsFunnelsRoute,
+    AppProjectProjectIdInsightsLifecycleRoute:
+      AppProjectProjectIdInsightsLifecycleRoute,
     AppProjectProjectIdInsightsRetentionRoute:
       AppProjectProjectIdInsightsRetentionRoute,
+    AppProjectProjectIdInsightsStickinessRoute:
+      AppProjectProjectIdInsightsStickinessRoute,
     AppProjectProjectIdInsightsTrendsRoute:
       AppProjectProjectIdInsightsTrendsRoute,
     AppProjectProjectIdInsightsIndexRoute:

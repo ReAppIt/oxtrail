@@ -14,7 +14,7 @@ import type { Interval } from "@/lib/annotations";
 import type { TrendsRow } from "@/lib/api";
 
 /** The validated categorical order (dataviz reference palette), light and dark; never cycled. */
-const SERIES_COLORS = [
+export const SERIES_COLORS = [
   { light: "#257de0", dark: "#338ced" },
   { light: "#f47230", dark: "#e76624" },
   { light: "#00b894", dark: "#00a888" },

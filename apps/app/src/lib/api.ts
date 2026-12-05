@@ -198,6 +198,29 @@ export type RetentionRow = {
   values: { count: number; label: string }[];
 };
 
+/** One status of a `LifecycleQuery` answer: its actors per period, dormant ones below zero. */
+export type LifecycleRow = {
+  status: "new" | "returning" | "resurrecting" | "dormant";
+  data: number[];
+  count: number;
+  labels: string[];
+  days: string[];
+  label: string;
+  custom_name: string | null;
+};
+
+/** One series of a `StickinessQuery` answer: how many actors were active in 1, 2, … intervals. */
+export type StickinessRow = {
+  data: number[];
+  count: number;
+  labels: string[];
+  days: number[];
+  label: string;
+  order: number;
+  custom_name: string | null;
+  compare_label?: "current" | "previous";
+};
+
 /** A query answer; `results` depends on the query's kind. */
 export type QueryResponse = { results: unknown };
 

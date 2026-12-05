@@ -1,11 +1,13 @@
 //! `POST /api/projects/:id/query/`: PostHog's typed queries (docs/compat/query.md): trends, funnels, retention,
-//! web analytics and web vitals.
+//! lifecycle, stickiness, web analytics and web vitals.
 
 pub mod dates;
 pub mod filters;
 pub mod formula;
 pub mod funnels;
+pub mod lifecycle;
 pub mod retention;
+pub mod stickiness;
 pub mod trends;
 pub mod web;
 pub mod web_vitals;
@@ -411,6 +413,16 @@ async fn run_one(
             let query = parse(source)?;
             let retention = retention::Retention::new(&query, &now)?;
             in_turn(reads, retention.run(db, web_fill, project, &now)).await??
+        }
+        Some("LifecycleQuery") => {
+            let query = parse(source)?;
+            let lifecycle = lifecycle::Lifecycle::new(&query, &now)?;
+            in_turn(reads, lifecycle.run(db, project, &now)).await??
+        }
+        Some("StickinessQuery") => {
+            let query = parse(source)?;
+            let stickiness = stickiness::Stickiness::new(&query, &now)?;
+            in_turn(reads, stickiness.run(db, project, &now)).await??
         }
         Some("WebOverviewQuery") => {
             let query = parse(source)?;

@@ -425,6 +425,34 @@ describe("queries", () => {
     expect(oxtrailSaid(answer, /\/query\/$/).results.length).toBeGreaterThan(0);
   });
 
+  // Alice, Bob and Carol are created 6 days ago and view pages 6, 3 and 1 days ago.
+  test("query-lifecycle", async () => {
+    const answer = await answers(
+      "query-lifecycle",
+      { series: [{ kind: "EventsNode", event: "$pageview" }], dateRange: week, interval: "day" },
+      "$pageview - resurrecting",
+    );
+    const rows = oxtrailSaid(answer, /\/query\/$/).results;
+    expect(rows.map((row: { status: string; count: number }) => [row.status, row.count])).toEqual([
+      ["new", 3],
+      ["returning", 0],
+      ["resurrecting", 6],
+      ["dormant", -9],
+    ]);
+  });
+
+  test("query-stickiness", async () => {
+    const answer = await answers(
+      "query-stickiness",
+      { series: [{ kind: "EventsNode", event: "$pageview" }], dateRange: week, interval: "day" },
+      "3 days",
+    );
+    const [row] = oxtrailSaid(answer, /\/query\/$/).results;
+    expect(row.labels).toHaveLength(8);
+    expect(row.data[2]).toBe(3);
+    expect(row.count).toBe(3);
+  });
+
   test("query-web-overview", async () => {
     const answer = await answers("query-web-overview", { dateRange: week }, "visitors");
     const visitors = oxtrailSaid(answer, /\/query\/$/).results.find(
