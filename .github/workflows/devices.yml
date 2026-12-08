@@ -2,26 +2,9 @@ name: Devices
 
 # The mobile examples on emulators and simulators, for what only a device does: the shop's data from a real app, its
 # lifecycle and automatic screens, session replay, and Flutter's logs.
+# Automatic triggers disabled while Oxtrail is paused.
 on:
-  schedule:
-    - cron: "17 3 * * *"
   workflow_dispatch:
-  pull_request:
-    paths:
-      - src/replay/**
-      - apps/app/src/lib/replay.ts
-      - apps/app/src/components/replay-player.tsx
-      - examples/android/**
-      - examples/flutter/**
-      - examples/ios/**
-      - examples/react-native/**
-      - tests/e2e/15-android-replay.spec.ts
-      - tests/e2e/16-flutter-replay.spec.ts
-      - tests/e2e/17-react-native-replay.spec.ts
-      - tests/e2e/18-ios-replay.spec.ts
-      - tests/e2e/flags.ts
-      - tests/e2e/mobile-shop.ts
-      - .github/workflows/devices.yml
 
 permissions:
   contents: read

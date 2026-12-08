@@ -1,9 +1,9 @@
 name: Release
 
 # A version tag (v0.1.0) publishes ghcr.io/reappit/oxtrail:<version> for amd64 and arm64: the image compose.yaml pulls.
+# Automatic triggers disabled while Oxtrail is paused.
 on:
-  push:
-    tags: ["v*.*.*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
